@@ -1,10 +1,9 @@
 import React from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { ChevronLeft, ChevronRight, Navigation, Sparkles, RotateCcw } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Navigation, Check } from 'lucide-react';
 import { Outlet } from '../../types';
 import { PjpGoogleMap, PjpMapOutletItem } from '../PjpGoogleMap';
-import { OptimizedRouteLeg } from '../../services/pjpService';
-import { SegmentedPillSwitch } from './PjpPrimitives';
+import { OptimizedRouteLeg, resolveOutletCoordinates } from '../../services/pjpService';
 
 interface PjpMapViewProps {
   outlets: Outlet[];
@@ -12,16 +11,12 @@ interface PjpMapViewProps {
   selectedOutletId: string | null;
   onSelectOutletId: (id: string) => void;
   onSelectOutletDetails: (outlet: Outlet) => void;
-  viewMode: 'list' | 'map';
-  onChangeViewMode: (mode: 'list' | 'map') => void;
-  onBackToLanding: () => void;
   origin: { lat: number; lng: number; source: 'gps' | 'old_doha_port' };
   encodedPolyline?: string;
+  isOptimizedRoute?: boolean;
+  isFetchingRoute?: boolean;
   isDark: boolean;
-  isOptimizing: boolean;
-  isCustomRoute: boolean;
-  onAutoOptimise: () => void;
-  onResetRoute: () => void;
+  onRequestRefreshOrigin?: () => void;
   legByOutletId: Record<string, OptimizedRouteLeg>;
   estimatedLegsById: Record<string, OptimizedRouteLeg>;
 }
@@ -46,149 +41,201 @@ export const PjpMapView: React.FC<PjpMapViewProps> = ({
   selectedOutletId,
   onSelectOutletId,
   onSelectOutletDetails,
-  viewMode,
-  onChangeViewMode,
-  onBackToLanding,
   origin,
   encodedPolyline,
+  isOptimizedRoute = false,
+  isFetchingRoute = false,
   isDark,
-  isOptimizing,
-  isCustomRoute,
-  onAutoOptimise,
-  onResetRoute,
+  onRequestRefreshOrigin,
   legByOutletId,
   estimatedLegsById
 }) => {
   const shouldReduceMotion = useReducedMotion();
 
+  const firstPendingOutletId =
+    outlets.find((o) => !Object.values(o.progress).every((s) => s === 'Completed'))?.id || null;
+
   const focusOutlet =
     outlets.find((o) => o.id === selectedOutletId) ||
-    outlets.find((o) => !Object.values(o.progress).every((s) => s === 'Completed')) ||
+    outlets.find((o) => o.id === firstPendingOutletId) ||
     outlets[0] ||
     null;
 
-  const stopIndex = focusOutlet ? outlets.findIndex((o) => o.id === focusOutlet.id) + 1 : 0;
+  const focusIdx = focusOutlet ? outlets.findIndex((o) => o.id === focusOutlet.id) : -1;
+  const stopIndex = focusIdx >= 0 ? focusIdx + 1 : 0;
+  const hasPrev = focusIdx > 0;
+  const hasNext = focusIdx >= 0 && focusIdx < outlets.length - 1;
+
+  const focusItem = focusOutlet
+    ? mapItems.find((m) => m.outlet.id === focusOutlet.id)
+    : undefined;
+  const focusCoords = focusOutlet
+    ? focusItem?.coords || resolveOutletCoordinates(focusOutlet, Math.max(0, focusIdx))
+    : null;
+
+  const doneCount = focusOutlet
+    ? Object.values(focusOutlet.progress).filter((s) => s === 'Completed').length
+    : 0;
+  const isDone = doneCount === 3;
+  const isPartial = doneCount > 0 && doneCount < 3;
+  const isNextStop = Boolean(focusOutlet && focusOutlet.id === firstPendingOutletId);
+
+  const statusEyebrow = isDone
+    ? 'COMPLETED'
+    : isNextStop
+    ? 'NEXT STOP'
+    : isPartial
+    ? 'IN PROGRESS'
+    : 'SELECTED STOP';
+
+  const statusToneClass = isDone
+    ? 'text-[#16A34A] dark:text-[#4ADE80]'
+    : isNextStop
+    ? 'text-[#0066FF] dark:text-[#00C8FF]'
+    : isPartial
+    ? 'text-amber-600 dark:text-amber-400'
+    : 'text-[var(--text-secondary)]';
+
+  const badgeToneClass = isDone
+    ? 'bg-[#22C55E] text-white shadow-[0_0_12px_rgba(34,197,94,0.4)]'
+    : isNextStop
+    ? 'btn-electric-blue text-white'
+    : isPartial
+    ? 'bg-amber-500 text-slate-950'
+    : 'glass-subtle border border-[var(--border-glass-strong)] text-[var(--text-primary)]';
+
   const roadLeg = focusOutlet ? legByOutletId[focusOutlet.id] : undefined;
   const estLeg = focusOutlet ? estimatedLegsById[focusOutlet.id] : undefined;
   const displayLeg = roadLeg || estLeg;
   const isEstimated = !roadLeg && Boolean(estLeg);
 
+  const navigateHref = focusCoords
+    ? `https://www.google.com/maps/dir/?api=1&destination=${focusCoords.lat},${focusCoords.lng}&travelmode=driving`
+    : '#';
+
   return (
     <motion.div
-      initial={shouldReduceMotion ? { opacity: 1 } : { opacity: 0, x: 10 }}
+      initial={shouldReduceMotion ? { opacity: 1 } : { opacity: 0, x: 8 }}
       animate={{ opacity: 1, x: 0 }}
-      transition={{ duration: 0.22 }}
-      className="flex-1 flex flex-col min-h-0 w-full overflow-hidden px-3.5 pt-2.5 pb-[calc(80px+env(safe-area-inset-bottom,0px))] md:p-0"
+      transition={{ duration: 0.2 }}
+      className="flex-1 flex flex-col min-h-0 w-full overflow-hidden px-3.5 pb-[calc(80px+env(safe-area-inset-bottom,0px))] md:p-0"
     >
-      {/* Top Bar */}
-      <div className="flex items-center justify-between gap-2 pb-2.5 shrink-0">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <button
-            type="button"
-            onClick={onBackToLanding}
-            aria-label="Back to PJP Landing"
-            className="w-10 h-10 rounded-full glass-panel flex items-center justify-center text-[var(--text-primary)] hover:border-[#008DFF] transition-colors cursor-pointer active:scale-95 shrink-0"
-          >
-            <ChevronLeft size={19} />
-          </button>
-          <h2 className="font-heading font-extrabold text-[26px] leading-none tracking-tight text-[var(--text-primary)] truncate">
-            PJP Route
-          </h2>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {isCustomRoute && (
-            <button
-              type="button"
-              onClick={onResetRoute}
-              className="h-9 px-2.5 rounded-full glass-subtle text-[11px] font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1 cursor-pointer active:scale-95"
-            >
-              <RotateCcw size={12} />
-              <span>Reset</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onAutoOptimise}
-            disabled={isOptimizing || outlets.length === 0}
-            className="h-9 px-3 rounded-full btn-electric-blue text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 active:scale-95"
-          >
-            <Sparkles size={13} className={isOptimizing ? 'animate-spin' : ''} />
-            <span>{isOptimizing ? 'Optimising…' : 'Optimise'}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Animated List | Map Segmented Switcher */}
-      <div className="pb-2.5 shrink-0">
-        <SegmentedPillSwitch
-          value={viewMode}
-          onChange={onChangeViewMode}
-          layoutId="pjp-list-map-switch"
-          options={[
-            { value: 'list', label: 'List' },
-            { value: 'map', label: 'Map' }
-          ]}
-        />
-      </div>
-
-      {/* Map Viewport + Floating Bottom Next Stop Glass Card */}
+      {/* Map Viewport + Floating Bottom Stop Card */}
       <div className="relative flex-1 min-h-[300px] rounded-3xl overflow-hidden border border-[var(--border-glass-strong)] shadow-xl">
         <PjpGoogleMap
           items={mapItems}
           selectedOutletId={focusOutlet?.id || null}
           onSelectOutletId={onSelectOutletId}
-          onStartAudit={onSelectOutletDetails}
-          autoOptimize={true}
           origin={origin}
           encodedPolyline={encodedPolyline}
+          isOptimizedRoute={isOptimizedRoute}
+          isFetchingRoute={isFetchingRoute}
           isDark={isDark}
+          hasBottomOverlay={true}
+          onRequestRefreshOrigin={onRequestRefreshOrigin}
           className="rounded-3xl border-0"
         />
 
-        {/* Floating Next Stop Card */}
+        {/* Floating Stop Card (updates without pin popup) */}
         {focusOutlet && (
           <div className="absolute inset-x-3 bottom-3 z-20 pointer-events-none">
-            <button
-              type="button"
-              onClick={() => onSelectOutletDetails(focusOutlet)}
-              className="pointer-events-auto w-full glass-panel-strong rounded-2xl px-3.5 py-3 flex items-center justify-between gap-3 text-left transition-all cursor-pointer active:scale-[0.985]"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-full bg-[#22C55E]/20 border border-[#22C55E]/50 text-[#22C55E] flex items-center justify-center font-extrabold text-xs shrink-0">
-                  {String(stopIndex).padStart(2, '0')}
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#008DFF] dark:text-[#00C8FF]">
-                      Next Stop
-                    </span>
-                    {focusOutlet.code && (
-                      <span className="text-[10px] font-mono text-[var(--text-muted)]">
-                        · SAP {focusOutlet.code}
+            <div className="pointer-events-auto w-full glass-panel-strong rounded-2xl px-3 py-2.5 shadow-2xl border border-[var(--border-glass-strong)]">
+              {/* Top Stepper & Status Eyebrow */}
+              <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-[var(--border-glass)]/60">
+                <button
+                  type="button"
+                  disabled={!hasPrev}
+                  onClick={() => hasPrev && onSelectOutletId(outlets[focusIdx - 1].id)}
+                  aria-label="Previous stop"
+                  title="Previous stop"
+                  className="min-w-[44px] min-h-[44px] -my-2 -ml-1.5 rounded-xl flex items-center justify-center text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30 cursor-pointer disabled:cursor-default active:scale-95 transition-all"
+                >
+                  <ChevronLeft size={18} />
+                </button>
+
+                <div className="min-w-0 flex items-center justify-center gap-1.5 text-[10px] font-extrabold uppercase tracking-wider truncate tabular-nums">
+                  <span className={statusToneClass}>{statusEyebrow}</span>
+                  <span className="text-[var(--text-muted)]">·</span>
+                  <span className="text-[var(--text-secondary)]">
+                    Stop {String(stopIndex).padStart(2, '0')}/{String(outlets.length).padStart(2, '0')}
+                  </span>
+                  {focusOutlet.code && (
+                    <>
+                      <span className="text-[var(--text-muted)]">·</span>
+                      <span className="font-mono text-[var(--text-muted)]">
+                        {focusOutlet.code}
                       </span>
-                    )}
+                    </>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={!hasNext}
+                  onClick={() => hasNext && onSelectOutletId(outlets[focusIdx + 1].id)}
+                  aria-label="Next stop"
+                  title="Next stop"
+                  className="min-w-[44px] min-h-[44px] -my-2 -mr-1.5 rounded-xl flex items-center justify-center text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30 cursor-pointer disabled:cursor-default active:scale-95 transition-all"
+                >
+                  <ChevronRight size={18} />
+                </button>
+              </div>
+
+              {/* Main Stop Info + Navigate + Open Details */}
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => onSelectOutletDetails(focusOutlet)}
+                  className="flex-1 min-w-0 min-h-[44px] flex items-center gap-2.5 text-left cursor-pointer active:scale-[0.99] transition-transform"
+                >
+                  <div
+                    className={`w-9 h-9 rounded-full flex items-center justify-center font-extrabold text-xs tabular-nums shrink-0 ${badgeToneClass}`}
+                  >
+                    {isDone ? <Check size={15} strokeWidth={2.8} /> : String(stopIndex).padStart(2, '0')}
                   </div>
-                  <p className="text-sm font-extrabold text-[var(--text-primary)] truncate">
-                    {focusOutlet.name}
-                  </p>
-                  <p className="text-[11px] text-[var(--text-secondary)] flex items-center gap-1.5 tabular-nums truncate mt-0.5">
-                    <Navigation size={10} className="text-[#00C8FF] shrink-0" />
-                    <span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13.5px] font-extrabold text-[var(--text-primary)] truncate">
+                      {focusOutlet.name}
+                    </p>
+                    <p className="text-[11px] text-[var(--text-secondary)] tabular-nums truncate mt-0.5">
                       {displayLeg
                         ? `${formatKm(displayLeg.distanceMeters)} · ${formatMins(
                             displayLeg.durationSeconds
                           )}${isEstimated ? ' (est.)' : ''}`
-                        : focusOutlet.branch}
-                    </span>
-                  </p>
+                        : focusOutlet.branch}{' '}
+                      <span className="text-[var(--text-muted)]">·</span>{' '}
+                      <span className="font-bold text-[#008DFF] dark:text-[#00C8FF]">
+                        {doneCount}/3
+                      </span>
+                    </p>
+                  </div>
+                </button>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {focusCoords && (
+                    <a
+                      href={navigateHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={`Navigate to ${focusOutlet.name}`}
+                      title="Open Turn-by-Turn Directions in Google Maps"
+                      className="w-11 h-11 rounded-full glass-subtle border border-[#008DFF]/35 text-[#0066FF] dark:text-[#00C8FF] hover:border-[#008DFF] flex items-center justify-center cursor-pointer active:scale-95 transition-all"
+                    >
+                      <Navigation size={16} />
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onSelectOutletDetails(focusOutlet)}
+                    aria-label={`Open ${focusOutlet.name} details`}
+                    title="Open Outlet Details"
+                    className="w-11 h-11 rounded-full btn-electric-blue flex items-center justify-center cursor-pointer active:scale-95 transition-all"
+                  >
+                    <ChevronRight size={18} />
+                  </button>
                 </div>
               </div>
-
-              <div className="w-8 h-8 rounded-full btn-electric-blue flex items-center justify-center shrink-0">
-                <ChevronRight size={16} />
-              </div>
-            </button>
+            </div>
           </div>
         )}
       </div>

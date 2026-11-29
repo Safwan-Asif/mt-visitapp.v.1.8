@@ -532,6 +532,9 @@ export default function App() {
       totalDistanceMeters?: number;
       totalDurationSeconds?: number;
       legs?: OptimizedRouteLeg[];
+      encodedPolyline?: string;
+      origin?: { lat: number; lng: number; source: 'gps' | 'old_doha_port' };
+      isOptimized?: boolean;
     }
   ) => {
     const todayKey = getTodayDohaDateKey();
@@ -545,7 +548,10 @@ export default function App() {
         notice: meta?.notice,
         totalDistanceMeters: meta?.totalDistanceMeters,
         totalDurationSeconds: meta?.totalDurationSeconds,
-        legs: meta?.legs
+        legs: meta?.legs,
+        encodedPolyline: meta?.encodedPolyline,
+        origin: meta?.origin,
+        isOptimized: meta?.isOptimized
       });
       safeSetLocalStorage(`mta_outlets_${user.username}`, JSON.stringify(nextOutlets));
     }

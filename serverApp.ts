@@ -1351,6 +1351,7 @@ export function createApiApp(): express.Express {
 
       const origin = req.body?.origin;
       const rawStops: PjpRouteStopInput[] = req.body?.stops;
+      const optimizeOrder = req.body?.optimizeOrder !== false;
       const originLat = Number(origin?.lat);
       const originLng = Number(origin?.lng);
 
@@ -1382,10 +1383,12 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ ok: false, error: 'No valid stop coordinates provided' });
       }
 
-      const cacheKey = `hq|${originLat.toFixed(3)},${originLng.toFixed(3)}|${validStops
-        .map((s) => `${s.id}:${s.lat.toFixed(4)},${s.lng.toFixed(4)}`)
-        .sort()
-        .join(';')}`;
+      const stopSignatureParts = validStops.map(
+        (s) => `${s.id}:${s.lat.toFixed(4)},${s.lng.toFixed(4)}`
+      );
+      const cacheKey = `${optimizeOrder ? 'opt2' : 'seq1'}|${originLat.toFixed(3)},${originLng.toFixed(3)}|${
+        optimizeOrder ? [...stopSignatureParts].sort().join(';') : stopSignatureParts.join(';')
+      }`;
 
       const cached = pjpRoutesCache.get(cacheKey);
       if (cached && Date.now() - cached.fetchedAt < PJP_ROUTES_CACHE_TTL_MS) {
@@ -1400,118 +1403,242 @@ export function createApiApp(): express.Express {
         });
       }
 
-      let destinationStop = validStops[0];
-      let intermediateStops: PjpRouteStopInput[] = [];
+      const computeForDestination = async (
+        destinationStop: PjpRouteStopInput,
+        intermediateStops: PjpRouteStopInput[],
+        enableWaypointOptimization: boolean
+      ) => {
+        const useOpt = enableWaypointOptimization && intermediateStops.length >= 1;
+        const requestBody: Record<string, any> = {
+          origin: {
+            location: {
+              latLng: { latitude: originLat, longitude: originLng }
+            }
+          },
+          destination: {
+            location: {
+              latLng: { latitude: destinationStop.lat, longitude: destinationStop.lng }
+            }
+          },
+          travelMode: 'DRIVE',
+          routingPreference: 'TRAFFIC_AWARE',
+          polylineQuality: 'HIGH_QUALITY'
+        };
 
-      if (validStops.length > 1) {
+        if (intermediateStops.length >= 1) {
+          requestBody.intermediates = intermediateStops.map((stop) => ({
+            location: {
+              latLng: { latitude: stop.lat, longitude: stop.lng }
+            }
+          }));
+        }
+
+        if (useOpt) {
+          requestBody.optimizeWaypointOrder = true;
+        }
+
+        const fieldMask = useOpt
+          ? 'routes.duration,routes.distanceMeters,routes.optimizedIntermediateWaypointIndex,routes.polyline.encodedPolyline,routes.legs.distanceMeters,routes.legs.duration'
+          : 'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.distanceMeters,routes.legs.duration';
+
+        const routesRes = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': apiKey,
+            'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+            'X-Goog-FieldMask': fieldMask
+          },
+          body: JSON.stringify(requestBody),
+          signal: AbortSignal.timeout(12000)
+        });
+
+        const routesJson: any = await routesRes.json().catch(() => ({}));
+        const isQuotaError =
+          routesRes.status === 429 ||
+          routesJson?.error?.status === 'RESOURCE_EXHAUSTED' ||
+          routesJson?.error?.status === 'OVER_QUERY_LIMIT';
+
+        if (isQuotaError) {
+          return {
+            ok: false as const,
+            quotaExceeded: true as const,
+            status: 429,
+            error: String(routesJson?.error?.message || 'Google Maps Platform quota reached')
+          };
+        }
+
+        if (!routesRes.ok || !Array.isArray(routesJson?.routes) || routesJson.routes.length === 0) {
+          return {
+            ok: false as const,
+            quotaExceeded: false as const,
+            status: routesRes.status >= 400 ? routesRes.status : 502,
+            error: String(routesJson?.error?.message || `Routes API error (HTTP ${routesRes.status})`)
+          };
+        }
+
+        const route = routesJson.routes[0];
+        let orderedStops: PjpRouteStopInput[];
+
+        if (useOpt && Array.isArray(route.optimizedIntermediateWaypointIndex)) {
+          orderedStops = [
+            ...route.optimizedIntermediateWaypointIndex
+              .map((idx: number) => intermediateStops[idx])
+              .filter(Boolean),
+            destinationStop
+          ];
+        } else if (intermediateStops.length >= 1) {
+          orderedStops = [...intermediateStops, destinationStop];
+        } else {
+          orderedStops = [destinationStop];
+        }
+
+        const orderedIds = orderedStops.map((s) => s.id);
+        const rawLegs = Array.isArray(route.legs) ? route.legs : [];
+        const legs: PjpOptimizedLegResponse[] = orderedIds.map((stopId, idx) => ({
+          fromId: idx === 0 ? 'origin' : orderedIds[idx - 1],
+          toId: stopId,
+          distanceMeters: Number(rawLegs[idx]?.distanceMeters || 0),
+          durationSeconds: parseGoogleDurationSeconds(rawLegs[idx]?.duration)
+        }));
+
+        return {
+          ok: true as const,
+          orderedIds,
+          legs,
+          totalDistanceMeters: Number(route.distanceMeters || 0),
+          totalDurationSeconds: parseGoogleDurationSeconds(route.duration),
+          encodedPolyline: String(route.polyline?.encodedPolyline || '')
+        };
+      };
+
+      type SuccessRouteCandidate = {
+        ok: true;
+        orderedIds: string[];
+        legs: PjpOptimizedLegResponse[];
+        totalDistanceMeters: number;
+        totalDurationSeconds: number;
+        encodedPolyline: string;
+      };
+
+      let bestResult: SuccessRouteCandidate | undefined;
+
+      if (!optimizeOrder || validStops.length <= 1) {
+        const destinationStop = validStops[validStops.length - 1];
+        const intermediateStops = validStops.slice(0, -1);
+        const resCandidate = await computeForDestination(destinationStop, intermediateStops, false);
+        if (!resCandidate.ok) {
+          return res.status(resCandidate.status).json({
+            ok: false,
+            quotaExceeded: resCandidate.quotaExceeded || undefined,
+            error: resCandidate.error
+          });
+        }
+        bestResult = resCandidate;
+      } else {
+        // End-to-end optimization: evaluate candidate terminal stops instead of locking farthest only
+        const candidateDestIndices = new Set<number>();
+
+        // 1) Nearest-neighbor tour terminal stop (natural open-ended route end)
+        const remaining = validStops.map((stop, idx) => ({ stop, idx }));
+        let curLat = originLat;
+        let curLng = originLng;
+        let nnLastIdx = 0;
+        while (remaining.length > 0) {
+          let bestPick = 0;
+          let minD = Infinity;
+          for (let i = 0; i < remaining.length; i++) {
+            const d = haversineMeters(curLat, curLng, remaining[i].stop.lat, remaining[i].stop.lng);
+            if (d < minD) {
+              minD = d;
+              bestPick = i;
+            }
+          }
+          const [picked] = remaining.splice(bestPick, 1);
+          curLat = picked.stop.lat;
+          curLng = picked.stop.lng;
+          nnLastIdx = picked.idx;
+        }
+        candidateDestIndices.add(nnLastIdx);
+
+        // 2) Farthest stop from origin (good when stops radiate outward along one corridor)
         let farthestIdx = 0;
-        let maxDist = -1;
+        let maxOriginDist = -1;
         validStops.forEach((stop, idx) => {
           const d = haversineMeters(originLat, originLng, stop.lat, stop.lng);
-          if (d > maxDist) {
-            maxDist = d;
+          if (d > maxOriginDist) {
+            maxOriginDist = d;
             farthestIdx = idx;
           }
         });
-        destinationStop = validStops[farthestIdx];
-        intermediateStops = validStops.filter((_, idx) => idx !== farthestIdx);
+        candidateDestIndices.add(farthestIdx);
+
+        // 3) Current schedule last stop (respects planned closing area if competitive)
+        if (validStops.length === 2) {
+          candidateDestIndices.add(0);
+          candidateDestIndices.add(1);
+        } else if (candidateDestIndices.size < 3) {
+          candidateDestIndices.add(validStops.length - 1);
+        }
+
+        const candidateResults = await Promise.all(
+          Array.from(candidateDestIndices)
+            .slice(0, 3)
+            .map((destIdx) =>
+              computeForDestination(
+                validStops[destIdx],
+                validStops.filter((_, idx) => idx !== destIdx),
+                true
+              )
+            )
+        );
+
+        const quotaErr = candidateResults.find(
+          (r): r is Extract<typeof r, { ok: false }> => !r.ok && r.quotaExceeded
+        );
+        if (quotaErr) {
+          return res.status(429).json({
+            ok: false,
+            quotaExceeded: true,
+            error: quotaErr.error
+          });
+        }
+
+        const validResults = candidateResults.filter(
+          (r): r is SuccessRouteCandidate => r.ok
+        );
+
+        if (validResults.length === 0) {
+          const firstErr = candidateResults.find(
+            (r): r is Extract<typeof r, { ok: false }> => !r.ok
+          );
+          return res.status(firstErr ? firstErr.status : 502).json({
+            ok: false,
+            error: firstErr ? firstErr.error : 'Unable to optimize PJP driving route'
+          });
+        }
+
+        bestResult = validResults.sort((a, b) => {
+          if (a.totalDurationSeconds !== b.totalDurationSeconds) {
+            return a.totalDurationSeconds - b.totalDurationSeconds;
+          }
+          return a.totalDistanceMeters - b.totalDistanceMeters;
+        })[0];
       }
 
-      const useOptimization = intermediateStops.length >= 1;
-      const requestBody: Record<string, any> = {
-        origin: {
-          location: {
-            latLng: { latitude: originLat, longitude: originLng }
-          }
-        },
-        destination: {
-          location: {
-            latLng: { latitude: destinationStop.lat, longitude: destinationStop.lng }
-          }
-        },
-        travelMode: 'DRIVE',
-        routingPreference: 'TRAFFIC_AWARE',
-        polylineQuality: 'HIGH_QUALITY'
-      };
-
-      if (useOptimization) {
-        requestBody.intermediates = intermediateStops.map((stop) => ({
-          location: {
-            latLng: { latitude: stop.lat, longitude: stop.lng }
-          }
-        }));
-        requestBody.optimizeWaypointOrder = true;
-      }
-
-      const fieldMask = useOptimization
-        ? 'routes.duration,routes.distanceMeters,routes.optimizedIntermediateWaypointIndex,routes.polyline.encodedPolyline,routes.legs.distanceMeters,routes.legs.duration'
-        : 'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.distanceMeters,routes.legs.duration';
-
-      const routesRes = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Goog-Api-Key': apiKey,
-          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
-          'X-Goog-FieldMask': fieldMask
-        },
-        body: JSON.stringify(requestBody),
-        signal: AbortSignal.timeout(12000)
-      });
-
-      const routesJson: any = await routesRes.json().catch(() => ({}));
-
-      const isQuotaError =
-        routesRes.status === 429 ||
-        routesJson?.error?.status === 'RESOURCE_EXHAUSTED' ||
-        routesJson?.error?.status === 'OVER_QUERY_LIMIT';
-
-      if (isQuotaError) {
-        return res.status(429).json({
+      if (!bestResult) {
+        return res.status(502).json({
           ok: false,
-          quotaExceeded: true,
-          error: routesJson?.error?.message || 'Google Maps Platform quota reached'
+          error: 'Unable to compute PJP driving route'
         });
       }
-
-      if (!routesRes.ok || !Array.isArray(routesJson?.routes) || routesJson.routes.length === 0) {
-        return res.status(routesRes.status >= 400 ? routesRes.status : 502).json({
-          ok: false,
-          error: routesJson?.error?.message || `Routes API error (HTTP ${routesRes.status})`
-        });
-      }
-
-      const route = routesJson.routes[0];
-      let orderedStops: PjpRouteStopInput[];
-
-      if (useOptimization && Array.isArray(route.optimizedIntermediateWaypointIndex)) {
-        orderedStops = [
-          ...route.optimizedIntermediateWaypointIndex
-            .map((idx: number) => intermediateStops[idx])
-            .filter(Boolean),
-          destinationStop
-        ];
-      } else if (useOptimization) {
-        orderedStops = [...intermediateStops, destinationStop];
-      } else {
-        orderedStops = [destinationStop];
-      }
-
-      const orderedIds = orderedStops.map((s) => s.id);
-      const rawLegs = Array.isArray(route.legs) ? route.legs : [];
-      const legs: PjpOptimizedLegResponse[] = orderedIds.map((stopId, idx) => ({
-        fromId: idx === 0 ? 'origin' : orderedIds[idx - 1],
-        toId: stopId,
-        distanceMeters: Number(rawLegs[idx]?.distanceMeters || 0),
-        durationSeconds: parseGoogleDurationSeconds(rawLegs[idx]?.duration)
-      }));
 
       const resultPayload = {
-        orderedIds,
-        legs,
-        totalDistanceMeters: Number(route.distanceMeters || 0),
-        totalDurationSeconds: parseGoogleDurationSeconds(route.duration),
-        encodedPolyline: String(route.polyline?.encodedPolyline || '')
+        orderedIds: bestResult.orderedIds,
+        legs: bestResult.legs,
+        totalDistanceMeters: bestResult.totalDistanceMeters,
+        totalDurationSeconds: bestResult.totalDurationSeconds,
+        encodedPolyline: bestResult.encodedPolyline
       };
 
       pjpRoutesCache.set(cacheKey, {

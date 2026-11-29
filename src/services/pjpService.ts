@@ -256,18 +256,22 @@ export interface OptimizedPjpRouteResult {
   totalDurationSeconds: number;
   encodedPolyline: string;
   origin: { lat: number; lng: number; source: 'gps' | 'old_doha_port' };
+  isOptimized?: boolean;
 }
 
 export async function optimizePjpRouteWithGoogleMaps(
   origin: { lat: number; lng: number; source: 'gps' | 'old_doha_port' },
-  stops: Array<{ id: string; lat: number; lng: number }>
+  stops: Array<{ id: string; lat: number; lng: number }>,
+  options?: { optimizeOrder?: boolean }
 ): Promise<OptimizedPjpRouteResult> {
+  const optimizeOrder = options?.optimizeOrder !== false;
   const response = await fetch('/api/pjp/optimize-route', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       origin: { lat: origin.lat, lng: origin.lng },
-      stops
+      stops,
+      optimizeOrder
     })
   });
 
@@ -1153,6 +1157,9 @@ export interface SavedCustomPjpRoute {
   totalDistanceMeters?: number;
   totalDurationSeconds?: number;
   legs?: OptimizedRouteLeg[];
+  encodedPolyline?: string;
+  origin?: { lat: number; lng: number; source: 'gps' | 'old_doha_port' };
+  isOptimized?: boolean;
 }
 
 export function getTodayDohaDateKey(): string {
@@ -1191,6 +1198,17 @@ export function loadTodayCustomPjpRoute(username?: string): SavedCustomPjpRoute 
       Array.isArray(parsed.orderedIds) &&
       parsed.orderedIds.length > 0
     ) {
+      const validOrigin =
+        parsed.origin &&
+        Number.isFinite(parsed.origin.lat) &&
+        Number.isFinite(parsed.origin.lng)
+          ? {
+              lat: Number(parsed.origin.lat),
+              lng: Number(parsed.origin.lng),
+              source:
+                parsed.origin.source === 'gps' ? ('gps' as const) : ('old_doha_port' as const)
+            }
+          : undefined;
       return {
         date: parsed.date,
         orderedIds: parsed.orderedIds.map((id) => String(id)),
@@ -1199,7 +1217,11 @@ export function loadTodayCustomPjpRoute(username?: string): SavedCustomPjpRoute 
           typeof parsed.totalDistanceMeters === 'number' ? parsed.totalDistanceMeters : undefined,
         totalDurationSeconds:
           typeof parsed.totalDurationSeconds === 'number' ? parsed.totalDurationSeconds : undefined,
-        legs: Array.isArray(parsed.legs) ? parsed.legs : undefined
+        legs: Array.isArray(parsed.legs) ? parsed.legs : undefined,
+        encodedPolyline:
+          typeof parsed.encodedPolyline === 'string' ? parsed.encodedPolyline : undefined,
+        origin: validOrigin,
+        isOptimized: typeof parsed.isOptimized === 'boolean' ? parsed.isOptimized : undefined
       };
     }
 
@@ -1236,6 +1258,73 @@ export function clearTodayCustomPjpRoute(username?: string): void {
     localStorage.removeItem(`mta_custom_pjp_${username}`);
   } catch {
     // Ignore storage errors
+  }
+}
+
+export function loadTodayBaselinePjpRoute(
+  username: string | undefined,
+  orderedSignature: string
+): OptimizedPjpRouteResult | null {
+  const key = `mta_baseline_pjp_${username || 'anon'}`;
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const todayKey = getTodayDohaDateKey();
+    if (
+      parsed &&
+      parsed.date === todayKey &&
+      parsed.signature === orderedSignature &&
+      Array.isArray(parsed.orderedIds) &&
+      parsed.origin &&
+      Number.isFinite(parsed.origin.lat) &&
+      Number.isFinite(parsed.origin.lng)
+    ) {
+      return {
+        orderedIds: parsed.orderedIds.map((id: unknown) => String(id)),
+        legs: Array.isArray(parsed.legs) ? parsed.legs : [],
+        totalDistanceMeters: Number(parsed.totalDistanceMeters || 0),
+        totalDurationSeconds: Number(parsed.totalDurationSeconds || 0),
+        encodedPolyline: String(parsed.encodedPolyline || ''),
+        origin: {
+          lat: Number(parsed.origin.lat),
+          lng: Number(parsed.origin.lng),
+          source: parsed.origin.source === 'gps' ? 'gps' : 'old_doha_port'
+        },
+        isOptimized: false
+      };
+    }
+    if (parsed?.date && parsed.date !== todayKey) {
+      localStorage.removeItem(key);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveTodayBaselinePjpRoute(
+  username: string | undefined,
+  orderedSignature: string,
+  route: OptimizedPjpRouteResult
+): void {
+  const key = `mta_baseline_pjp_${username || 'anon'}`;
+  try {
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        date: getTodayDohaDateKey(),
+        signature: orderedSignature,
+        orderedIds: route.orderedIds,
+        legs: route.legs,
+        totalDistanceMeters: route.totalDistanceMeters,
+        totalDurationSeconds: route.totalDurationSeconds,
+        encodedPolyline: route.encodedPolyline,
+        origin: route.origin
+      })
+    );
+  } catch {
+    // Ignore storage quota errors
   }
 }
 

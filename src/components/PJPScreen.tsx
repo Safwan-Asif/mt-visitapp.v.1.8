@@ -1,5 +1,15 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
-import { MapPin, ArrowRight, Eye } from 'lucide-react';
+import {
+  MapPin,
+  ArrowRight,
+  Eye,
+  ChevronLeft,
+  ChevronRight,
+  Sparkles,
+  RotateCcw,
+  Plus,
+  Navigation
+} from 'lucide-react';
 import {
   CategoryAuditRecord,
   Outlet,
@@ -13,14 +23,18 @@ import {
   OptimizedPjpRouteResult,
   OptimizedRouteLeg,
   getCachedLivePjpData,
+  loadTodayBaselinePjpRoute,
   loadTodayCustomPjpRoute,
   optimizePjpRouteWithGoogleMaps,
-  resolveOutletCoordinates
+  resolveOutletCoordinates,
+  saveTodayBaselinePjpRoute,
+  saveTodayCustomPjpRoute
 } from '../services/pjpService';
 import { PjpGoogleMap, PjpMapOutletItem } from './PjpGoogleMap';
 import { PjpLandingView } from './pjp/PjpLandingView';
 import { PjpListView } from './pjp/PjpListView';
 import { PjpMapView } from './pjp/PjpMapView';
+import { SegmentedPillSwitch } from './pjp/PjpPrimitives';
 import { PreVisitOutletDetailsView } from './pjp/PreVisitOutletDetailsView';
 
 type PjpStage = 'landing' | 'route' | 'details';
@@ -42,6 +56,9 @@ interface PJPScreenProps {
       totalDistanceMeters?: number;
       totalDurationSeconds?: number;
       legs?: OptimizedRouteLeg[];
+      encodedPolyline?: string;
+      origin?: { lat: number; lng: number; source: 'gps' | 'old_doha_port' };
+      isOptimized?: boolean;
     }
   ) => void;
   onBackToGeoIntel?: () => void;
@@ -135,6 +152,13 @@ function nearestNeighborOrder(
   return result;
 }
 
+function pickInitialOutletId(list: Outlet[]): string | null {
+  const firstPending = list.find(
+    (o) => !Object.values(o.progress).every((s) => s === 'Completed')
+  );
+  return firstPending?.id || list[0]?.id || null;
+}
+
 function resolveStartOrigin(): Promise<{
   lat: number;
   lng: number;
@@ -193,6 +217,20 @@ function resolveStartOrigin(): Promise<{
   });
 }
 
+function formatKm(meters?: number): string {
+  if (!meters || meters <= 0) return '—';
+  return `${(meters / 1000).toFixed(1)} km`;
+}
+
+function formatMins(seconds?: number): string {
+  if (!seconds || seconds <= 0) return '';
+  const mins = Math.max(1, Math.round(seconds / 60));
+  if (mins < 60) return `${mins} min`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
+}
+
 const VIEW_MODE_KEY = 'mta_pjp_view_mode_v2';
 
 export const PJPScreen: React.FC<PJPScreenProps> = ({
@@ -241,9 +279,21 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
 
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
+  const [isFetchingBaselineRoute, setIsFetchingBaselineRoute] = useState<boolean>(false);
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
   const [optimizedRoute, setOptimizedRoute] = useState<OptimizedPjpRouteResult | null>(null);
+  const [resolvedOrigin, setResolvedOrigin] = useState<{
+    lat: number;
+    lng: number;
+    source: 'gps' | 'old_doha_port';
+  }>({
+    lat: OLD_DOHA_PORT_FALLBACK.lat,
+    lng: OLD_DOHA_PORT_FALLBACK.lng,
+    source: 'old_doha_port'
+  });
+
   const toastTimerRef = useRef<number | null>(null);
+  const attemptedBaselineSigRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setSavedToast(msg);
@@ -288,8 +338,8 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
   }, [outlets, assignedPool, isCustomRoute]);
 
   const [routeIds, setRouteIds] = useState<string[]>(() => fixedOutlets.map((o) => o.id));
-  const [activeDetailOutletId, setActiveDetailOutletId] = useState<string | null>(
-    () => fixedOutlets[0]?.id || null
+  const [activeDetailOutletId, setActiveDetailOutletId] = useState<string | null>(() =>
+    pickInitialOutletId(fixedOutlets)
   );
 
   const fixedSignature = useMemo(() => fixedOutlets.map((o) => o.id).join('|'), [fixedOutlets]);
@@ -297,6 +347,7 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
     setRouteIds(fixedOutlets.map((o) => o.id));
   }, [fixedSignature, isCustomRoute]);
 
+  // Hydrate saved custom route (including encodedPolyline, origin, and isOptimized)
   useEffect(() => {
     if (!isCustomRoute) {
       setOptimizedRoute(null);
@@ -308,6 +359,14 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
       if (saved.notice) {
         setRouteNotice(saved.notice);
       }
+      const savedOrigin = saved.origin || {
+        lat: OLD_DOHA_PORT_FALLBACK.lat,
+        lng: OLD_DOHA_PORT_FALLBACK.lng,
+        source: 'old_doha_port' as const
+      };
+      if (saved.origin) {
+        setResolvedOrigin(saved.origin);
+      }
       if (
         typeof saved.totalDistanceMeters === 'number' &&
         typeof saved.totalDurationSeconds === 'number'
@@ -317,12 +376,9 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
           legs: saved.legs || [],
           totalDistanceMeters: saved.totalDistanceMeters,
           totalDurationSeconds: saved.totalDurationSeconds,
-          encodedPolyline: '',
-          origin: {
-            lat: OLD_DOHA_PORT_FALLBACK.lat,
-            lng: OLD_DOHA_PORT_FALLBACK.lng,
-            source: 'old_doha_port'
-          }
+          encodedPolyline: saved.encodedPolyline || '',
+          origin: savedOrigin,
+          isOptimized: saved.isOptimized ?? true
         });
       }
     }
@@ -340,6 +396,22 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
       .filter((o): o is Outlet => Boolean(o));
   }, [routeIds, catalogById]);
 
+  const scheduledSignature = useMemo(
+    () => scheduledRouteOutlets.map((o) => o.id).join('|'),
+    [scheduledRouteOutlets]
+  );
+
+  // Ensure active selection stays valid and starts on first incomplete stop
+  useEffect(() => {
+    if (scheduledRouteOutlets.length === 0) {
+      setActiveDetailOutletId(null);
+      return;
+    }
+    if (!activeDetailOutletId || !scheduledRouteOutlets.some((o) => o.id === activeDetailOutletId)) {
+      setActiveDetailOutletId(pickInitialOutletId(scheduledRouteOutlets));
+    }
+  }, [scheduledRouteOutlets, activeDetailOutletId]);
+
   const outletCoordsRecord = useMemo(() => {
     const rec: Record<string, { lat: number; lng: number }> = {};
     fixedOutlets.forEach((o, idx) => {
@@ -347,6 +419,154 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
     });
     return rec;
   }, [fixedOutlets]);
+
+  // Auto-draw baseline road route when entering PJP Route (or when stops change without a polyline)
+  useEffect(() => {
+    if (stage !== 'route' || scheduledRouteOutlets.length === 0 || isOptimizing) {
+      return;
+    }
+
+    const currentSig = scheduledSignature;
+    if (
+      optimizedRoute &&
+      optimizedRoute.encodedPolyline &&
+      optimizedRoute.orderedIds.join('|') === currentSig
+    ) {
+      return;
+    }
+
+    if (!isCustomRoute) {
+      const cachedBaseline = loadTodayBaselinePjpRoute(executive?.username, currentSig);
+      if (cachedBaseline && cachedBaseline.encodedPolyline) {
+        setOptimizedRoute(cachedBaseline);
+        setResolvedOrigin(cachedBaseline.origin);
+        attemptedBaselineSigRef.current = currentSig;
+        return;
+      }
+    }
+
+    if (attemptedBaselineSigRef.current === currentSig) {
+      return;
+    }
+    attemptedBaselineSigRef.current = currentSig;
+
+    let cancelled = false;
+    setIsFetchingBaselineRoute(true);
+
+    (async () => {
+      try {
+        const origin = await resolveStartOrigin();
+        if (cancelled) return;
+        setResolvedOrigin(origin);
+
+        const waypoints = scheduledRouteOutlets.map((o, idx) => {
+          const c = outletCoordsRecord[o.id] || resolveOutletCoordinates(o, idx);
+          return { id: o.id, lat: c.lat, lng: c.lng };
+        });
+
+        const res = await optimizePjpRouteWithGoogleMaps(origin, waypoints, {
+          optimizeOrder: false
+        });
+        if (cancelled || !res) return;
+
+        const hydrated: OptimizedPjpRouteResult = {
+          ...res,
+          origin,
+          isOptimized: isCustomRoute ? (optimizedRoute?.isOptimized ?? true) : false
+        };
+        setOptimizedRoute(hydrated);
+
+        if (isCustomRoute && executive?.username) {
+          const existingSaved = loadTodayCustomPjpRoute(executive.username);
+          if (existingSaved) {
+            saveTodayCustomPjpRoute(executive.username, {
+              ...existingSaved,
+              legs: res.legs.length > 0 ? res.legs : existingSaved.legs,
+              totalDistanceMeters:
+                res.totalDistanceMeters || existingSaved.totalDistanceMeters,
+              totalDurationSeconds:
+                res.totalDurationSeconds || existingSaved.totalDurationSeconds,
+              encodedPolyline: res.encodedPolyline,
+              origin
+            });
+          }
+        } else {
+          saveTodayBaselinePjpRoute(executive?.username, currentSig, hydrated);
+        }
+      } catch {
+        // Silent fallback: map draws dashed straight sequence polyline
+      } finally {
+        if (!cancelled) {
+          setIsFetchingBaselineRoute(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    stage,
+    scheduledRouteOutlets,
+    scheduledSignature,
+    isOptimizing,
+    isCustomRoute,
+    optimizedRoute,
+    outletCoordsRecord,
+    executive?.username
+  ]);
+
+  const handleRefreshOrigin = useCallback(async () => {
+    if (scheduledRouteOutlets.length === 0) return;
+    setIsFetchingBaselineRoute(true);
+    try {
+      const origin = await resolveStartOrigin();
+      setResolvedOrigin(origin);
+      const waypoints = scheduledRouteOutlets.map((o, idx) => {
+        const c = outletCoordsRecord[o.id] || resolveOutletCoordinates(o, idx);
+        return { id: o.id, lat: c.lat, lng: c.lng };
+      });
+      const res = await optimizePjpRouteWithGoogleMaps(origin, waypoints, {
+        optimizeOrder: false
+      });
+      if (res) {
+        const nextRoute: OptimizedPjpRouteResult = {
+          ...res,
+          origin,
+          isOptimized: Boolean(optimizedRoute?.isOptimized)
+        };
+        setOptimizedRoute(nextRoute);
+        if (isCustomRoute && executive?.username) {
+          const existingSaved = loadTodayCustomPjpRoute(executive.username);
+          if (existingSaved) {
+            saveTodayCustomPjpRoute(executive.username, {
+              ...existingSaved,
+              legs: res.legs.length > 0 ? res.legs : existingSaved.legs,
+              totalDistanceMeters:
+                res.totalDistanceMeters || existingSaved.totalDistanceMeters,
+              totalDurationSeconds:
+                res.totalDurationSeconds || existingSaved.totalDurationSeconds,
+              encodedPolyline: res.encodedPolyline,
+              origin
+            });
+          }
+        } else {
+          saveTodayBaselinePjpRoute(executive?.username, scheduledSignature, nextRoute);
+        }
+      }
+    } catch {
+      // Ignore refresh failure
+    } finally {
+      setIsFetchingBaselineRoute(false);
+    }
+  }, [
+    scheduledRouteOutlets,
+    scheduledSignature,
+    outletCoordsRecord,
+    optimizedRoute?.isOptimized,
+    isCustomRoute,
+    executive?.username
+  ]);
 
   const runRouteOptimization = useCallback(
     async (targetList: Outlet[]) => {
@@ -360,6 +580,8 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
           legs: OptimizedRouteLeg[];
           totalDistanceMeters: number;
           totalDurationSeconds: number;
+          encodedPolyline?: string;
+          origin?: { lat: number; lng: number; source: 'gps' | 'old_doha_port' };
         },
         noticeLabel: string
       ) => {
@@ -368,6 +590,8 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
           ...o,
           sequence: `${idx + 1} of ${total}`
         }));
+        const nextSig = finalized.map((o) => o.id).join('|');
+        attemptedBaselineSigRef.current = nextSig;
         setRouteIds(finalized.map((o) => o.id));
         setRouteNotice(noticeLabel);
         if (onSaveCustomRoute) {
@@ -375,7 +599,10 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
             notice: noticeLabel,
             totalDistanceMeters: metrics.totalDistanceMeters,
             totalDurationSeconds: metrics.totalDurationSeconds,
-            legs: metrics.legs
+            legs: metrics.legs,
+            encodedPolyline: metrics.encodedPolyline,
+            origin: metrics.origin,
+            isOptimized: true
           });
         }
         showToast('Route optimised & saved for today — resets automatically tomorrow');
@@ -383,11 +610,14 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
 
       try {
         const origin = await resolveStartOrigin();
+        setResolvedOrigin(origin);
         const waypoints = targetList.map((o, idx) => {
           const c = outletCoordsRecord[o.id] || resolveOutletCoordinates(o, idx);
           return { id: o.id, lat: c.lat, lng: c.lng };
         });
-        const res = await optimizePjpRouteWithGoogleMaps(origin, waypoints);
+        const res = await optimizePjpRouteWithGoogleMaps(origin, waypoints, {
+          optimizeOrder: true
+        });
         if (res && res.orderedIds.length === targetList.length) {
           const mapById = new Map<string, Outlet>();
           targetList.forEach((o) => mapById.set(o.id, o));
@@ -397,14 +627,17 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
           if (reorderedOutlets.length === targetList.length) {
             setOptimizedRoute({
               ...res,
-              origin
+              origin,
+              isOptimized: true
             });
             persistOptimized(
               reorderedOutlets,
               {
                 legs: res.legs,
                 totalDistanceMeters: res.totalDistanceMeters,
-                totalDurationSeconds: res.totalDurationSeconds
+                totalDurationSeconds: res.totalDurationSeconds,
+                encodedPolyline: res.encodedPolyline,
+                origin
               },
               'Optimised Today · Resets Midnight'
             );
@@ -420,15 +653,21 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
           totalDistanceMeters: est.totalDistanceMeters,
           totalDurationSeconds: est.totalDurationSeconds,
           encodedPolyline: '',
-          origin
+          origin,
+          isOptimized: true
         });
-        persistOptimized(fallbackOrdered, est, 'Optimised Today · Resets Midnight');
+        persistOptimized(
+          fallbackOrdered,
+          { ...est, encodedPolyline: '', origin },
+          'Optimised Today · Resets Midnight'
+        );
       } catch {
         const origin = {
           lat: OLD_DOHA_PORT_FALLBACK.lat,
           lng: OLD_DOHA_PORT_FALLBACK.lng,
           source: 'old_doha_port' as const
         };
+        setResolvedOrigin(origin);
         const fallbackOrdered = nearestNeighborOrder(origin, targetList, outletCoordsRecord);
         const est = estimateRoadSequenceMetrics(origin, fallbackOrdered, outletCoordsRecord);
         setOptimizedRoute({
@@ -437,9 +676,14 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
           totalDistanceMeters: est.totalDistanceMeters,
           totalDurationSeconds: est.totalDurationSeconds,
           encodedPolyline: '',
-          origin
+          origin,
+          isOptimized: true
         });
-        persistOptimized(fallbackOrdered, est, 'Optimised Today · Resets Midnight');
+        persistOptimized(
+          fallbackOrdered,
+          { ...est, encodedPolyline: '', origin },
+          'Optimised Today · Resets Midnight'
+        );
       } finally {
         setIsOptimizing(false);
       }
@@ -448,6 +692,7 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
   );
 
   const handleResetToSchedule = useCallback(() => {
+    attemptedBaselineSigRef.current = null;
     setOptimizedRoute(null);
     setRouteNotice(null);
     if (onResetCustomRoute) {
@@ -467,9 +712,8 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
   }, [optimizedRoute]);
 
   const defaultEstimatedMetrics = useMemo(() => {
-    const origin = { lat: OLD_DOHA_PORT_FALLBACK.lat, lng: OLD_DOHA_PORT_FALLBACK.lng };
-    return estimateRoadSequenceMetrics(origin, scheduledRouteOutlets, outletCoordsRecord);
-  }, [scheduledRouteOutlets, outletCoordsRecord]);
+    return estimateRoadSequenceMetrics(resolvedOrigin, scheduledRouteOutlets, outletCoordsRecord);
+  }, [resolvedOrigin, scheduledRouteOutlets, outletCoordsRecord]);
 
   const estimatedLegsById = useMemo(() => {
     const map: Record<string, OptimizedRouteLeg> = {};
@@ -480,17 +724,30 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
   }, [defaultEstimatedMetrics]);
 
   const displayDistanceMeters =
-    optimizedRoute?.totalDistanceMeters ?? defaultEstimatedMetrics.totalDistanceMeters;
+    optimizedRoute?.totalDistanceMeters && optimizedRoute.totalDistanceMeters > 0
+      ? optimizedRoute.totalDistanceMeters
+      : defaultEstimatedMetrics.totalDistanceMeters;
   const displayDurationSeconds =
-    optimizedRoute?.totalDurationSeconds ?? defaultEstimatedMetrics.totalDurationSeconds;
+    optimizedRoute?.totalDurationSeconds && optimizedRoute.totalDurationSeconds > 0
+      ? optimizedRoute.totalDurationSeconds
+      : defaultEstimatedMetrics.totalDurationSeconds;
+
+  const firstPendingOutletId = useMemo(() => {
+    return (
+      scheduledRouteOutlets.find(
+        (o) => !Object.values(o.progress).every((s) => s === 'Completed')
+      )?.id || null
+    );
+  }, [scheduledRouteOutlets]);
 
   const activeDetailOutlet = useMemo(() => {
     return (
       catalogById.get(activeDetailOutletId || '') ||
+      catalogById.get(firstPendingOutletId || '') ||
       scheduledRouteOutlets[0] ||
       null
     );
-  }, [catalogById, activeDetailOutletId, scheduledRouteOutlets]);
+  }, [catalogById, activeDetailOutletId, firstPendingOutletId, scheduledRouteOutlets]);
 
   const mapItems: PjpMapOutletItem[] = useMemo(() => {
     return scheduledRouteOutlets.map((o, idx) => {
@@ -531,12 +788,22 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
   const activeStopIndex = activeDetailOutlet
     ? Math.max(1, scheduledRouteOutlets.findIndex((o) => o.id === activeDetailOutlet.id) + 1)
     : 1;
+  const activeIdx0 = activeStopIndex - 1;
+  const activeHasPrev = activeIdx0 > 0;
+  const activeHasNext = activeIdx0 >= 0 && activeIdx0 < scheduledRouteOutlets.length - 1;
+  const activeIsNext = Boolean(activeDetailOutlet && activeDetailOutlet.id === firstPendingOutletId);
+  const activeCoords = activeDetailOutlet
+    ? outletCoordsRecord[activeDetailOutlet.id] ||
+      resolveOutletCoordinates(activeDetailOutlet, Math.max(0, activeIdx0))
+    : null;
+  const activeLeg = activeDetailOutlet
+    ? legByOutletId[activeDetailOutlet.id] || estimatedLegsById[activeDetailOutlet.id]
+    : undefined;
+  const activeLegIsEst = activeDetailOutlet
+    ? !legByOutletId[activeDetailOutlet.id] && Boolean(estimatedLegsById[activeDetailOutlet.id])
+    : false;
 
-  const mapOrigin = optimizedRoute?.origin || {
-    lat: OLD_DOHA_PORT_FALLBACK.lat,
-    lng: OLD_DOHA_PORT_FALLBACK.lng,
-    source: 'old_doha_port' as const
-  };
+  const mapOrigin = optimizedRoute?.origin || resolvedOrigin;
 
   return (
     <div className="flex-1 flex flex-col w-full h-full overflow-hidden select-none pjp-atmospheric-canvas">
@@ -557,25 +824,98 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
 
           {stage === 'route' && (
             <>
+              {/* Unified Top Bar + Mobile List/Map Switch (shared smoothly across List and Map) */}
+              <div className="px-3.5 pt-2.5 md:px-0 md:pt-0 shrink-0">
+                <div className="flex items-center justify-between gap-2 pb-2.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setStage('landing')}
+                      aria-label="Back to PJP Landing"
+                      className="w-10 h-10 rounded-full glass-panel flex items-center justify-center text-[var(--text-primary)] hover:border-[#008DFF] transition-colors cursor-pointer active:scale-95 shrink-0"
+                    >
+                      <ChevronLeft size={19} />
+                    </button>
+                    <h2 className="font-heading font-extrabold text-[26px] leading-none tracking-tight text-[var(--text-primary)] truncate">
+                      PJP Route
+                    </h2>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isCustomRoute && (
+                      <button
+                        type="button"
+                        onClick={handleResetToSchedule}
+                        title="Reset to scheduled PJP order"
+                        className="h-9 px-2.5 rounded-full glass-subtle text-[11px] font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1 cursor-pointer active:scale-95"
+                      >
+                        <RotateCcw size={12} />
+                        <span>Reset</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => runRouteOptimization(scheduledRouteOutlets)}
+                      disabled={isOptimizing || scheduledRouteOutlets.length === 0}
+                      className="h-9 px-3 rounded-full btn-electric-blue text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 active:scale-95"
+                    >
+                      <Sparkles size={13} className={isOptimizing ? 'animate-spin' : ''} />
+                      <span>{isOptimizing ? 'Optimising…' : 'Optimise'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={onOpenAddModal}
+                      aria-label="Add Unmapped Store"
+                      title="Add Unmapped Store"
+                      className="w-9 h-9 rounded-full glass-panel flex items-center justify-center text-[#008DFF] dark:text-[#00C8FF] hover:border-[#008DFF] cursor-pointer active:scale-95"
+                    >
+                      <Plus size={16} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Mobile List | Map Switch */}
+                <div className="pb-2.5 md:hidden">
+                  <SegmentedPillSwitch
+                    value={viewMode}
+                    onChange={handleChangeViewMode}
+                    layoutId="pjp-list-map-switch"
+                    options={[
+                      { value: 'list', label: 'List' },
+                      { value: 'map', label: 'Map' }
+                    ]}
+                  />
+                </div>
+
+                {/* Optimise / Reset Toast */}
+                {savedToast && (
+                  <div className="mb-2.5 px-3.5 py-2 rounded-2xl bg-[#22C55E]/15 border border-[#22C55E]/40 text-xs font-bold text-[#15803D] dark:text-[#4ADE80]">
+                    {savedToast}
+                  </div>
+                )}
+              </div>
+
               {/* Mobile switches between List & Map; Desktop keeps List in Left Column while Map sits in Right Column */}
-              <div className={viewMode === 'map' ? 'hidden md:flex md:flex-1 md:flex-col md:min-h-0' : 'flex-1 flex flex-col min-h-0'}>
+              <div
+                className={
+                  viewMode === 'map'
+                    ? 'hidden md:flex md:flex-1 md:flex-col md:min-h-0'
+                    : 'flex-1 flex flex-col min-h-0'
+                }
+              >
                 <PjpListView
                   outlets={scheduledRouteOutlets}
                   selectedOutletId={activeDetailOutlet?.id || null}
-                  viewMode={viewMode}
-                  onChangeViewMode={handleChangeViewMode}
-                  onBackToLanding={() => setStage('landing')}
                   onSelectOutletDetails={openOutletDetails}
                   isOptimizing={isOptimizing}
                   isCustomRoute={isCustomRoute}
                   routeNotice={routeNotice}
-                  onAutoOptimise={() => runRouteOptimization(scheduledRouteOutlets)}
-                  onResetRoute={handleResetToSchedule}
-                  onOpenAddModal={onOpenAddModal}
                   legByOutletId={legByOutletId}
                   totalDistanceMeters={displayDistanceMeters}
                   totalDurationSeconds={displayDurationSeconds}
-                  savedToast={savedToast}
+                  hideTopControls={true}
                 />
               </div>
 
@@ -587,16 +927,12 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
                     selectedOutletId={activeDetailOutlet?.id || null}
                     onSelectOutletId={setActiveDetailOutletId}
                     onSelectOutletDetails={openOutletDetails}
-                    viewMode={viewMode}
-                    onChangeViewMode={handleChangeViewMode}
-                    onBackToLanding={() => setStage('landing')}
                     origin={mapOrigin}
                     encodedPolyline={optimizedRoute?.encodedPolyline}
+                    isOptimizedRoute={Boolean(optimizedRoute?.isOptimized)}
+                    isFetchingRoute={isFetchingBaselineRoute || isOptimizing}
                     isDark={isDark}
-                    isOptimizing={isOptimizing}
-                    isCustomRoute={isCustomRoute}
-                    onAutoOptimise={() => runRouteOptimization(scheduledRouteOutlets)}
-                    onResetRoute={handleResetToSchedule}
+                    onRequestRefreshOrigin={handleRefreshOrigin}
                     legByOutletId={legByOutletId}
                     estimatedLegsById={estimatedLegsById}
                   />
@@ -624,10 +960,23 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
           {activeDetailOutlet ? (
             <>
               <div className="glass-panel rounded-3xl p-4 shrink-0 flex items-center justify-between gap-3">
-                <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-center gap-2 flex-wrap text-[11px] font-bold">
-                    <span className="px-2.5 py-0.5 rounded-full btn-electric-blue text-white tabular-nums">
-                      Stop #{activeStopIndex} of {scheduledRouteOutlets.length}
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full tabular-nums ${
+                        activeIsDone
+                          ? 'bg-[#22C55E] text-white'
+                          : activeIsNext
+                          ? 'btn-electric-blue text-white'
+                          : 'glass-subtle text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {activeIsDone
+                        ? 'COMPLETED'
+                        : activeIsNext
+                        ? 'NEXT STOP'
+                        : 'SELECTED STOP'}{' '}
+                      · {activeStopIndex}/{scheduledRouteOutlets.length}
                     </span>
                     {activeDetailOutlet.code && (
                       <span className="font-mono px-2 py-0.5 rounded-full glass-subtle text-[var(--text-primary)]">
@@ -640,6 +989,15 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
                         {activeDoneCount}/3
                       </strong>
                     </span>
+                    {activeLeg && (
+                      <span className="text-[var(--text-secondary)] tabular-nums">
+                        · {formatKm(activeLeg.distanceMeters)}
+                        {activeLeg.durationSeconds
+                          ? ` · ${formatMins(activeLeg.durationSeconds)}`
+                          : ''}
+                        {activeLegIsEst ? ' (est.)' : ''}
+                      </span>
+                    )}
                   </div>
                   <h3 className="text-base font-extrabold text-[var(--text-primary)] truncate">
                     {activeDetailOutlet.name}
@@ -649,25 +1007,69 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => onSelectOutlet(activeDetailOutlet)}
-                  className={`min-h-[42px] px-4 py-2 rounded-full text-xs font-extrabold tracking-wide flex items-center gap-1.5 shrink-0 cursor-pointer transition-all active:scale-95 ${
-                    activeIsDone ? 'btn-emerald-glow' : 'btn-electric-blue'
-                  }`}
-                >
-                  {activeIsDone ? (
-                    <>
-                      <Eye size={14} />
-                      <span>View Audit</span>
-                    </>
-                  ) : (
-                    <>
-                      <span>Start Audit</span>
-                      <ArrowRight size={14} />
-                    </>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1 mr-1">
+                    <button
+                      type="button"
+                      disabled={!activeHasPrev}
+                      onClick={() =>
+                        activeHasPrev &&
+                        setActiveDetailOutletId(scheduledRouteOutlets[activeIdx0 - 1].id)
+                      }
+                      aria-label="Previous stop"
+                      title="Previous stop"
+                      className="w-10 h-10 rounded-full glass-subtle flex items-center justify-center text-[var(--text-primary)] hover:border-[#008DFF] disabled:opacity-35 cursor-pointer disabled:cursor-default active:scale-95 transition-all"
+                    >
+                      <ChevronLeft size={16} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!activeHasNext}
+                      onClick={() =>
+                        activeHasNext &&
+                        setActiveDetailOutletId(scheduledRouteOutlets[activeIdx0 + 1].id)
+                      }
+                      aria-label="Next stop"
+                      title="Next stop"
+                      className="w-10 h-10 rounded-full glass-subtle flex items-center justify-center text-[var(--text-primary)] hover:border-[#008DFF] disabled:opacity-35 cursor-pointer disabled:cursor-default active:scale-95 transition-all"
+                    >
+                      <ChevronRight size={16} />
+                    </button>
+                  </div>
+
+                  {activeCoords && (
+                    <a
+                      href={`https://www.google.com/maps/dir/?api=1&destination=${activeCoords.lat},${activeCoords.lng}&travelmode=driving`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Open Turn-by-Turn Directions in Google Maps"
+                      className="min-h-[42px] px-3.5 py-2 rounded-full glass-subtle border border-[#008DFF]/35 text-xs font-bold text-[#0066FF] dark:text-[#00C8FF] hover:border-[#008DFF] flex items-center gap-1.5 cursor-pointer active:scale-95 transition-all"
+                    >
+                      <Navigation size={13} />
+                      <span>Directions</span>
+                    </a>
                   )}
-                </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onSelectOutlet(activeDetailOutlet)}
+                    className={`min-h-[42px] px-4 py-2 rounded-full text-xs font-extrabold tracking-wide flex items-center gap-1.5 shrink-0 cursor-pointer transition-all active:scale-95 ${
+                      activeIsDone ? 'btn-emerald-glow' : 'btn-electric-blue'
+                    }`}
+                  >
+                    {activeIsDone ? (
+                      <>
+                        <Eye size={14} />
+                        <span>View Audit</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>Start Audit</span>
+                        <ArrowRight size={14} />
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
               <div className="flex-1 min-h-[280px] rounded-3xl overflow-hidden border border-[var(--border-glass-strong)] shadow-xl">
@@ -677,11 +1079,13 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
                   onSelectOutletId={(id) => {
                     setActiveDetailOutletId(id);
                   }}
-                  onStartAudit={openOutletDetails}
-                  autoOptimize={true}
                   origin={mapOrigin}
                   encodedPolyline={optimizedRoute?.encodedPolyline}
+                  isOptimizedRoute={Boolean(optimizedRoute?.isOptimized)}
+                  isFetchingRoute={isFetchingBaselineRoute || isOptimizing}
                   isDark={isDark}
+                  hasBottomOverlay={false}
+                  onRequestRefreshOrigin={handleRefreshOrigin}
                   className="rounded-3xl border-0"
                 />
               </div>
