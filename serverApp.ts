@@ -859,6 +859,91 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // Server-side Google Drive Image Proxy (Authenticated + strictly locked to validated Google Drive File IDs)
+  app.get('/api/drive/image', requireAuth, async (req, res) => {
+    try {
+      const rawId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+
+      let fileId = '';
+      const DRIVE_ID_RE = /^[a-zA-Z0-9_-]{10,120}$/;
+
+      if (rawId && DRIVE_ID_RE.test(rawId)) {
+        fileId = rawId;
+      } else if (rawUrl) {
+        try {
+          const parsed = new URL(rawUrl);
+          const host = parsed.hostname.toLowerCase();
+          const isAllowedDriveHost =
+            host === 'drive.google.com' ||
+            host.endsWith('.drive.google.com') ||
+            host === 'drive.usercontent.google.com' ||
+            host === 'docs.google.com' ||
+            host.endsWith('.googleusercontent.com');
+          if (isAllowedDriveHost) {
+            const mFileD = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+            const mShortD = parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]+)/);
+            const qId = parsed.searchParams.get('id');
+            const candidate = (mFileD?.[1] || mShortD?.[1]?.split('=')[0] || qId || '').trim();
+            if (DRIVE_ID_RE.test(candidate)) {
+              fileId = candidate;
+            }
+          }
+        } catch {
+          // Invalid URL
+        }
+      }
+
+      if (!fileId) {
+        return res.status(400).json({ ok: false, error: 'Valid Google Drive file ID is required' });
+      }
+
+      const candidateUrls = [
+        `https://lh3.googleusercontent.com/d/${fileId}=w2000`,
+        `https://drive.google.com/thumbnail?id=${fileId}&sz=w2000`,
+        `https://drive.usercontent.google.com/download?id=${fileId}&export=view`,
+        `https://drive.google.com/uc?export=download&id=${fileId}`
+      ];
+
+      let lastStatus = 404;
+      for (const candidateUrl of candidateUrls) {
+        try {
+          const upstream = await fetch(candidateUrl, {
+            method: 'GET',
+            redirect: 'follow',
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (compatible; MarvizAuditBot/1.0)',
+              Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8'
+            },
+            signal: AbortSignal.timeout(12000)
+          });
+
+          lastStatus = upstream.status;
+          const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+          if (upstream.ok && contentType.startsWith('image/') && !contentType.includes('svg')) {
+            const arrBuf = await upstream.arrayBuffer();
+            if (arrBuf.byteLength > 0 && arrBuf.byteLength <= 20 * 1024 * 1024) {
+              res.setHeader('Content-Type', contentType.split(';')[0].trim());
+              res.setHeader('Cache-Control', 'private, max-age=3600');
+              res.setHeader('X-Content-Type-Options', 'nosniff');
+              res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+              return res.status(200).send(Buffer.from(arrBuf));
+            }
+          }
+        } catch {
+          // Try next Google Drive mirror
+        }
+      }
+
+      return res.status(lastStatus >= 400 ? lastStatus : 404).json({
+        ok: false,
+        error: 'Google Drive image unavailable or not shared with link access'
+      });
+    } catch (error: any) {
+      return res.status(500).json({ ok: false, error: error?.message || 'Drive image proxy error' });
+    }
+  });
+
   // Fetch recorded audit logs (Authenticated & scoped by executive/supervisor role)
   app.get('/api/sheets/logs', requireAuth, (req, res) => {
     try {

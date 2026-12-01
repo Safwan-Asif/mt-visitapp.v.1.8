@@ -130,8 +130,13 @@ export function sanitizeExternalImageUrl(value: unknown, allowImageDataUrl = fal
   if (!value || typeof value !== 'string') return '';
   const trimmed = value.trim();
   if (!trimmed) return '';
-  if (allowImageDataUrl && /^data:image\/(jpeg|jpg|png|webp|gif);base64,[a-z0-9+/=]+$/i.test(trimmed)) {
-    return trimmed;
+  if (allowImageDataUrl && /^data:image\/(jpeg|jpg|png|webp|gif)(?:;[a-z0-9=_-]+)*;base64,/i.test(trimmed)) {
+    const commaIdx = trimmed.indexOf(',');
+    const header = trimmed.slice(0, commaIdx + 1);
+    const body = trimmed.slice(commaIdx + 1).replace(/\s+/g, '');
+    if (body && /^[a-z0-9+/=]+$/i.test(body)) {
+      return `${header}${body}`;
+    }
   }
   try {
     const parsed = new URL(trimmed);

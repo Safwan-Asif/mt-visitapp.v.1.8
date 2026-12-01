@@ -19,61 +19,12 @@ export const TARGET_DRIVE_FOLDER_URL = 'https://drive.google.com/drive/folders/1
 export const PJP_SPREADSHEET_ID = '19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94';
 export const PJP_SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94/edit?usp=sharing';
 
-/**
- * Converts any Google Drive view or share link into a directly renderable image URL for HTML <img> tags.
- * E.g.:
- * - https://drive.google.com/file/d/1ABC123/view?usp=sharing => https://lh3.googleusercontent.com/d/1ABC123
- * - https://drive.google.com/open?id=1ABC123 => https://lh3.googleusercontent.com/d/1ABC123
- */
-export function toDirectDriveImageUrl(url: string | null | undefined): string {
-  if (!url || typeof url !== 'string') return '';
-  const trimmed = url.trim();
-  if (!trimmed) return '';
+import {
+  toDirectDriveImageUrl,
+  toAlternativeDriveImageUrl
+} from '../utils/driveImage';
 
-  // Extract Drive File ID if present
-  let fileId = '';
-  const matchFileD = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
-  if (matchFileD && matchFileD[1]) {
-    fileId = matchFileD[1];
-  } else {
-    const matchIdParam = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-    if (matchIdParam && matchIdParam[1]) {
-      fileId = matchIdParam[1];
-    }
-  }
-
-  if (fileId) {
-    return `https://lh3.googleusercontent.com/d/${fileId}`;
-  }
-
-  return trimmed;
-}
-
-/**
- * Alternative fallback Drive thumbnail URL for rendering in <img> tags.
- */
-export function toAlternativeDriveImageUrl(url: string | null | undefined): string {
-  if (!url || typeof url !== 'string') return '';
-  const trimmed = url.trim();
-  if (!trimmed) return '';
-
-  let fileId = '';
-  const matchFileD = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
-  if (matchFileD && matchFileD[1]) {
-    fileId = matchFileD[1];
-  } else {
-    const matchIdParam = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-    if (matchIdParam && matchIdParam[1]) {
-      fileId = matchIdParam[1];
-    }
-  }
-
-  if (fileId) {
-    return `https://drive.google.com/thumbnail?id=${fileId}&sz=w1600`;
-  }
-
-  return trimmed;
-}
+export { toDirectDriveImageUrl, toAlternativeDriveImageUrl };
 
 
 /**

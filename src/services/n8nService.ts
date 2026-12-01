@@ -119,18 +119,85 @@ export function extractImageUrl(val: any): string | undefined {
       return `data:${mime};base64,${s}`;
     }
   } else if (typeof val === 'object') {
-    if (typeof val.url === 'string') return extractImageUrl(val.url);
+    const nestedStringKeys = [
+      'annotated_image',
+      'annotatedImage',
+      'annotated_image_url',
+      'annotatedImageUrl',
+      'annotated_photo',
+      'annotatedPhoto',
+      'annotated_drive_url',
+      'annotatedDriveUrl',
+      'annotated_drive_photo_url',
+      'annotatedDrivePhotoUrl',
+      'drive_url',
+      'driveUrl',
+      'drive_photo_url',
+      'drivePhotoUrl',
+      'drive_image_url',
+      'driveImageUrl',
+      'webViewLink',
+      'webContentLink',
+      'alternateLink',
+      'thumbnailLink',
+      'url',
+      'link',
+      'imageUrl',
+      'image_url',
+      'photo_url',
+      'photoUrl',
+      'image',
+      'base64'
+    ];
+    for (const k of nestedStringKeys) {
+      if (val[k] !== undefined) {
+        const extracted = extractImageUrl(val[k]);
+        if (extracted) return extracted;
+      }
+    }
     if (typeof val.data === 'string') {
       if (typeof val.mimeType === 'string') {
         return `data:${val.mimeType};base64,${val.data}`;
       }
       return extractImageUrl(val.data);
     }
-    if (typeof val.base64 === 'string') return extractImageUrl(val.base64);
-    if (typeof val.image === 'string') return extractImageUrl(val.image);
-    if (typeof val.imageUrl === 'string') return extractImageUrl(val.imageUrl);
   }
   return undefined;
+}
+
+export function findGoogleDriveUrlInObject(obj: any, maxDepth = 4): string | undefined {
+  const seen = new Set<any>();
+  const walk = (node: any, depth: number): string | undefined => {
+    if (!node || depth > maxDepth) return undefined;
+    if (typeof node === 'string') {
+      const trimmed = node.trim();
+      if (
+        /^https?:\/\/(drive\.google\.com|drive\.usercontent\.google\.com|lh\d+\.googleusercontent\.com|docs\.google\.com\/uc)/i.test(
+          trimmed
+        )
+      ) {
+        return trimmed;
+      }
+      return undefined;
+    }
+    if (typeof node !== 'object') return undefined;
+    if (seen.has(node)) return undefined;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = walk(item, depth + 1);
+        if (found) return found;
+      }
+      return undefined;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'rawResponse' || k === 'payloadSummary') continue;
+      const found = walk(v, depth + 1);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  return walk(obj, 0);
 }
 
 export interface NormalizedN8nAuditResult {
@@ -444,25 +511,39 @@ export function normalizeN8nResponse(rawInput: any, category?: CategoryType): No
     totalFacings = Object.values(resolvedCounts).reduce((acc, curr) => acc + (curr ?? 0), 0);
   }
 
-  // 5. Extract exact annotated_image
+  // 5. Extract exact annotated_image (supports Drive links, webViewLink, objects, binary, and raw base64)
   let annotatedImage: string | undefined = undefined;
   const candidateKeys = [
+    'annotated_image',
+    'annotatedImage',
+    'annotated_image_url',
+    'annotatedImageUrl',
+    'annotated_photo',
+    'annotatedPhoto',
+    'annotated_photo_url',
+    'annotatedPhotoUrl',
+    'annotated_img',
+    'annotated_drive_url',
+    'annotatedDriveUrl',
+    'annotated_drive_photo_url',
+    'annotatedDrivePhotoUrl',
     'drive_url',
     'driveUrl',
     'drive_photo_url',
     'drivePhotoUrl',
     'drive_image_url',
     'driveImageUrl',
-    'annotated_image',
-    'annotatedImage',
-    'annotated_photo',
-    'annotatedPhoto',
-    'annotated_image_url',
-    'annotatedImageUrl',
-    'annotated_img',
+    'webViewLink',
+    'webContentLink',
+    'alternateLink',
+    'thumbnailLink',
     'image',
     'imageUrl',
     'image_url',
+    'photo_url',
+    'photoUrl',
+    'file_url',
+    'fileUrl',
     'image_base64',
     'imageBase64',
     'base64',
@@ -473,15 +554,40 @@ export function normalizeN8nResponse(rawInput: any, category?: CategoryType): No
     'processedImage',
     'photo',
     'result_image',
-    'resultImage'
+    'resultImage',
+    'url',
+    'link'
   ];
 
-  for (const key of candidateKeys) {
-    const val = target[key];
-    if (typeof val === 'string' && val.trim()) {
-      annotatedImage = val.trim();
-      break;
+  const candidateScopes = [target, parsed && typeof parsed === 'object' ? (Array.isArray(parsed) ? parsed[0] : parsed) : null].filter(Boolean);
+  for (const scope of candidateScopes) {
+    if (annotatedImage) break;
+    for (const key of candidateKeys) {
+      const extracted = extractImageUrl(scope[key]);
+      if (extracted) {
+        annotatedImage = extracted;
+        break;
+      }
     }
+  }
+
+  // Fallback: Drive file ID returned directly (e.g. drive_file_id / file_id / id alongside drive metadata)
+  if (!annotatedImage) {
+    const rawDriveId =
+      target.drive_file_id ||
+      target.driveFileId ||
+      target.file_id ||
+      target.fileId ||
+      target.annotated_file_id ||
+      target.annotatedFileId;
+    if (typeof rawDriveId === 'string' && /^[a-zA-Z0-9_-]{15,120}$/.test(rawDriveId.trim())) {
+      annotatedImage = `https://drive.google.com/file/d/${rawDriveId.trim()}/view`;
+    }
+  }
+
+  // Fallback: scan shallow nested structure for any Google Drive URL returned anywhere in n8n JSON
+  if (!annotatedImage) {
+    annotatedImage = findGoogleDriveUrlInObject(target) || findGoogleDriveUrlInObject(parsed);
   }
 
   // If wrapped in n8n binary object on target or parsed root

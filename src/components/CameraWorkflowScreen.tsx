@@ -56,7 +56,9 @@ import {
 import { 
   sendAuditToN8n, 
   N8nTransmissionResult, 
-  canonicalizeBrand
+  canonicalizeBrand,
+  extractImageUrl,
+  findGoogleDriveUrlInObject
 } from '../services/n8nService';
 import {
   toDirectDriveImageUrl,
@@ -65,6 +67,11 @@ import {
   OrchestratedAuditSyncParams,
   syncPlanogramScorecardAck
 } from '../services/googleSheetsService';
+import {
+  extractGoogleDriveFileId,
+  resolveDriveImageToBlobUrl,
+  useResolvedDriveImage
+} from '../utils/driveImage';
 import { getDohaDateKey, getDohaCompactDateKey } from '../utils/dohaTime';
 import { normalizeBrandAlias } from '../config/planogramConfig';
 import {
@@ -183,28 +190,78 @@ export interface NormalizedN8nAuditOutput {
  * Extracts top-level fields: success, annotated_image, replyText, needs_review, total_facings, counts, and boxes.
  */
 export function normalizeN8nAuditResponse(raw: any, category?: CategoryType): NormalizedN8nAuditOutput {
-  let target = raw;
-  if (typeof target === 'string') {
+  let parsed = raw;
+  if (typeof parsed === 'string') {
+    const trimmed = parsed.trim();
     try {
-      target = JSON.parse(target);
+      parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          // keep parsed string
+        }
+      }
     } catch {
-      // not json
+      if (
+        trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://') ||
+        trimmed.startsWith('data:image/') ||
+        trimmed.startsWith('blob:')
+      ) {
+        parsed = { annotated_image: trimmed };
+      }
     }
   }
 
-  if (Array.isArray(target) && target.length > 0) {
-    target = target[0];
-  }
-
-  if (target && typeof target === 'object') {
-    if (target.body !== undefined) {
-      target = target.body;
-      if (Array.isArray(target) && target.length > 0) target = target[0];
+  let target = parsed;
+  let unwrapDepth = 0;
+  while (target && unwrapDepth < 10) {
+    unwrapDepth++;
+    if (Array.isArray(target)) {
+      target = target.length > 0 ? target[0] : null;
+      continue;
     }
-    if (target && typeof target === 'object' && target.json !== undefined && target.counts === undefined && target.total_facings === undefined) {
-      target = target.json;
-      if (Array.isArray(target) && target.length > 0) target = target[0];
+    if (typeof target === 'string') {
+      try {
+        target = JSON.parse(target);
+        continue;
+      } catch {
+        break;
+      }
     }
+    if (typeof target === 'object' && target !== null) {
+      if (target.body !== undefined) {
+        target = target.body;
+        continue;
+      }
+      if (target.json !== undefined && target.counts === undefined && target.total_facings === undefined && target.annotated_image === undefined) {
+        target = target.json;
+        continue;
+      }
+      if (target.data !== undefined && target.counts === undefined && target.total_facings === undefined && target.annotated_image === undefined) {
+        target = target.data;
+        continue;
+      }
+      if (target.result !== undefined && target.counts === undefined && target.total_facings === undefined && target.annotated_image === undefined) {
+        target = target.result;
+        continue;
+      }
+      if (target.output !== undefined && target.counts === undefined && target.total_facings === undefined && target.annotated_image === undefined) {
+        target = target.output;
+        continue;
+      }
+      if (target.response !== undefined && target.counts === undefined && target.total_facings === undefined && target.annotated_image === undefined) {
+        target = target.response;
+        continue;
+      }
+      if (target.item !== undefined && target.counts === undefined && target.total_facings === undefined && target.annotated_image === undefined) {
+        target = target.item;
+        continue;
+      }
+      break;
+    }
+    break;
   }
 
   const success = target?.success !== undefined ? Boolean(target.success) : true;
@@ -270,21 +327,94 @@ export function normalizeN8nAuditResponse(raw: any, category?: CategoryType): No
     totalFacings = Object.values(counts).reduce((acc, v) => acc + (v ?? 0), 0);
   }
 
-  let annotatedImage: string | undefined = 
-    target?.drive_url ||
-    target?.driveUrl ||
-    target?.drive_photo_url ||
-    target?.drivePhotoUrl ||
-    target?.annotated_image || 
-    target?.annotatedImage || 
-    target?.annotatedImageUrl || 
-    target?.annotatedPhotoUrl ||
-    target?.image_url ||
-    target?.photo_url;
+  const imageCandidateKeys = [
+    'annotated_image',
+    'annotatedImage',
+    'annotated_image_url',
+    'annotatedImageUrl',
+    'annotated_photo',
+    'annotatedPhoto',
+    'annotated_photo_url',
+    'annotatedPhotoUrl',
+    'annotated_img',
+    'annotated_drive_url',
+    'annotatedDriveUrl',
+    'annotated_drive_photo_url',
+    'annotatedDrivePhotoUrl',
+    'drive_url',
+    'driveUrl',
+    'drive_photo_url',
+    'drivePhotoUrl',
+    'drive_image_url',
+    'driveImageUrl',
+    'webViewLink',
+    'webContentLink',
+    'alternateLink',
+    'thumbnailLink',
+    'image_url',
+    'imageUrl',
+    'photo_url',
+    'photoUrl',
+    'file_url',
+    'fileUrl',
+    'image',
+    'photo',
+    'output_image',
+    'outputImage',
+    'processed_image',
+    'processedImage',
+    'result_image',
+    'resultImage',
+    'image_base64',
+    'imageBase64',
+    'base64',
+    'base64_image',
+    'url',
+    'link'
+  ];
 
-  if (!annotatedImage && typeof target?.binary?.data === 'string') {
-    const mime = target.binary.mimeType || 'image/jpeg';
-    annotatedImage = `data:${mime};base64,${target.binary.data}`;
+  let annotatedImage: string | undefined = undefined;
+  const candidateScopes = [
+    target,
+    parsed && typeof parsed === 'object' ? (Array.isArray(parsed) ? parsed[0] : parsed) : null
+  ].filter(Boolean);
+
+  for (const scope of candidateScopes) {
+    if (annotatedImage) break;
+    for (const key of imageCandidateKeys) {
+      const extracted = extractImageUrl(scope[key]);
+      if (extracted) {
+        annotatedImage = extracted;
+        break;
+      }
+    }
+  }
+
+  if (!annotatedImage && target && typeof target === 'object') {
+    const rawDriveId =
+      target.drive_file_id ||
+      target.driveFileId ||
+      target.file_id ||
+      target.fileId ||
+      target.annotated_file_id ||
+      target.annotatedFileId;
+    if (typeof rawDriveId === 'string' && /^[a-zA-Z0-9_-]{15,120}$/.test(rawDriveId.trim())) {
+      annotatedImage = `https://drive.google.com/file/d/${rawDriveId.trim()}/view`;
+    }
+  }
+
+  if (!annotatedImage) {
+    annotatedImage = findGoogleDriveUrlInObject(target) || findGoogleDriveUrlInObject(parsed);
+  }
+
+  if (!annotatedImage && target?.binary && typeof target.binary === 'object') {
+    for (const binKey of Object.keys(target.binary)) {
+      const extracted = extractImageUrl(target.binary[binKey]);
+      if (extracted) {
+        annotatedImage = extracted;
+        break;
+      }
+    }
   }
 
   if (annotatedImage && !annotatedImage.startsWith('http://') && !annotatedImage.startsWith('https://') && !annotatedImage.startsWith('blob:') && !annotatedImage.startsWith('data:')) {
@@ -530,7 +660,10 @@ export async function stitchBayPanorama(
         const isAnnotatedAvailable = Boolean(bay.annotatedPhotoUrl);
         const isUsingAnnotated = !forceRaw && isAnnotatedAvailable;
         const rawTargetUrl = isUsingAnnotated ? bay.annotatedPhotoUrl! : bay.capturedPhotoUrl!;
-        const targetUrl = toDirectDriveImageUrl(rawTargetUrl);
+        const proxiedBlobUrl = extractGoogleDriveFileId(rawTargetUrl)
+          ? await resolveDriveImageToBlobUrl(rawTargetUrl)
+          : null;
+        const targetUrl = proxiedBlobUrl || toDirectDriveImageUrl(rawTargetUrl);
         
         const img = await new Promise<HTMLImageElement>((resolve, reject) => {
           const image = new Image();
@@ -542,7 +675,7 @@ export async function stitchBayPanorama(
             const fallbackImg = new Image();
             fallbackImg.onload = () => resolve(fallbackImg);
             fallbackImg.onerror = (err) => reject(err);
-            fallbackImg.src = targetUrl;
+            fallbackImg.src = toAlternativeDriveImageUrl(rawTargetUrl) || targetUrl;
           };
           image.src = targetUrl;
         });
@@ -1903,6 +2036,12 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           return;
         }
 
+        const resolvedAnnotatedImage =
+          normalized.annotated_image ||
+          result.annotatedImageUrl ||
+          result.rawNormalized?.annotated_image ||
+          null;
+
         setAisleSessions((prev) => {
           const currentPrev = prev[targetAisle];
           const newDimensions =
@@ -1920,7 +2059,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
               rawCounts: { ...normalized.counts },
               originalAiCounts: { ...normalized.counts },
               totalFacings: normalized.total_facings,
-              annotatedPhotoUrl: normalized.annotated_image || null,
+              annotatedPhotoUrl: resolvedAnnotatedImage,
               boxes: normalized.boxes || [],
               rawBoxes: normalized.boxes || [],
               planRows: normalized.planRows,
@@ -1933,7 +2072,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                 counts: normalized.counts,
                 totalFacings: normalized.total_facings,
                 needsReview: normalized.needs_review,
-                annotatedImageUrl: normalized.annotated_image,
+                annotatedImageUrl: resolvedAnnotatedImage || undefined,
                 planRows: normalized.planRows,
                 rowsFound: normalized.rowsFound,
                 unmappedBrands: normalized.unmappedBrands
@@ -3414,8 +3553,19 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     return viewSession?.annotatedPhotoUrl || viewSession?.capturedPhotoUrl || fallbackShelfPhoto;
   }, [showRawPhotoComparison, activePhotoDisplay, resultsAisleView, capturedBaySessions, panoramaCache, panoramaSignature, capturedAisles, aisleSessions, viewSession, fallbackShelfPhoto]);
 
+  const rawDisplaySrc = displayAnnotatedPhoto || activePhotoDisplay || fallbackShelfPhoto;
+  const {
+    resolvedUrl: driveResolvedBlobOrDirect,
+    isDriveUrl: isDisplayDriveUrl,
+    isResolving: isResolvingDrive
+  } = useResolvedDriveImage(rawDisplaySrc);
+
+  useEffect(() => {
+    setImgErrorLevel(0);
+  }, [rawDisplaySrc, driveResolvedBlobOrDirect]);
+
   const resolvedImgSrc = useMemo(() => {
-    const rawSrc = displayAnnotatedPhoto || activePhotoDisplay || fallbackShelfPhoto;
+    const rawSrc = rawDisplaySrc;
     if (!rawSrc) return fallbackShelfPhoto;
 
     // Directly return base64 Data URLs, blob URLs, and local workspace image paths
@@ -3428,10 +3578,18 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       return rawSrc;
     }
 
+    if (isDisplayDriveUrl) {
+      if (isResolvingDrive) return undefined;
+      if (imgErrorLevel === 0) return driveResolvedBlobOrDirect || toDirectDriveImageUrl(rawSrc) || rawSrc;
+      if (imgErrorLevel === 1) return toDirectDriveImageUrl(rawSrc) || rawSrc;
+      if (imgErrorLevel === 2) return toAlternativeDriveImageUrl(rawSrc) || rawSrc;
+      return fallbackShelfPhoto;
+    }
+
     if (imgErrorLevel === 0) return toDirectDriveImageUrl(rawSrc) || rawSrc;
     if (imgErrorLevel === 1) return toAlternativeDriveImageUrl(rawSrc) || rawSrc;
     return rawSrc || fallbackShelfPhoto;
-  }, [displayAnnotatedPhoto, activePhotoDisplay, imgErrorLevel, fallbackShelfPhoto]);
+  }, [rawDisplaySrc, isDisplayDriveUrl, isResolvingDrive, driveResolvedBlobOrDirect, imgErrorLevel, fallbackShelfPhoto]);
 
   // Lightbox Image resolution:
   // When in CAPTURE step, ALWAYS display the photo the user actually captured!
@@ -4401,10 +4559,12 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                 className="relative h-44 sm:h-full rounded-2xl bg-black overflow-hidden border border-[var(--border-glass)] flex items-center justify-center cursor-pointer shrink-0"
                 title="Tap to swap Annotated / Raw view"
               >
-                {isStitchingPanorama ? (
+                {isStitchingPanorama || (isDisplayDriveUrl && isResolvingDrive) ? (
                   <div className="flex flex-col items-center justify-center p-3 text-center text-[#00C8FF]">
                     <Loader2 size={20} className="animate-spin mb-1" />
-                    <span className="text-[11px] font-bold text-white">Assembling Panorama…</span>
+                    <span className="text-[11px] font-bold text-white">
+                      {isStitchingPanorama ? 'Assembling Panorama…' : 'Loading Annotated Image…'}
+                    </span>
                   </div>
                 ) : (
                   <img
@@ -4412,8 +4572,9 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                     src={resolvedImgSrc}
                     alt={`${category} annotated shelf`}
                     className="w-full h-full object-contain"
+                    referrerPolicy="no-referrer"
                     onLoad={updateDisplayedImgRect}
-                    onError={() => setImgErrorLevel((prev) => Math.min(2, prev + 1))}
+                    onError={() => setImgErrorLevel((prev) => Math.min(3, prev + 1))}
                   />
                 )}
 
@@ -4944,6 +5105,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                 src={currentLightboxImage}
                 alt="Enlarged shelf preview"
                 className="max-h-[82vh] max-w-[96vw] object-contain shadow-2xl rounded-xl"
+                referrerPolicy="no-referrer"
+                onError={() => setImgErrorLevel((prev) => Math.min(3, prev + 1))}
                 draggable={false}
               />
               {step === 'RESULTS' && (

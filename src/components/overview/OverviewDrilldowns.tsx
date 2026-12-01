@@ -43,6 +43,11 @@ import {
   ProvenanceInline,
   provenanceMetaLabel
 } from './OverviewPrimitives';
+import {
+  useResolvedDriveImage,
+  toDirectDriveImageUrl,
+  toAlternativeDriveImageUrl
+} from '../../utils/driveImage';
 import { useOverviewAnalytics } from './useOverviewAnalytics';
 
 type AnalyticsController = ReturnType<typeof useOverviewAnalytics>;
@@ -430,6 +435,48 @@ export const GlobalFilterSheet: React.FC<{
 /* =========================================================================
    2. FULL-SCREEN SHELF EVIDENCE VIEWER MODAL (Category-Matched Only!)
    ========================================================================= */
+const ResolvedEvidenceImage: React.FC<{
+  url: string;
+  alt: string;
+  style: React.CSSProperties;
+}> = ({ url, alt, style }) => {
+  const { resolvedUrl, isDriveUrl, isResolving } = useResolvedDriveImage(url);
+  const [fallbackLevel, setFallbackLevel] = useState<number>(0);
+
+  useEffect(() => {
+    setFallbackLevel(0);
+  }, [url, resolvedUrl]);
+
+  const effectiveSrc = useMemo(() => {
+    if (!url) return '';
+    if (!isDriveUrl) return url;
+    if (isResolving) return '';
+    if (fallbackLevel === 0) return resolvedUrl || toDirectDriveImageUrl(url) || url;
+    if (fallbackLevel === 1) return toDirectDriveImageUrl(url) || url;
+    return toAlternativeDriveImageUrl(url) || url;
+  }, [url, isDriveUrl, isResolving, resolvedUrl, fallbackLevel]);
+
+  if (isDriveUrl && isResolving) {
+    return (
+      <div className="flex flex-col items-center justify-center p-6 text-slate-300 text-xs">
+        Loading shelf image…
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={effectiveSrc}
+      alt={alt}
+      draggable={false}
+      style={style}
+      className="max-h-full max-w-full rounded-2xl object-contain shadow-2xl"
+      referrerPolicy="no-referrer"
+      onError={() => setFallbackLevel((prev) => Math.min(2, prev + 1))}
+    />
+  );
+};
+
 export const ShelfEvidenceViewerModal: React.FC<{
   payload: EvidenceViewerPayload | null;
   onClose: () => void;
@@ -613,16 +660,13 @@ export const ShelfEvidenceViewerModal: React.FC<{
         }}
       >
         {activeTab ? (
-          <img
-            src={activeTab.url}
+          <ResolvedEvidenceImage
+            url={activeTab.url}
             alt={`${payload.outletName} ${payload.category} ${activeTab.label}`}
-            draggable={false}
             style={{
               transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
               transition: dragRef.current ? 'none' : 'transform 160ms ease-out'
             }}
-            className="max-h-full max-w-full rounded-2xl object-contain shadow-2xl"
-            referrerPolicy="no-referrer"
           />
         ) : (
           <div className="max-w-sm rounded-3xl border border-white/10 bg-white/[0.04] p-6 text-center space-y-2">
