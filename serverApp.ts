@@ -1146,7 +1146,7 @@ export function createApiApp(): express.Express {
         if (r.ok) {
           const text = await r.text();
           if (text && !text.trim().startsWith('<')) {
-            const lines = text.trim().split(/\r?\n/);
+            const lines = text.replace(/^\uFEFF/, '').trim().split(/\r?\n/);
             if (lines.length >= 2) {
               const headers = parseCsvLineSafe(lines[0]).map((h) => h.toLowerCase().trim());
               const colIdx = (cands: string[], fb: number) => {

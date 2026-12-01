@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { AnimatePresence } from 'motion/react';
 import { LogOut, Sun, Moon } from 'lucide-react';
 import { UserProfile, ScreenType, Outlet, CategoryType, CategoryAuditRecord, PlanogramRecord } from './types';
@@ -387,21 +387,34 @@ export default function App() {
     };
   }, [user, isCustomPjpRoute, customRouteDate, livePjpDataset, audits]);
 
+  const lastSavedOutletsJsonRef = useRef<string>('');
   useEffect(() => {
-    if (user?.username) {
-      safeSetLocalStorage(`mta_outlets_${user.username}`, JSON.stringify(outlets));
-    }
-    safeSetLocalStorage('mta_outlets', JSON.stringify(outlets));
-  }, [outlets, user]);
+    const timer = window.setTimeout(() => {
+      const serialized = JSON.stringify(outlets);
+      if (serialized === lastSavedOutletsJsonRef.current) return;
+      lastSavedOutletsJsonRef.current = serialized;
+      if (user?.username) {
+        safeSetLocalStorage(`mta_outlets_${user.username}`, serialized);
+      }
+      safeSetLocalStorage('mta_outlets', serialized);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [outlets, user?.username]);
 
+  const lastSavedAuditsJsonRef = useRef<string>('');
   useEffect(() => {
-    const sanitized = sanitizeAuditsForStorage(audits);
-    const serialized = JSON.stringify(sanitized);
-    if (user?.username) {
-      safeSetLocalStorage(`mta_audits_${user.username}`, serialized);
-    }
-    safeSetLocalStorage('mta_audits', serialized);
-  }, [audits, user]);
+    const timer = window.setTimeout(() => {
+      const sanitized = sanitizeAuditsForStorage(audits);
+      const serialized = JSON.stringify(sanitized);
+      if (serialized === lastSavedAuditsJsonRef.current) return;
+      lastSavedAuditsJsonRef.current = serialized;
+      if (user?.username) {
+        safeSetLocalStorage(`mta_audits_${user.username}`, serialized);
+      }
+      safeSetLocalStorage('mta_audits', serialized);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [audits, user?.username]);
 
   useEffect(() => {
     if (selectedOutlet) {
@@ -505,7 +518,7 @@ export default function App() {
     syncPjpAndPlanograms(userProfile.name, userProfile.repId, parsedAudits, false);
   };
 
-  const handleLogout = () => {
+  const handleLogout = useCallback(() => {
     void logoutServerSession();
     setUser(null);
     setSelectedOutlet(null);
@@ -514,9 +527,9 @@ export default function App() {
     setIsMobileMapSheetOpen(false);
     setIsPjpOutletDetailOpen(false);
     setCurrentScreen('LOGIN');
-  };
+  }, []);
 
-  const handleSelectTab = (tab: AppTab) => {
+  const handleSelectTab = useCallback((tab: AppTab) => {
     setActiveTab(tab);
     setIsFinishingOutlet(false);
     setIsMobileMapSheetOpen(false);
@@ -536,9 +549,9 @@ export default function App() {
       setSelectedOutlet(null);
       setCurrentScreen('PJP');
     }
-  };
+  }, []);
 
-  const navigateToPendingPjp = () => {
+  const navigateToPendingPjp = useCallback(() => {
     setPjpRequestedFilter({ value: 'PENDING', nonce: Date.now() });
     setActiveTab('pjp');
     setIsFinishingOutlet(false);
@@ -547,7 +560,7 @@ export default function App() {
     setSelectedCategory(null);
     setSelectedOutlet(null);
     setCurrentScreen('PJP');
-  };
+  }, []);
 
   const handleSaveAudit = (record: CategoryAuditRecord, deferExit: boolean = false) => {
     if (!selectedOutlet || !selectedCategory) return;

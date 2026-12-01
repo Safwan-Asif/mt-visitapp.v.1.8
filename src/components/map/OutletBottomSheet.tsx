@@ -138,9 +138,7 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
           transition={dragDeltaY !== 0 ? { duration: 0 } : sheetTransition}
           className="md:hidden fixed inset-x-0 bottom-[calc(12px+env(safe-area-inset-bottom,0px))] z-[460] px-2.5 sm:px-4 pointer-events-none"
         >
-          <motion.div
-            layout={!shouldReduceMotion}
-            transition={sheetTransition}
+          <div
             className="max-w-md mx-auto ov-panel-elevated rounded-t-3xl rounded-b-2xl pointer-events-auto overflow-hidden text-white"
           >
         {/* Touch-Draggable Header & Handle */}
@@ -304,7 +302,7 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
             )}
           </div>
         )}
-          </motion.div>
+          </div>
         </motion.div>
       )}
     </AnimatePresence>

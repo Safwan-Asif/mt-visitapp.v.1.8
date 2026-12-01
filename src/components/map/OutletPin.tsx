@@ -232,7 +232,7 @@ export function createOutletPinIcon(
       : storeSvg;
 
   const html = `
-    <div style="position:relative;width:40px;height:48px;cursor:pointer;transform:scale(${scale});transform-origin:20px 46px;transition:transform 150ms ease;filter:drop-shadow(0 3px 6px rgba(0,0,0,0.58));">
+    <div style="position:relative;width:40px;height:48px;cursor:pointer;transform:scale(${scale});transform-origin:20px 46px;transition:transform 140ms ease-out;will-change:transform;">
       <svg width="40" height="48" viewBox="0 0 40 48" fill="none" xmlns="http://www.w3.org/2000/svg">
         <defs>
           <linearGradient id="${gradId}" x1="8" y1="2" x2="32" y2="44" gradientUnits="userSpaceOnUse">
@@ -289,28 +289,39 @@ export interface OutletPinProps {
   onSelect: (outlet: MapOutlet) => void;
 }
 
-export const OutletPin: React.FC<OutletPinProps> = ({
-  outlet,
-  activeLayer,
-  isSelected,
-  onSelect
-}) => {
-  const icon = useMemo(
-    () => createOutletPinIcon(outlet, activeLayer, isSelected),
-    [outlet, activeLayer, isSelected]
-  );
+export const OutletPin: React.FC<OutletPinProps> = React.memo(
+  ({ outlet, activeLayer, isSelected, onSelect }) => {
+    const icon = useMemo(
+      () => createOutletPinIcon(outlet, activeLayer, isSelected),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [
+        outlet.id,
+        outlet.visitStatus,
+        outlet.healthStatus,
+        outlet.visitOrder,
+        outlet.scheduledForToday,
+        outlet.sosScore,
+        outlet.planogramPercentage,
+        outlet.oosSkuCount,
+        outlet.lastVisitDate,
+        outlet.hasAuditHistory,
+        activeLayer,
+        isSelected
+      ]
+    );
 
-  return (
-    <Marker
-      position={[outlet.latitude, outlet.longitude]}
-      icon={icon}
-      zIndexOffset={isSelected ? 900 : outlet.scheduledForToday ? 240 : 120}
-      eventHandlers={{
-        click: (e) => {
-          L.DomEvent.stopPropagation(e);
-          onSelect(outlet);
-        }
-      }}
-    />
-  );
-};
+    return (
+      <Marker
+        position={[outlet.latitude, outlet.longitude]}
+        icon={icon}
+        zIndexOffset={isSelected ? 900 : outlet.scheduledForToday ? 240 : 120}
+        eventHandlers={{
+          click: (e) => {
+            L.DomEvent.stopPropagation(e);
+            onSelect(outlet);
+          }
+        }}
+      />
+    );
+  }
+);

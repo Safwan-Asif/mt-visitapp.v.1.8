@@ -23,7 +23,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
   const [pin, setPin] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [demoEnabled, setDemoEnabled] = useState(true);
+  const [demoEnabled, setDemoEnabled] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -53,24 +53,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
   const activeExecutive =
     executives.find((p) => p.username === selectedExecutiveUsername) || executives[0];
 
-  const handleKeyPress = (num: string) => {
-    if (isSubmitting) return;
-    if (pin.length < 4) {
-      const nextPin = pin + num;
-      setPin(nextPin);
-      setError(null);
-      if (nextPin.length === 4) {
-        attemptLogin(selectedExecutiveUsername, nextPin);
-      }
-    }
-  };
-
-  const handleDelete = () => {
-    if (isSubmitting) return;
-    setPin((prev) => prev.slice(0, -1));
-    setError(null);
-  };
-
   const attemptLogin = async (userStr: string, pinStr: string, useDemo = false) => {
     if (isSubmitting) return;
     if (!useDemo && pinStr.length !== 4) {
@@ -91,6 +73,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || !data?.profile) {
+        setPin('');
         setError(data?.error || `Invalid PIN for ${activeExecutive?.name || 'Executive'}`);
         return;
       }
@@ -106,14 +89,56 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
       };
       onLogin(profile);
     } catch {
+      setPin('');
       setError('Unable to reach authentication server. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
+  const handleKeyPress = (num: string) => {
+    if (isSubmitting) return;
+    if (error) {
+      setError(null);
+      setPin(num);
+      return;
+    }
+    if (pin.length < 4) {
+      const nextPin = pin + num;
+      setPin(nextPin);
+      setError(null);
+      if (nextPin.length === 4) {
+        void attemptLogin(selectedExecutiveUsername, nextPin);
+      }
+    }
+  };
+
+  const handleDelete = () => {
+    if (isSubmitting) return;
+    setPin((prev) => prev.slice(0, -1));
+    setError(null);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || isSubmitting) return;
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        handleKeyPress(e.key);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        handleDelete();
+      } else if (e.key === 'Enter' && pin.length === 4) {
+        e.preventDefault();
+        void attemptLogin(selectedExecutiveUsername, pin);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   const handleQuickDemo = () => {
-    attemptLogin(selectedExecutiveUsername, '', true);
+    void attemptLogin(selectedExecutiveUsername, '', true);
   };
 
   return (
@@ -135,7 +160,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
           <button
             type="button"
             onClick={toggleTheme}
-            className="min-h-[40px] px-3 rounded-xl ov-panel hover:brightness-105 transition-all flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] cursor-pointer active:scale-95"
+            className="min-h-[40px] px-3 rounded-xl ov-panel hover:brightness-105 transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] cursor-pointer active:scale-95"
             title={isDark ? 'Switch to Frosted Light' : 'Switch to Dark Glass'}
             aria-label={isDark ? 'Switch to Frosted Light' : 'Switch to Dark Glass'}
           >
@@ -254,7 +279,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                   return (
                     <div
                       key={index}
-                      className={`w-3.5 h-3.5 rounded-full transition-all duration-200 ${
+                      className={`w-3.5 h-3.5 rounded-full transition-[transform,opacity,background-color,border-color,color] duration-150 duration-200 ${
                         isFilled
                           ? isDark
                             ? 'bg-[#00C8FF] scale-110 shadow-[0_0_12px_rgba(0,200,255,0.65)]'
@@ -282,7 +307,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                   key={digit}
                   type="button"
                   onClick={() => handleKeyPress(digit)}
-                  className="h-12 rounded-2xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 hover:brightness-105 text-base font-bold ov-tabular text-[var(--text-primary)] transition-all flex items-center justify-center active:scale-95 cursor-pointer"
+                  className="h-12 rounded-2xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 hover:brightness-105 text-base font-bold ov-tabular text-[var(--text-primary)] transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center active:scale-95 cursor-pointer"
                 >
                   {digit}
                 </button>
@@ -293,7 +318,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                   type="button"
                   onClick={handleQuickDemo}
                   disabled={isSubmitting}
-                  className={`h-12 rounded-2xl text-[11px] font-bold ov-tabular transition-all flex items-center justify-center text-center leading-tight px-1 active:scale-95 cursor-pointer border disabled:opacity-60 ${
+                  className={`h-12 rounded-2xl text-[11px] font-bold ov-tabular transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center text-center leading-tight px-1 active:scale-95 cursor-pointer border disabled:opacity-60 ${
                     isDark
                       ? 'bg-[#0066FF]/20 hover:bg-[#0066FF]/30 border-[#008DFF]/50 text-[#00C8FF]'
                       : 'bg-[#0066FF]/10 hover:bg-[#0066FF]/15 border-[#0066FF]/25 text-[#0066FF]'
@@ -310,7 +335,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                 type="button"
                 onClick={() => handleKeyPress('0')}
                 disabled={isSubmitting}
-                className="h-12 rounded-2xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 hover:brightness-105 text-base font-bold ov-tabular text-[var(--text-primary)] transition-all flex items-center justify-center active:scale-95 cursor-pointer disabled:opacity-60"
+                className="h-12 rounded-2xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 hover:brightness-105 text-base font-bold ov-tabular text-[var(--text-primary)] transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center active:scale-95 cursor-pointer disabled:opacity-60"
               >
                 0
               </button>
@@ -319,7 +344,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                 type="button"
                 onClick={handleDelete}
                 disabled={isSubmitting}
-                className="h-12 rounded-2xl ov-glass-recessed hover:border-rose-500/40 text-[var(--text-secondary)] hover:text-[#EF4444] transition-all flex items-center justify-center active:scale-95 cursor-pointer disabled:opacity-60"
+                className="h-12 rounded-2xl ov-glass-recessed hover:border-rose-500/40 text-[var(--text-secondary)] hover:text-[#EF4444] transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center active:scale-95 cursor-pointer disabled:opacity-60"
                 aria-label="Delete last digit"
               >
                 <Delete size={18} />
@@ -330,7 +355,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
               type="button"
               onClick={() => attemptLogin(selectedExecutiveUsername, pin)}
               disabled={pin.length !== 4 || isSubmitting}
-              className={`w-full max-w-[276px] min-h-[48px] py-3 rounded-2xl font-bold text-xs tracking-wide transition-all flex items-center justify-center gap-2 ${
+              className={`w-full max-w-[276px] min-h-[48px] py-3 rounded-2xl font-bold text-xs tracking-wide transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center gap-2 ${
                 pin.length === 4 && !isSubmitting
                   ? isDark
                     ? 'btn-electric-blue active:scale-[0.99] cursor-pointer'

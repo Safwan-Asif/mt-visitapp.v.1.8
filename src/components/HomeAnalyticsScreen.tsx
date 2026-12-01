@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
+import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
   Building2,
@@ -744,46 +744,33 @@ export const HomeAnalyticsScreen: React.FC<HomeAnalyticsScreenProps> = (props) =
             )}
 
             {/* Mobile Horizontally Scrollable 7-Tab Analytical Rail */}
-            <LayoutGroup id="ov-mobile-workspaces">
-              <div
-                className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5"
-                role="tablist"
-                aria-label="Overview analytical domains"
-              >
-                {WORKSPACE_TABS.map((tab) => {
-                  const active = activeWorkspace === tab.id;
-                  const Icon = tab.icon;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => handleSelectWorkspace(tab.id)}
-                      className={`relative min-h-[36px] px-3 rounded-[12px] text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors ${
-                        active
-                          ? 'text-white'
-                          : 'ov-panel text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      {active && (
-                        <motion.span
-                          layoutId="ov-mobile-tab-pill"
-                          transition={
-                            shouldReduceMotion
-                              ? { duration: 0 }
-                              : { type: 'spring', stiffness: 460, damping: 34 }
-                          }
-                          className="absolute inset-0 rounded-[12px] btn-electric-blue"
-                        />
-                      )}
-                      <Icon size={13} className="relative z-10 shrink-0" />
-                      <span className="relative z-10 whitespace-nowrap">{tab.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </LayoutGroup>
+            <div
+              className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5"
+              role="tablist"
+              aria-label="Overview analytical domains"
+            >
+              {WORKSPACE_TABS.map((tab) => {
+                const active = activeWorkspace === tab.id;
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => handleSelectWorkspace(tab.id)}
+                    className={`relative min-h-[36px] px-3 rounded-[12px] text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.97] ${
+                      active
+                        ? 'text-white btn-electric-blue'
+                        : 'ov-panel text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Icon size={13} className="relative z-10 shrink-0" />
+                    <span className="relative z-10 whitespace-nowrap">{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -808,7 +795,7 @@ export const HomeAnalyticsScreen: React.FC<HomeAnalyticsScreenProps> = (props) =
                       role="tab"
                       aria-selected={active}
                       onClick={() => handleSelectWorkspace(tab.id)}
-                      className={`relative min-h-[36px] px-2 rounded-[11px] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                      className={`relative min-h-[36px] px-2 rounded-[11px] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 ${
                         active
                           ? 'text-white'
                           : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'
@@ -844,29 +831,15 @@ export const HomeAnalyticsScreen: React.FC<HomeAnalyticsScreenProps> = (props) =
         {/* ================================================================
             VIEWPORT: Mobile Drilldown vs Active Workspace
            ================================================================ */}
-        <AnimatePresence mode="wait">
-          {!isDesktopViewport && drilldown ? (
-            <motion.div
-              key={`mobile-drilldown-${drilldown.type}`}
-              initial={shouldReduceMotion ? false : { opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
-              transition={{ duration: 0.18 }}
-            >
-              {renderDrilldownBody()}
-            </motion.div>
-          ) : (
-            <motion.div
-              key={`workspace-${activeWorkspace}`}
-              initial={shouldReduceMotion ? false : { opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
-              transition={{ duration: 0.18 }}
-            >
-              {renderWorkspaceContent()}
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {!isDesktopViewport && drilldown ? (
+          <div key={`mobile-drilldown-${drilldown.type}`} className="animate-fade-in">
+            {renderDrilldownBody()}
+          </div>
+        ) : (
+          <div key={`workspace-${activeWorkspace}`} className="animate-fade-in">
+            {renderWorkspaceContent()}
+          </div>
+        )}
       </div>
 
       {/* ================================================================

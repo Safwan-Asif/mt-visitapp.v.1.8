@@ -49,7 +49,7 @@ function createLandmarkIcon(landmark: DohaLandmark): L.DivIcon {
 
   const safeName = escapeLandmarkHtml(landmark.name);
   const html = `
-    <div style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:10px;background:rgba(8,18,33,0.78);border:1px solid rgba(148,163,184,0.28);backdrop-filter:blur(8px);box-shadow:0 4px 12px rgba(0,0,0,0.45);white-space:nowrap;pointer-events:none;">
+    <div style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:10px;background:rgba(8,18,33,0.86);border:1px solid rgba(148,163,184,0.28);box-shadow:0 3px 10px rgba(0,0,0,0.45);white-space:nowrap;pointer-events:none;">
       ${arrowHtml}
       <span style="display:flex;align-items:center;justify-content:center;">${iconSvg}</span>
       <span style="font-size:10.5px;font-weight:600;color:#F1F5F9;line-height:1.15;letter-spacing:0.01em;">${safeName}</span>
@@ -211,6 +211,7 @@ export const MapView: React.FC<MapViewProps> = ({
         maxZoom={18}
         zoomControl={false}
         attributionControl={false}
+        preferCanvas={true}
         className={`marviz-leaflet-container ${tileThemeClass}`}
       >
         <TileLayer

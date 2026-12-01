@@ -35,6 +35,36 @@ export function notifyUnauthorizedSession(): void {
  * - Attaches in-memory Bearer token + `X-Requested-With: MARVIZ-AI` CSRF header
  * - Automatically handles HTTP 401 session expiration
  */
+let sessionCheckInFlight: Promise<boolean> | null = null;
+
+async function confirmSessionInvalidBeforeLogout(): Promise<void> {
+  if (!sessionCheckInFlight) {
+    sessionCheckInFlight = (async () => {
+      try {
+        const headers = new Headers({ 'X-Requested-With': 'MARVIZ-AI' });
+        if (inMemorySessionToken) {
+          headers.set('Authorization', `Bearer ${inMemorySessionToken}`);
+        }
+        const checkRes = await fetch('/api/auth/session', {
+          method: 'GET',
+          headers,
+          credentials: 'include'
+        });
+        return !checkRes.ok;
+      } catch {
+        // Network error — do not violently log user out offline
+        return false;
+      } finally {
+        sessionCheckInFlight = null;
+      }
+    })();
+  }
+  const confirmedInvalid = await sessionCheckInFlight;
+  if (confirmedInvalid) {
+    notifyUnauthorizedSession();
+  }
+}
+
 export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers || {});
   if (!headers.has('X-Requested-With')) {
@@ -57,7 +87,7 @@ export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {})
       urlStr.includes('/api/auth/login') ||
       urlStr.includes('/api/auth/session');
     if (!isAuthProbe) {
-      notifyUnauthorizedSession();
+      void confirmSessionInvalidBeforeLogout();
     }
   }
 

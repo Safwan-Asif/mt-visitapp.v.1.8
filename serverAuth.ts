@@ -28,16 +28,59 @@ declare global {
 export const SESSION_COOKIE_NAME = 'marviz_session';
 export const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 
-// Ephemeral per-process fallback secret when SESSION_SECRET is unset (never hardcoded)
+// Ephemeral per-process fallback secret when SESSION_SECRET & deployment env are unset (never hardcoded)
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
-// Per-process ephemeral salt used when normalizing raw sheet PINs into scrypt hashes in memory
 const EPHEMERAL_SHEET_PIN_SALT = crypto.randomBytes(16).toString('hex');
 
 const revokedTokenJtis = new Map<string, number>();
+let cachedDeploymentSigningKey: string | null = null;
 
 function getSessionSigningKey(): string {
   const configured = (process.env.SESSION_SECRET || '').trim();
-  return configured || EPHEMERAL_SESSION_SECRET;
+  if (configured) return configured;
+  if (cachedDeploymentSigningKey) return cachedDeploymentSigningKey;
+
+  const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+  if (isVercel) {
+    // Derive a stable per-deployment key across concurrent Vercel serverless instances from runtime env
+    const material = [
+      process.env.VERCEL_DEPLOYMENT_ID,
+      process.env.VERCEL_GIT_COMMIT_SHA,
+      process.env.VERCEL_PROJECT_PRODUCTION_URL,
+      process.env.VERCEL_URL,
+      process.env.AWS_LAMBDA_FUNCTION_NAME,
+      process.env.ADMIN_CONFIG_SECRET,
+      process.env.SHEETS_V2_API_KEY,
+      process.env.GOOGLE_MAPS_API_KEY,
+      process.env.GEMINI_API_KEY,
+      process.env.APP_URL
+    ]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .join('|');
+
+    if (material) {
+      const runtimeSalt = `${process.env.VERCEL_ENV || 'vercel'}:${process.cwd()}`;
+      cachedDeploymentSigningKey = crypto
+        .createHmac('sha256', runtimeSalt)
+        .update(material)
+        .digest('hex');
+      return cachedDeploymentSigningKey;
+    }
+  }
+
+  return EPHEMERAL_SESSION_SECRET;
+}
+
+function getSheetPinSalt(): string {
+  const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+  if (isVercel || (process.env.SESSION_SECRET || '').trim()) {
+    return crypto
+      .createHmac('sha256', getSessionSigningKey())
+      .update('qfi-sheet-pin-salt-v1')
+      .digest('hex')
+      .slice(0, 32);
+  }
+  return EPHEMERAL_SHEET_PIN_SALT;
 }
 
 export function timingSafeStringEqual(a: string, b: string): boolean {
@@ -68,7 +111,7 @@ export function normalizeToScryptHash(rawCredential: string, usernameSlug: strin
     return trimmed;
   }
   const perUserSalt = crypto
-    .createHmac('sha256', EPHEMERAL_SHEET_PIN_SALT)
+    .createHmac('sha256', getSheetPinSalt())
     .update(usernameSlug.toLowerCase())
     .digest('hex')
     .slice(0, 32);
@@ -335,8 +378,24 @@ function isHttpsRequest(req: express.Request): boolean {
   return Boolean(req.secure || xfProto.includes('https'));
 }
 
+function isIframePreviewRequest(req: express.Request): boolean {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  const origin = String(req.headers.origin || '').toLowerCase();
+  const referer = String(req.headers.referer || '').toLowerCase();
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+  return (
+    host.includes('run.app') ||
+    secFetchSite === 'cross-site' ||
+    secFetchDest === 'iframe' ||
+    origin.includes('aistudio.google.com') ||
+    referer.includes('aistudio.google.com')
+  );
+}
+
 export function setSessionCookie(res: express.Response, req: express.Request, token: string): void {
   const isHttps = isHttpsRequest(req);
+  const needsPartitionedIframe = isIframePreviewRequest(req);
   const attrs = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
@@ -344,7 +403,11 @@ export function setSessionCookie(res: express.Response, req: express.Request, to
     `Max-Age=${SESSION_TTL_SECONDS}`
   ];
   if (isHttps) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    if (needsPartitionedIframe) {
+      attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      attrs.push('Secure', 'SameSite=Lax');
+    }
   } else {
     attrs.push('SameSite=Lax');
   }
@@ -353,6 +416,7 @@ export function setSessionCookie(res: express.Response, req: express.Request, to
 
 export function clearSessionCookie(res: express.Response, req: express.Request): void {
   const isHttps = isHttpsRequest(req);
+  const needsPartitionedIframe = isIframePreviewRequest(req);
   const attrs = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
@@ -360,7 +424,11 @@ export function clearSessionCookie(res: express.Response, req: express.Request):
     'Max-Age=0'
   ];
   if (isHttps) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    if (needsPartitionedIframe) {
+      attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      attrs.push('Secure', 'SameSite=Lax');
+    }
   } else {
     attrs.push('SameSite=Lax');
   }
