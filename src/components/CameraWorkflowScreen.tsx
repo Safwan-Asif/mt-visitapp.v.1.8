@@ -59,13 +59,13 @@ import {
   canonicalizeBrand
 } from '../services/n8nService';
 import {
-  autoSaveAuditToGoogleSheet,
   toDirectDriveImageUrl,
   toAlternativeDriveImageUrl,
-  transformQuestionnaireToTables,
-  syncFieldIntelToGoogleSheets,
+  orchestrateAuditSaveSync,
+  OrchestratedAuditSyncParams,
   syncPlanogramScorecardAck
 } from '../services/googleSheetsService';
+import { getDohaDateKey, getDohaCompactDateKey } from '../utils/dohaTime';
 import { normalizeBrandAlias } from '../config/planogramConfig';
 import {
   fetchActivePlanograms,
@@ -817,7 +817,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
   // Visit ID for visit-scoped autosave & table key columns
   const visitId = useMemo(
-    () => outlet.visitId || `visit_${outlet.id}_${new Date().toISOString().split('T')[0].replace(/-/g, '')}`,
+    () => outlet.visitId || `visit_${outlet.id}_${getDohaCompactDateKey()}`,
     [outlet]
   );
 
@@ -842,6 +842,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
   const [cameraErrorNotice, setCameraErrorNotice] = useState<string | null>(null);
   const [isLevel, setIsLevel] = useState<boolean>(false);
   const [sensorsAvailable, setSensorsAvailable] = useState<boolean>(false);
+  const isLevelRef = useRef<boolean>(false);
+  const sensorsAvailableRef = useRef<boolean>(false);
   const [torchSupported, setTorchSupported] = useState<boolean>(false);
   const [torchEnabled, setTorchEnabled] = useState<boolean>(false);
 
@@ -863,8 +865,12 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
   const [showRawPhotoComparison, setShowRawPhotoComparison] = useState<boolean>(false);
   const [imgErrorLevel, setImgErrorLevel] = useState<number>(0);
 
-  // 3. Panorama on the ALL tab state
-  const [stitchedPanoramaUrl, setStitchedPanoramaUrl] = useState<string | null>(null);
+  // 3. Separate Raw vs Annotated Panorama Cache on the ALL tab
+  const [panoramaCache, setPanoramaCache] = useState<{
+    signature: string;
+    annotatedUrl: string | null;
+    rawUrl: string | null;
+  }>({ signature: '', annotatedUrl: null, rawUrl: null });
   const [isStitchingPanorama, setIsStitchingPanorama] = useState<boolean>(false);
 
   // Full screen zoom / enlarge lightbox state
@@ -989,9 +995,15 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     return () => window.removeEventListener('resize', updateDisplayedImgRect);
   }, [updateDisplayedImgRect]);
 
-  // Timing & Geolocation
+  // Timing & Geolocation + Idempotent Sync Tracking
   const [auditStartTime] = useState<number>(Date.now());
   const [gpsCoords, setGpsCoords] = useState<GeoLocationResult | null>(null);
+  const gpsCoordsRef = useRef<GeoLocationResult | null>(null);
+  gpsCoordsRef.current = gpsCoords;
+  const aisleSessionsRef = useRef(aisleSessions);
+  aisleSessionsRef.current = aisleSessions;
+  const lastSyncParamsRef = useRef<OrchestratedAuditSyncParams | null>(null);
+  const lastFailedSyncTargetsRef = useRef<Array<'apps_script' | 'sheet_write'>>([]);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isRetryingSync, setIsRetryingSync] = useState<boolean>(false);
 
@@ -1337,12 +1349,18 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
     const handleOrientation = (e: DeviceOrientationEvent) => {
       if (e.gamma === null) return;
-      setSensorsAvailable(true);
+      if (!sensorsAvailableRef.current) {
+        sensorsAvailableRef.current = true;
+        setSensorsAvailable(true);
+      }
 
-      // Roll angle in degrees (±3° level tolerance)
+      // Roll angle in degrees (±3° level tolerance) — only commit React state on transition
       const roll = e.gamma;
       const level = Math.abs(roll) <= 3.0;
-      setIsLevel(level);
+      if (level !== isLevelRef.current) {
+        isLevelRef.current = level;
+        setIsLevel(level);
+      }
 
       const now = Date.now();
       const isMotionLow = lastMotionMagnitudeRef.current < 1.5;
@@ -1544,58 +1562,121 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     : 0;
   const primaryLabel = category === 'Edible Oil' ? 'QFI SOS' : 'QFM SOS';
 
-  // 3. Panorama Canvas Assembler Effect for ALL Tab in RESULTS
+  // 3. Panorama Canvas Assembler Effect for ALL Tab in RESULTS (distinct cache slots for Raw & Annotated)
   const capturedBaySessions = useMemo(() => {
     return bayKeys
       .map((k) => aisleSessions[k])
       .filter((s) => Boolean(s?.capturedPhotoUrl || s?.annotatedPhotoUrl));
   }, [bayKeys, aisleSessions]);
 
-  // 3. Panorama Canvas Caching for ALL tab in RESULTS
-  // Clear cached panorama when leaving RESULTS step
+  const panoramaSignature = useMemo(() => {
+    const baySig = capturedBaySessions
+      .map(
+        (b) =>
+          `${b.key}:${b.capturedPhotoUrl?.length || 0}:${b.annotatedPhotoUrl?.length || 0}:${b.seam?.cutFracLeft ?? ''}:${b.seam?.cutFracRight ?? ''}`
+      )
+      .join('|');
+    return `${baySig}|${duplicateReviewStatus}`;
+  }, [capturedBaySessions, duplicateReviewStatus]);
+
+  // Clear cached panoramas when leaving RESULTS step
   useEffect(() => {
     if (step !== 'RESULTS') {
-      if (stitchedPanoramaUrl !== null) {
-        setStitchedPanoramaUrl(null);
+      if (panoramaCache.signature || panoramaCache.annotatedUrl || panoramaCache.rawUrl) {
+        setPanoramaCache({ signature: '', annotatedUrl: null, rawUrl: null });
       }
     }
-  }, [step, stitchedPanoramaUrl]);
+  }, [step, panoramaCache.signature, panoramaCache.annotatedUrl, panoramaCache.rawUrl]);
 
-  // Built once on entering RESULTS and cached until RESULTS is left
+  // Build and cache the requested comparison variant (Raw vs Annotated) independently
   useEffect(() => {
     if (step !== 'RESULTS') return;
-    if (stitchedPanoramaUrl !== null) return; // Already cached
+
+    const currentEntry = panoramaCache.signature === panoramaSignature ? panoramaCache : null;
+    const desiredCached = showRawPhotoComparison
+      ? currentEntry?.rawUrl
+      : currentEntry?.annotatedUrl;
+
+    if (desiredCached) return;
 
     if (capturedBaySessions.length <= 1) {
       const single = capturedBaySessions[0];
-      setStitchedPanoramaUrl(single?.annotatedPhotoUrl || single?.capturedPhotoUrl || null);
+      const url = showRawPhotoComparison
+        ? single?.capturedPhotoUrl || single?.annotatedPhotoUrl || null
+        : single?.annotatedPhotoUrl || single?.capturedPhotoUrl || null;
+      setPanoramaCache((prev) => ({
+        signature: panoramaSignature,
+        annotatedUrl:
+          prev.signature === panoramaSignature && showRawPhotoComparison ? prev.annotatedUrl : !showRawPhotoComparison ? url : prev.annotatedUrl,
+        rawUrl:
+          prev.signature === panoramaSignature && !showRawPhotoComparison ? prev.rawUrl : showRawPhotoComparison ? url : prev.rawUrl
+      }));
       return;
     }
 
     let isMounted = true;
+    const buildingRaw = showRawPhotoComparison;
+    const targetSig = panoramaSignature;
     setIsStitchingPanorama(true);
 
     const crops = duplicateReviewStatus === 'removed' ? computeBayCrops(capturedBaySessions) : {};
-    stitchBayPanorama(capturedBaySessions, showRawPhotoComparison, crops)
+    stitchBayPanorama(capturedBaySessions, buildingRaw, crops)
       .then((dataUrl) => {
-        if (isMounted) {
-          setStitchedPanoramaUrl(dataUrl);
-          setIsStitchingPanorama(false);
-        }
+        if (!isMounted) return;
+        setPanoramaCache((prev) => ({
+          signature: targetSig,
+          annotatedUrl:
+            prev.signature === targetSig
+              ? buildingRaw
+                ? prev.annotatedUrl
+                : dataUrl
+              : buildingRaw
+              ? null
+              : dataUrl,
+          rawUrl:
+            prev.signature === targetSig
+              ? buildingRaw
+                ? dataUrl
+                : prev.rawUrl
+              : buildingRaw
+              ? dataUrl
+              : null
+        }));
+        setIsStitchingPanorama(false);
       })
       .catch((err) => {
         console.warn('Panorama assembly note, falling back:', err);
-        if (isMounted) {
-          const fallback = capturedBaySessions[0];
-          setStitchedPanoramaUrl(fallback?.annotatedPhotoUrl || fallback?.capturedPhotoUrl || null);
-          setIsStitchingPanorama(false);
-        }
+        if (!isMounted) return;
+        const fallback = capturedBaySessions[0];
+        const fallbackUrl = buildingRaw
+          ? fallback?.capturedPhotoUrl || fallback?.annotatedPhotoUrl || null
+          : fallback?.annotatedPhotoUrl || fallback?.capturedPhotoUrl || null;
+        setPanoramaCache((prev) => ({
+          signature: targetSig,
+          annotatedUrl:
+            prev.signature === targetSig
+              ? buildingRaw
+                ? prev.annotatedUrl
+                : fallbackUrl
+              : buildingRaw
+              ? null
+              : fallbackUrl,
+          rawUrl:
+            prev.signature === targetSig
+              ? buildingRaw
+                ? fallbackUrl
+                : prev.rawUrl
+              : buildingRaw
+              ? fallbackUrl
+              : null
+        }));
+        setIsStitchingPanorama(false);
       });
 
     return () => {
       isMounted = false;
     };
-  }, [step, capturedBaySessions, stitchedPanoramaUrl, showRawPhotoComparison]);
+  }, [step, capturedBaySessions, panoramaCache, panoramaSignature, showRawPhotoComparison, duplicateReviewStatus]);
 
   // Live preview of Planogram Compliance & OOS count for Screen 14 KPI tiles
   const livePlanogramMetrics = useMemo(() => {
@@ -1731,6 +1812,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
       try {
         console.log(`[Bay ${targetAisle}] Starting transmission to n8n...`);
+        const latestGps = gpsCoordsRef.current;
+        const latestLabel = aisleSessionsRef.current[targetAisle]?.label || targetAisle;
         const result = await sendAuditToN8n(
           file || dataUrl,
           {
@@ -1740,7 +1823,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
             outletCode: outlet.id,
             category,
             aisle: targetAisle,
-            aisleLabel: aisleSessions[targetAisle]?.label || targetAisle,
+            aisleLabel: latestLabel,
             repName: userProfile?.name || 'Safwan Asif',
             repId: userProfile?.repId || '#9',
             totalFacings: 0,
@@ -1751,9 +1834,9 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
             originalAiCounts: {},
             discrepancyLog: '',
             unmappedRemark: outlet.unmappedRemark,
-            latitude: gpsCoords?.latitude ?? outlet.latitude ?? 25.2854,
-            longitude: gpsCoords?.longitude ?? outlet.longitude ?? 51.5310,
-            locationSource: gpsCoords?.source || 'device_gps',
+            latitude: latestGps?.latitude ?? outlet.latitude ?? 25.2854,
+            longitude: latestGps?.longitude ?? outlet.longitude ?? 51.5310,
+            locationSource: latestGps?.source || 'device_gps',
             priceTagOk,
             posmShelfSticker,
             posmWobblers,
@@ -1784,8 +1867,41 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           category
         );
 
-        const isSimulated = result.source === 'simulated_fallback' || !result.success;
+        const isFailed =
+          !result.success ||
+          result.source === 'simulated_fallback' ||
+          !normalized.success ||
+          Boolean(result.errorDetail);
         const duration = Math.round((Date.now() - startTime) / 1000);
+
+        if (isFailed) {
+          const failureMsg =
+            result.errorDetail ||
+            result.message ||
+            "Couldn't analyze this photo. Retry or enter facings manually.";
+          setAisleSessions((prev) => ({
+            ...prev,
+            [targetAisle]: {
+              ...prev[targetAisle],
+              status: 'error',
+              isManualFallback: false,
+              counts: {},
+              rawCounts: {},
+              originalAiCounts: {},
+              totalFacings: null,
+              annotatedPhotoUrl: null,
+              boxes: [],
+              rawBoxes: [],
+              errorMessage: failureMsg,
+              n8nStatus: {
+                ...result,
+                success: false
+              },
+              analysisDurationSeconds: duration
+            }
+          }));
+          return;
+        }
 
         setAisleSessions((prev) => {
           const currentPrev = prev[targetAisle];
@@ -1799,7 +1915,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
             [targetAisle]: {
               ...currentPrev,
               status: 'done',
-              isManualFallback: isSimulated,
+              isManualFallback: false,
               counts: { ...normalized.counts },
               rawCounts: { ...normalized.counts },
               originalAiCounts: { ...normalized.counts },
@@ -1811,6 +1927,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
               rowsFound: normalized.rowsFound,
               unmappedBrands: normalized.unmappedBrands,
               naturalDimensions: newDimensions,
+              errorMessage: undefined,
               n8nStatus: {
                 ...result,
                 counts: normalized.counts,
@@ -1841,7 +1958,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         }));
       }
     },
-    [outlet, category, userProfile, primaryLabel, priceTagOk, posmShelfSticker, posmWobblers, gpsCoords, aisleSessions]
+    [outlet, category, userProfile, primaryLabel, priceTagOk, posmShelfSticker, posmWobblers]
   );
 
   // Retry Vision AI for errored or fallback bays without losing captured photos
@@ -2450,7 +2567,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     setRemovedDuplicateBoxIds(newlyRemovedIds);
     setDuplicateReviewStatus('removed');
     setIsDuplicatePanelExpanded(false);
-    setStitchedPanoramaUrl(null);
+    setPanoramaCache({ signature: '', annotatedUrl: null, rawUrl: null });
   };
 
   // 1-Tap Toggle for any box on the active bay to add or remove it as a duplicate
@@ -2567,7 +2684,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     setRemovedDuplicateBoxIds(new Set());
     setDuplicateReviewStatus('kept');
     setIsDuplicatePanelExpanded(false);
-    setStitchedPanoramaUrl(null);
+    setPanoramaCache({ signature: '', annotatedUrl: null, rawUrl: null });
   };
 
   // "Re-apply": counts each bottle once again using the seams
@@ -2901,26 +3018,25 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       unmappedBrands: complianceResult.unmappedBrands
     };
 
-    // 1. Transform questionnaire responses into the 5 target tables
-    const multiTables = transformQuestionnaireToTables(
-      questionnaireAnswers,
-      questionnaireNewProducts,
-      {
-        visitId,
-        outletName: outlet.name,
-        repIdOrName: userProfile?.repId || userProfile?.name || '#9',
-        category,
-        latitude: coords.latitude,
-        longitude: coords.longitude,
-        totalFacings: combinedTotalFacings,
-        shareOfShelfPct: primarySharePct,
-        oosSkus: detectedOosBrands.join(', ') || 'None',
-        hasOosFound,
-        dataConfidence: questionnaireAnswers.fo_confidence || 'High'
-      }
-    );
+    const auditId = `${visitId}|${category}`;
+    const dohaDate = getDohaDateKey();
+
+    const transformContext = {
+      visitId,
+      outletName: outlet.name,
+      repIdOrName: userProfile?.repId || userProfile?.name || '#9',
+      category,
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      totalFacings: combinedTotalFacings,
+      shareOfShelfPct: primarySharePct,
+      oosSkus: detectedOosBrands.join(', ') || 'None',
+      hasOosFound,
+      dataConfidence: questionnaireAnswers.fo_confidence || 'High'
+    };
 
     const auditRecordForSync = {
+      auditId,
       timestamp: new Date().toISOString(),
       outletId: outlet.id,
       sapCode: outlet.code || '',
@@ -2949,26 +3065,18 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       unmappedBrands: complianceResult.unmappedBrands
     };
 
-    // 2. Dispatch multi-table sync + category_audits summary + planogram_compliance rows to Google Sheets
-    syncFieldIntelToGoogleSheets(
-      multiTables,
-      visitId,
-      outlet.id,
-      category,
-      auditRecordForSync,
-      {
-        date: new Date().toISOString().slice(0, 10),
-        rep: userProfile?.name || 'Safwan Asif',
-        outlet: outlet.name,
-        gps_lat: coords.latitude,
-        gps_lng: coords.longitude,
-        data_confidence: questionnaireAnswers.fo_confidence || 'High',
-        categories_completed: category
-      }
-    );
+    const visitMetadata = {
+      date: dohaDate,
+      rep: userProfile?.name || 'Safwan Asif',
+      outlet: outlet.name,
+      gps_lat: coords.latitude,
+      gps_lng: coords.longitude,
+      data_confidence: questionnaireAnswers.fo_confidence || 'High',
+      categories_completed: category
+    };
 
-    // 3. Auto-Sync to Google Sheet in background (Audit_Logs combined row)
-    autoSaveAuditToGoogleSheet({
+    const sheetRowPayload = {
+      auditId,
       timestamp: new Date().toLocaleString(),
       outletId: outlet.id,
       outletName: outlet.name,
@@ -2993,14 +3101,38 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       needsReview: needsReviewFlag,
       photoDataUrl: primaryPhoto,
       replyText: `${outlet.name} - ${category} (${completedAisles.length} bays completed)`
-    }).then((res) => {
-      if (!res.success) {
-        setSyncError(res.message || 'Auto-sync failed');
-      }
-    }).catch((err) => {
-      console.warn('Background sheet auto-save note:', err);
-      setSyncError(err?.message || 'Auto-sync network error');
-    });
+    };
+
+    const syncParams: OrchestratedAuditSyncParams = {
+      auditId,
+      visitId,
+      outletId: outlet.id,
+      outletName: outlet.name,
+      category,
+      answers: questionnaireAnswers,
+      newProducts: questionnaireNewProducts,
+      transformContext,
+      auditRecordForSync,
+      visitMetadata,
+      sheetRowPayload
+    };
+    lastSyncParamsRef.current = syncParams;
+    setSyncError(null);
+
+    // 1. Single authoritative background sync orchestration (resolves Drive photos + Apps Script + mt-sheet-write + server log)
+    orchestrateAuditSaveSync(syncParams)
+      .then((res) => {
+        lastFailedSyncTargetsRef.current = res.failedTargets;
+        if (!res.success) {
+          setSyncError(res.message || 'Auto-sync failed');
+        } else {
+          setSyncError(null);
+        }
+      })
+      .catch((err) => {
+        console.warn('Background sheet auto-save note:', err);
+        setSyncError(err?.message || 'Auto-sync network error');
+      });
 
     // Save audit into app state and celebrate Category Completion (Screen 15)
     onSaveAudit(record, true);
@@ -3011,38 +3143,117 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     }
   };
 
-  // Background Sync Retry handler
+  // Idempotent Background Sync Retry handler (retries only failed destinations using the same auditId)
   const handleRetrySync = async () => {
     setIsRetryingSync(true);
     setSyncError(null);
     try {
+      const savedParams = lastSyncParamsRef.current;
+      if (savedParams) {
+        const res = await orchestrateAuditSaveSync({
+          ...savedParams,
+          targets:
+            lastFailedSyncTargetsRef.current.length > 0
+              ? lastFailedSyncTargetsRef.current
+              : undefined,
+          forceRetry: true
+        });
+        lastFailedSyncTargetsRef.current = res.failedTargets;
+        if (!res.success) {
+          setSyncError(res.message || 'Retry failed');
+        }
+        return;
+      }
+
       const firstCompletedKey = completedAisles[0] || Object.keys(aisleSessions)[0];
       const primaryCompleted = aisleSessions[firstCompletedKey] || aisleSessions[currentAisle];
-      const res = await autoSaveAuditToGoogleSheet({
-        timestamp: new Date().toLocaleString(),
+      const coords = gpsCoordsRef.current;
+      const auditId = `${visitId}|${category}`;
+      const res = await orchestrateAuditSaveSync({
+        auditId,
+        visitId,
         outletId: outlet.id,
         outletName: outlet.name,
-        accountName: outlet.name.split(' - ')[0] || outlet.name,
         category,
-        repId: userProfile?.repId || '#9',
-        repName: userProfile?.name || 'Safwan Asif',
-        totalFacings: combinedTotalFacings,
-        shareOfShelfPct: primarySharePct,
-        shareOfShelfLabel: primaryLabel,
-        counts: combinedCounts,
-        originalAiCounts: combinedOrigCounts,
-        discrepancyLog: formatDiscrepancyLog(combinedOrigCounts, combinedCounts),
-        unmappedRemark: outlet.unmappedRemark,
-        latitude: gpsCoords?.latitude ?? outlet.latitude ?? 25.2854,
-        longitude: gpsCoords?.longitude ?? outlet.longitude ?? 51.5310,
-        locationSource: gpsCoords?.source || 'device_gps',
-        priceTagOk,
-        posmShelfSticker,
-        posmWobblers,
-        needsReview: false,
-        photoDataUrl: primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto,
-        replyText: `${outlet.name} - ${category} (retry)`
+        answers: questionnaireAnswers,
+        newProducts: questionnaireNewProducts,
+        transformContext: {
+          visitId,
+          outletName: outlet.name,
+          repIdOrName: userProfile?.repId || userProfile?.name || '#9',
+          category,
+          latitude: coords?.latitude ?? outlet.latitude ?? 25.2854,
+          longitude: coords?.longitude ?? outlet.longitude ?? 51.5310,
+          totalFacings: combinedTotalFacings,
+          shareOfShelfPct: primarySharePct,
+          oosSkus: 'None',
+          hasOosFound: false,
+          dataConfidence: questionnaireAnswers.fo_confidence || 'High'
+        },
+        auditRecordForSync: {
+          auditId,
+          timestamp: new Date().toISOString(),
+          outletId: outlet.id,
+          sapCode: outlet.code || '',
+          outletName: outlet.name,
+          accountName: outlet.name.split(' - ')[0] || outlet.name,
+          outletCode: outlet.code || outlet.id,
+          category,
+          repId: userProfile?.repId || '#9',
+          repName: userProfile?.name || 'Safwan Asif',
+          totalFacings: combinedTotalFacings,
+          shareOfShelfPct: primarySharePct,
+          shareOfShelfLabel: primaryLabel,
+          brandBreakdown: Object.entries(combinedCounts).map(([b, cnt]) => `${b}: ${cnt}`).join(' | '),
+          discrepancyLog: formatDiscrepancyLog(combinedOrigCounts, combinedCounts),
+          latitude: coords?.latitude ?? outlet.latitude ?? 25.2854,
+          longitude: coords?.longitude ?? outlet.longitude ?? 51.5310,
+          locationSource: coords?.source || 'device_gps',
+          priceTagOk,
+          posmShelfSticker,
+          posmWobblers,
+          needsReview: false,
+          photoUrl: primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto,
+          annotatedImage: primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto
+        },
+        visitMetadata: {
+          date: getDohaDateKey(),
+          rep: userProfile?.name || 'Safwan Asif',
+          outlet: outlet.name,
+          gps_lat: coords?.latitude ?? outlet.latitude ?? 25.2854,
+          gps_lng: coords?.longitude ?? outlet.longitude ?? 51.5310,
+          data_confidence: questionnaireAnswers.fo_confidence || 'High',
+          categories_completed: category
+        },
+        sheetRowPayload: {
+          auditId,
+          timestamp: new Date().toLocaleString(),
+          outletId: outlet.id,
+          outletName: outlet.name,
+          accountName: outlet.name.split(' - ')[0] || outlet.name,
+          category,
+          repId: userProfile?.repId || '#9',
+          repName: userProfile?.name || 'Safwan Asif',
+          totalFacings: combinedTotalFacings,
+          shareOfShelfPct: primarySharePct,
+          shareOfShelfLabel: primaryLabel,
+          counts: combinedCounts,
+          originalAiCounts: combinedOrigCounts,
+          discrepancyLog: formatDiscrepancyLog(combinedOrigCounts, combinedCounts),
+          unmappedRemark: outlet.unmappedRemark,
+          latitude: coords?.latitude ?? outlet.latitude ?? 25.2854,
+          longitude: coords?.longitude ?? outlet.longitude ?? 51.5310,
+          locationSource: coords?.source || 'device_gps',
+          priceTagOk,
+          posmShelfSticker,
+          posmWobblers,
+          needsReview: false,
+          photoDataUrl: primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto,
+          replyText: `${outlet.name} - ${category} (retry)`
+        },
+        forceRetry: true
       });
+      lastFailedSyncTargetsRef.current = res.failedTargets;
       if (!res.success) {
         setSyncError(res.message || 'Retry failed');
       }
@@ -3178,27 +3389,30 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     );
   };
 
-  // Image source resolution for RESULTS tab (guarantees a valid image is shown and never blank)
+  // Image source resolution for RESULTS tab (guarantees correct Raw vs Annotated multi-bay panorama)
   const activePhotoDisplay = useMemo(() => {
     if (resultsAisleView === 'ALL') {
       if (capturedBaySessions.length > 1) {
-        return stitchedPanoramaUrl || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
+        const cachedRaw = panoramaCache.signature === panoramaSignature ? panoramaCache.rawUrl : null;
+        return cachedRaw || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
       }
       return (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
     }
     return viewSession?.capturedPhotoUrl || viewSession?.annotatedPhotoUrl || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
-  }, [resultsAisleView, capturedBaySessions, stitchedPanoramaUrl, capturedAisles, aisleSessions, viewSession, fallbackShelfPhoto]);
+  }, [resultsAisleView, capturedBaySessions, panoramaCache, panoramaSignature, capturedAisles, aisleSessions, viewSession, fallbackShelfPhoto]);
 
   const displayAnnotatedPhoto = useMemo(() => {
     if (showRawPhotoComparison) return activePhotoDisplay;
     if (resultsAisleView === 'ALL') {
       if (capturedBaySessions.length > 1) {
-        return stitchedPanoramaUrl || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.annotatedPhotoUrl || aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
+        const cachedAnnotated =
+          panoramaCache.signature === panoramaSignature ? panoramaCache.annotatedUrl : null;
+        return cachedAnnotated || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.annotatedPhotoUrl || aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
       }
       return (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.annotatedPhotoUrl || aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
     }
     return viewSession?.annotatedPhotoUrl || viewSession?.capturedPhotoUrl || fallbackShelfPhoto;
-  }, [showRawPhotoComparison, activePhotoDisplay, resultsAisleView, capturedBaySessions, stitchedPanoramaUrl, capturedAisles, aisleSessions, viewSession, fallbackShelfPhoto]);
+  }, [showRawPhotoComparison, activePhotoDisplay, resultsAisleView, capturedBaySessions, panoramaCache, panoramaSignature, capturedAisles, aisleSessions, viewSession, fallbackShelfPhoto]);
 
   const resolvedImgSrc = useMemo(() => {
     const rawSrc = displayAnnotatedPhoto || activePhotoDisplay || fallbackShelfPhoto;
@@ -4027,6 +4241,11 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           visitId={visitId}
           isAiRunning={inFlightAisles.length > 0}
           hasAiError={erroredAisles.length > 0}
+          aiErrorMessage={
+            erroredAisles.length > 0
+              ? aisleSessions[erroredAisles[0]]?.errorMessage
+              : undefined
+          }
           aiProgressPercent={Math.min(
             95,
             Math.round((completedAisles.length / Math.max(1, capturedAisles.length)) * 100)
@@ -4505,6 +4724,23 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
               </button>
             )}
           </div>
+
+          {/* Non-intrusive Sync Retry Notice if background upload failed */}
+          {syncError && (
+            <div className="mb-2 px-3.5 py-2.5 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-between gap-2 text-xs">
+              <span className="text-amber-700 dark:text-amber-200 font-semibold truncate">
+                {syncError}
+              </span>
+              <button
+                type="button"
+                onClick={handleRetrySync}
+                disabled={isRetryingSync}
+                className="px-3 py-1 rounded-full btn-electric-blue text-white text-[11px] font-bold shrink-0 cursor-pointer disabled:opacity-60"
+              >
+                {isRetryingSync ? 'Retrying…' : 'Retry Sync'}
+              </button>
+            </div>
+          )}
 
           {/* Primary Bottom CTA */}
           <div className="pt-2 shrink-0">

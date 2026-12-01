@@ -1,6 +1,31 @@
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import {
+  AuthSessionProfile,
+  checkLoginRateLimit,
+  clearSessionCookie,
+  createSignedSessionToken,
+  extractTokenFromRequest,
+  getClientIp,
+  getEnvConfiguredPinHash,
+  isDemoLoginEnabled,
+  isServerSupervisorRole,
+  matchesSessionIdentity,
+  normalizeToScryptHash,
+  recordLoginFailure,
+  requireAuth,
+  requireSupervisor,
+  resetLoginFailures,
+  revokeSessionToken,
+  sanitizeExternalText,
+  sanitizeExternalUrl,
+  setSessionCookie,
+  stripExecutiveCredentials,
+  timingSafeStringEqual,
+  verifyCredentialScrypt,
+  verifySessionToken
+} from './serverAuth.js';
 
 // Target Google Spreadsheet & Drive Folder IDs
 const TARGET_SPREADSHEET_ID = '1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8';
@@ -13,6 +38,135 @@ const TARGET_DRIVE_FOLDER_URL =
 const PLANOGRAMS_WEB_APP_URL =
   process.env.PLANOGRAMS_WEB_APP_URL ||
   'https://script.google.com/macros/s/AKfycbxK37aAtr99B6ulD2FxRklFYfO587iHceiJtE00OcDhxdfbdJqx3-b0UifjRcMf8RHQAQ/exec';
+
+const DEFAULT_N8N_WEBHOOK_URL =
+  process.env.N8N_WEBHOOK_URL || 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-visit-audit';
+
+const SERVER_FALLBACK_EXECUTIVES = [
+  { name: 'Safwan Asif', username: 'safwan_asif', repId: '#9', territory: 'Qatar Modern Trade', role: 'Senior Merchandiser Executive' },
+  { name: 'SHYJU PUTHALATH KUNIYIL', username: 'shyju_puthalath', repId: '#101', territory: 'Al Meera & Safari Zone', role: 'Modern Trade Executive' },
+  { name: 'NIZAMUDEEN ABDUL MAJEED ABDUL MAJEE', username: 'nizamudeen_abdul', repId: '#102', territory: 'FFC & Airport Modern Trade', role: 'Modern Trade Executive' },
+  { name: 'JOSEPH MEHAL VINCILO', username: 'joseph_mehal', repId: '#103', territory: 'Wakra & Grand Mall Sector', role: 'Modern Trade Executive' },
+  { name: 'SK IMRAN AHMED', username: 'sk_imran_ahmed', repId: '#104', territory: 'Carrefour & Monoprix Zone', role: 'Modern Trade Executive' },
+  { name: 'MOHAMED CASIM NISHAD', username: 'mohamed_casim', repId: '#105', territory: 'North & West Modern Trade', role: 'Modern Trade Executive' },
+  { name: 'JUNAID ABDUL KAREEM VADAKKAY AZHIKK', username: 'junaid_abdul_kareem', repId: '#106', territory: 'Rawabi & Budget Sector', role: 'Modern Trade Executive' },
+  { name: 'SHAFEEQ PUNNILATH ABDUL RAHIMAN', username: 'shafeeq_punnilath', repId: '#107', territory: 'Saudia & Regency Zone', role: 'Modern Trade Executive' },
+  { name: 'THAJUDEEN ABDUL MAJEED ALI AHMMED', username: 'thajudeen_abdul_majeed', repId: '#108', territory: 'Lulu Hypermarkets Sector', role: 'Modern Trade Executive' },
+  { name: 'SIRAJ MOHAMMED ABDUL AZIZ', username: 'siraj_mohammed', repId: '#109', territory: 'Central Modern Trade', role: 'Modern Trade Executive' }
+];
+
+function mergeExecutivesWithFallback(sheetExecs?: any[]): any[] {
+  const byUsername = new Map<string, any>();
+
+  if (Array.isArray(sheetExecs)) {
+    for (const rawExec of sheetExecs) {
+      if (!rawExec || typeof rawExec !== 'object') continue;
+      const username = String(rawExec.username || '').trim().toLowerCase();
+      const name = String(rawExec.name || '').trim();
+      if (!username && !name) continue;
+      const fallbackMatch = SERVER_FALLBACK_EXECUTIVES.find(
+        (fb) => fb.username.toLowerCase() === username || fb.name.toLowerCase() === name.toLowerCase()
+      );
+      const { pin: legacyPin, role: rawRole, ...rest } = rawExec;
+      const pinHash =
+        rawExec.pinHash ||
+        (legacyPin ? normalizeToScryptHash(String(legacyPin), username || fallbackMatch?.username || 'exec') : '');
+      const resolvedUsername = fallbackMatch?.username || username;
+      const resolvedRole =
+        rawRole && rawRole !== 'Modern Trade Executive'
+          ? String(rawRole)
+          : fallbackMatch?.role || String(rawRole || 'Modern Trade Executive');
+
+      byUsername.set(resolvedUsername, {
+        ...fallbackMatch,
+        ...rest,
+        username: resolvedUsername,
+        role: resolvedRole,
+        ...(pinHash ? { pinHash } : {})
+      });
+    }
+  }
+
+  for (const fb of SERVER_FALLBACK_EXECUTIVES) {
+    const key = fb.username.toLowerCase();
+    if (!byUsername.has(key)) {
+      byUsername.set(key, { ...fb, rawRepId: fb.repId.replace(/^#/, '') });
+    }
+  }
+
+  return Array.from(byUsername.values());
+}
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower === '::1' ||
+    lower === '[::1]'
+  ) {
+    return true;
+  }
+  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [, a, b] = ipv4Match.map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+function isAllowedProxyTarget(candidateUrl: string, allowedHosts: string[]): boolean {
+  if (!candidateUrl || typeof candidateUrl !== 'string') return false;
+  try {
+    const parsed = new URL(candidateUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || isPrivateOrLocalHost(host)) return false;
+    return allowedHosts.some((allowed) => {
+      const clean = allowed.trim().toLowerCase();
+      return Boolean(clean) && (host === clean || host.endsWith(`.${clean}`));
+    });
+  } catch {
+    return false;
+  }
+}
+
+function extractHostnameSafe(urlStr?: string): string {
+  if (!urlStr) return '';
+  try {
+    return new URL(urlStr.trim()).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function getDohaIsoDisplay(date = new Date()): string {
+  try {
+    const dPart = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Qatar',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(date);
+    const tPart = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Qatar',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    }).format(date);
+    return `${dPart} ${tPart} AST`;
+  } catch {
+    return date.toISOString();
+  }
+}
 
 const PJP_MASTER_SHEET_ID =
   process.env.PJP_MASTER_SHEET_ID || '1utP_XvGTmAmduJOujPZO31BWVnd9kRV1lez-8Wh5FTI';
@@ -125,6 +279,7 @@ function parseGoogleDurationSeconds(durationStr: unknown): number {
 
 export function createApiApp(): express.Express {
   const app = express();
+  app.set('trust proxy', 1);
 
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
@@ -149,11 +304,11 @@ export function createApiApp(): express.Express {
   const PJP_CACHE_FILE = path.join(DATA_DIR, 'pjp_cache.json');
   const FIELD_REQUESTS_FILE = path.join(DATA_DIR, 'field_requests.json');
 
-  // Load runtime configuration (V1 and V2)
+  // Load runtime configuration (V1 and V2) — never fall back to hardcoded secret literals
   let runtimeAppsScriptUrl = process.env.APPS_SCRIPT_URL || '';
   let useSheetsV2 = process.env.USE_SHEETS_V2 === 'true';
   let sheetsV2Url = process.env.SHEETS_V2_URL || '';
-  let sheetsV2ApiKey = process.env.SHEETS_V2_API_KEY || 'mta_secret_key_2026';
+  let sheetsV2ApiKey = process.env.SHEETS_V2_API_KEY || '';
 
   try {
     if (fs.existsSync(CONFIG_FILE)) {
@@ -161,11 +316,28 @@ export function createApiApp(): express.Express {
       if (savedConfig.appsScriptUrl !== undefined) runtimeAppsScriptUrl = savedConfig.appsScriptUrl;
       if (savedConfig.useSheetsV2 !== undefined) useSheetsV2 = Boolean(savedConfig.useSheetsV2);
       if (savedConfig.sheetsV2Url !== undefined) sheetsV2Url = savedConfig.sheetsV2Url;
-      if (savedConfig.sheetsV2ApiKey !== undefined) sheetsV2ApiKey = savedConfig.sheetsV2ApiKey;
+      if (!sheetsV2ApiKey && savedConfig.sheetsV2ApiKey) {
+        sheetsV2ApiKey = String(savedConfig.sheetsV2ApiKey);
+      }
     }
   } catch {
     // Ignore missing/invalid saved config
   }
+
+  const recentAuditSyncIds = new Map<string, { timestamp: number; response: any }>();
+  const AUDIT_SYNC_DEDUP_TTL_MS = 10 * 60 * 1000;
+
+  const isAuthorizedAdminConfigRequest = (req: express.Request): boolean => {
+    const adminSecret = (process.env.ADMIN_CONFIG_SECRET || '').trim();
+    if (!adminSecret) return false;
+    const headerToken =
+      String(req.headers['x-admin-token'] || '').trim() ||
+      String(req.headers.authorization || '')
+        .replace(/^Bearer\s+/i, '')
+        .trim();
+    if (!headerToken) return false;
+    return timingSafeStringEqual(headerToken, adminSecret);
+  };
 
   let cachedPlanogramsPayload: { planograms: any[]; fetchedAt: number } | null = null;
   try {
@@ -190,6 +362,9 @@ export function createApiApp(): express.Express {
   try {
     if (fs.existsSync(PJP_CACHE_FILE)) {
       cachedPjpPayload = JSON.parse(fs.readFileSync(PJP_CACHE_FILE, 'utf-8'));
+      if (cachedPjpPayload) {
+        cachedPjpPayload.executives = mergeExecutivesWithFallback(cachedPjpPayload.executives);
+      }
     }
   } catch {
     cachedPjpPayload = null;
@@ -220,26 +395,39 @@ export function createApiApp(): express.Express {
   >();
   const PJP_ROUTES_CACHE_TTL_MS = 10 * 60 * 1000;
 
-  // Config endpoints to get and update Apps Script Web App Endpoint URL and V2 toggle
-  app.get('/api/sheets/config', (_req, res) => {
+  // Protected Config endpoints (requires ADMIN_CONFIG_SECRET)
+  app.get('/api/sheets/config', (req, res) => {
+    if (!isAuthorizedAdminConfigRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Unauthorized: admin configuration access requires valid credentials'
+      });
+    }
     return res.json({
       success: true,
-      appsScriptUrl: runtimeAppsScriptUrl,
+      hasAppsScriptUrl: Boolean(runtimeAppsScriptUrl),
       spreadsheetId: TARGET_SPREADSHEET_ID,
-      spreadsheetUrl: TARGET_SPREADSHEET_URL,
-      driveFolderId: TARGET_DRIVE_FOLDER_ID,
-      driveFolderUrl: TARGET_DRIVE_FOLDER_URL,
       useSheetsV2,
-      sheetsV2Url,
+      hasSheetsV2Url: Boolean(sheetsV2Url),
       hasSheetsV2ApiKey: Boolean(sheetsV2ApiKey)
     });
   });
 
   app.post('/api/sheets/config', (req, res) => {
+    if (!isAuthorizedAdminConfigRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Unauthorized: admin configuration mutation requires valid credentials'
+      });
+    }
     try {
       const { appsScriptUrl, useSheetsV2: newUseV2, sheetsV2Url: newV2Url, sheetsV2ApiKey: newV2Key } =
         req.body || {};
-      if (appsScriptUrl !== undefined) {
+      const allowedScriptHosts = ['script.google.com', 'script.googleusercontent.com'];
+      if (appsScriptUrl !== undefined && String(appsScriptUrl).trim()) {
+        if (!isAllowedProxyTarget(String(appsScriptUrl), allowedScriptHosts)) {
+          return res.status(400).json({ success: false, error: 'Disallowed Apps Script URL host' });
+        }
         runtimeAppsScriptUrl = String(appsScriptUrl).trim();
         process.env.APPS_SCRIPT_URL = runtimeAppsScriptUrl;
       }
@@ -247,7 +435,10 @@ export function createApiApp(): express.Express {
         useSheetsV2 = Boolean(newUseV2);
         process.env.USE_SHEETS_V2 = useSheetsV2 ? 'true' : 'false';
       }
-      if (newV2Url !== undefined) {
+      if (newV2Url !== undefined && String(newV2Url).trim()) {
+        if (!isAllowedProxyTarget(String(newV2Url), allowedScriptHosts)) {
+          return res.status(400).json({ success: false, error: 'Disallowed Sheets V2 URL host' });
+        }
         sheetsV2Url = String(newV2Url).trim();
         process.env.SHEETS_V2_URL = sheetsV2Url;
       }
@@ -263,8 +454,7 @@ export function createApiApp(): express.Express {
             {
               appsScriptUrl: runtimeAppsScriptUrl,
               useSheetsV2,
-              sheetsV2Url,
-              sheetsV2ApiKey
+              sheetsV2Url
             },
             null,
             2
@@ -277,9 +467,9 @@ export function createApiApp(): express.Express {
       return res.json({
         success: true,
         message: '✓ Google Apps Script & Sheets V2 configuration updated successfully',
-        appsScriptUrl: runtimeAppsScriptUrl,
+        hasAppsScriptUrl: Boolean(runtimeAppsScriptUrl),
         useSheetsV2,
-        sheetsV2Url,
+        hasSheetsV2Url: Boolean(sheetsV2Url),
         hasSheetsV2ApiKey: Boolean(sheetsV2ApiKey)
       });
     } catch (err: any) {
@@ -287,13 +477,18 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Seamless Background Google Sheets & Drive Logger Route
-  app.post('/api/sheets/log', async (req, res) => {
+  // Seamless Background Google Sheets & Drive Logger Route (Authenticated)
+  app.post('/api/sheets/log', requireAuth, async (req, res) => {
     try {
-      const auditData = req.body;
+      const session = req.authSession!;
+      const auditData = req.body || {};
+      const canActOnBehalfOfOthers = isServerSupervisorRole(session.role);
+      const safeOutletName = sanitizeExternalText(auditData.outletName, 200);
+      const safeCategory = sanitizeExternalText(auditData.category, 80);
+
       console.log('[Server Proxy Log] Auto-saving audit log in background:', {
-        outlet: auditData.outletName,
-        category: auditData.category,
+        outlet: safeOutletName,
+        category: safeCategory,
         totalFacings: auditData.totalFacings,
         shareOfShelf: `${auditData.shareOfShelfPct}% (${auditData.shareOfShelfLabel})`
       });
@@ -307,36 +502,65 @@ export function createApiApp(): express.Express {
         existingLogs = [];
       }
 
-      const logId = `audit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      const auditId = String(auditData.auditId || auditData.rowKey || '').trim();
+      const logId = auditId || `audit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+
+      if (auditId && !auditData.forceRetry) {
+        const existingMatch = existingLogs.find((item) => item && (item.auditId === auditId || item.id === auditId));
+        if (existingMatch) {
+          return res.json({
+            success: true,
+            deduplicated: true,
+            message: '✓ Audit row already recorded for this audit identifier',
+            appsScriptStatus: 'deduplicated',
+            spreadsheetId: TARGET_SPREADSHEET_ID,
+            spreadsheetUrl: TARGET_SPREADSHEET_URL,
+            driveFolderId: TARGET_DRIVE_FOLDER_ID,
+            driveFolderUrl: TARGET_DRIVE_FOLDER_URL,
+            logId: existingMatch.id,
+            record: existingMatch
+          });
+        }
+      }
+
       const brandBreakdownStr = auditData.counts
         ? Object.entries(auditData.counts)
-            .map(([brand, cnt]) => `${brand}: ${cnt}`)
+            .map(([brand, cnt]) => `${sanitizeExternalText(brand, 60)}: ${Number(cnt) || 0}`)
             .join(' | ')
         : '';
 
-      const photoUrl = auditData.photoDataUrl || auditData.photoUrl || '';
-      const imageFormula = photoUrl ? `=IMAGE("${photoUrl}")` : 'No Photo';
+      const photoUrl = sanitizeExternalUrl(auditData.photoDataUrl || auditData.photoUrl || '', true);
+      const imageFormula = photoUrl && /^https?:\/\//i.test(photoUrl) ? `=IMAGE("${photoUrl}")` : 'No Photo';
 
-      const discrepancyLog = auditData.discrepancyLog || 'No manual overrides (AI counts accepted)';
-      const unmappedRemark = auditData.unmappedRemark || '';
+      const discrepancyLog = sanitizeExternalText(
+        auditData.discrepancyLog || 'No manual overrides (AI counts accepted)',
+        500
+      );
+      const unmappedRemark = sanitizeExternalText(auditData.unmappedRemark || '', 500);
       const latitude =
         typeof auditData.latitude === 'number' ? auditData.latitude : Number(auditData.latitude) || 25.2854;
       const longitude =
         typeof auditData.longitude === 'number' ? auditData.longitude : Number(auditData.longitude) || 51.531;
-      const locationSource = auditData.locationSource || 'device_gps';
-      const accountName = auditData.accountName || '';
-      const outletCode = auditData.outletCode || '';
+      const locationSource = sanitizeExternalText(auditData.locationSource || 'device_gps', 40);
+      const accountName = sanitizeExternalText(auditData.accountName || '', 120);
+      const outletCode = sanitizeExternalText(auditData.outletCode || '', 60);
+
+      const attributedRepId =
+        canActOnBehalfOfOthers && auditData.repId ? sanitizeExternalText(auditData.repId, 40) : session.repId;
+      const attributedRepName =
+        canActOnBehalfOfOthers && auditData.repName ? sanitizeExternalText(auditData.repName, 120) : session.name;
 
       const logEntry = {
         id: logId,
-        timestamp: auditData.timestamp || new Date().toLocaleString(),
-        repId: auditData.repId || '#9',
-        repName: auditData.repName || 'Safwan Asif',
+        auditId: auditId || logId,
+        timestamp: auditData.timestamp || getDohaIsoDisplay(),
+        repId: attributedRepId,
+        repName: attributedRepName,
         accountName,
-        outletId: auditData.outletId,
+        outletId: sanitizeExternalText(auditData.outletId, 80),
         outletCode,
-        outletName: auditData.outletName,
-        category: auditData.category,
+        outletName: safeOutletName,
+        category: safeCategory,
         totalFacings: auditData.totalFacings,
         shareOfShelfPct: auditData.shareOfShelfPct,
         shareOfShelfLabel: auditData.shareOfShelfLabel,
@@ -361,16 +585,19 @@ export function createApiApp(): express.Express {
         created_at: new Date().toISOString()
       };
 
-      existingLogs.unshift(logEntry);
+      const filteredLogs = auditId
+        ? existingLogs.filter((item) => item && item.auditId !== auditId && item.id !== auditId)
+        : existingLogs;
+      filteredLogs.unshift(logEntry);
       try {
-        fs.writeFileSync(AUDIT_LOGS_FILE, JSON.stringify(existingLogs, null, 2));
+        fs.writeFileSync(AUDIT_LOGS_FILE, JSON.stringify(filteredLogs, null, 2));
       } catch {
         // Non-fatal on ephemeral serverless runtime
       }
 
       let appsScriptStatus = 'none';
       const targetAppsScriptUrl = runtimeAppsScriptUrl || process.env.APPS_SCRIPT_URL;
-      if (targetAppsScriptUrl) {
+      if (targetAppsScriptUrl && !auditData.skipAppsScriptForward) {
         try {
           const scriptRes = await fetch(targetAppsScriptUrl, {
             method: 'POST',
@@ -407,24 +634,72 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Dedicated Google Apps Script Proxy endpoint
-  app.post('/api/sheets/apps-script-proxy', async (req, res) => {
+  // Dedicated Google Apps Script Proxy endpoint (Authenticated + SSRF-allowlisted + auditId deduplicated)
+  app.post('/api/sheets/apps-script-proxy', requireAuth, async (req, res) => {
     try {
-      const { payload, appsScriptUrl } = req.body || {};
-      if (!payload) {
+      const session = req.authSession!;
+      const { payload, appsScriptUrl, targetUrl: legacyTargetUrl, forceRetry } = req.body || {};
+      if (!payload || typeof payload !== 'object') {
         return res.status(400).json({ success: false, error: 'Missing required payload body' });
       }
 
+      const allowedScriptHosts = [
+        'script.google.com',
+        'script.googleusercontent.com',
+        extractHostnameSafe(runtimeAppsScriptUrl),
+        extractHostnameSafe(sheetsV2Url),
+        extractHostnameSafe(process.env.APPS_SCRIPT_URL)
+      ].filter(Boolean);
+
+      const candidateCustomUrl = appsScriptUrl || legacyTargetUrl;
+      if (candidateCustomUrl && !isAllowedProxyTarget(String(candidateCustomUrl), allowedScriptHosts)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Disallowed Apps Script target URL'
+        });
+      }
+
+      // Enforce session attribution for non-supervisors
+      const safePayload = { ...payload };
+      if (!isServerSupervisorRole(session.role) && safePayload.visit && typeof safePayload.visit === 'object') {
+        safePayload.visit = {
+          ...safePayload.visit,
+          rep: session.name,
+          rep_id: session.repId
+        };
+      }
+
+      const dedupKey = safePayload.audit_id
+        ? `${safePayload.action || 'sync_visit'}|${String(safePayload.audit_id)}`
+        : '';
+      if (dedupKey && !forceRetry) {
+        const cached = recentAuditSyncIds.get(dedupKey);
+        if (cached && Date.now() - cached.timestamp < AUDIT_SYNC_DEDUP_TTL_MS) {
+          return res.json({ ...cached.response, deduplicated: true });
+        }
+      }
+
       if (useSheetsV2 && (sheetsV2Url || appsScriptUrl)) {
-        const targetUrl = sheetsV2Url || appsScriptUrl;
+        const targetUrl = sheetsV2Url || String(appsScriptUrl);
+        if (!isAllowedProxyTarget(targetUrl, allowedScriptHosts)) {
+          return res.status(403).json({ success: false, error: 'Disallowed Sheets V2 URL' });
+        }
+        if (!sheetsV2ApiKey) {
+          return res.status(503).json({
+            success: false,
+            backend: 'V2',
+            error: 'Sheets V2 API key is not configured on the server'
+          });
+        }
         const v2Payload = {
           api_key: sheetsV2ApiKey,
-          action: payload.action || 'sync_visit',
-          visit: payload.visit || null,
-          tables: payload.tables || {}
+          action: safePayload.action || 'sync_visit',
+          audit_id: safePayload.audit_id || undefined,
+          visit: safePayload.visit || null,
+          tables: safePayload.tables || {}
         };
 
-        console.log('[Server Proxy V2] Dispatching to Google Sheets V2 Backend:', targetUrl);
+        console.log('[Server Proxy V2] Dispatching to Google Sheets V2 Backend');
         try {
           const response = await fetch(targetUrl, {
             method: 'POST',
@@ -432,12 +707,16 @@ export function createApiApp(): express.Express {
             body: JSON.stringify(v2Payload)
           });
           const v2Res = await response.json();
-          return res.json({
+          const resultBody = {
             success: response.ok && v2Res.ok !== false,
             backend: 'V2',
             message: '✓ Synced to Google Sheets V2 Backend',
             data: v2Res
-          });
+          };
+          if (resultBody.success && dedupKey) {
+            recentAuditSyncIds.set(dedupKey, { timestamp: Date.now(), response: resultBody });
+          }
+          return res.json(resultBody);
         } catch (err: any) {
           console.warn('[Server Proxy V2] Forward error:', err?.message);
           return res.status(502).json({
@@ -448,15 +727,18 @@ export function createApiApp(): express.Express {
         }
       }
 
-      const targetUrl = appsScriptUrl || runtimeAppsScriptUrl || process.env.APPS_SCRIPT_URL;
+      const targetUrl = String(appsScriptUrl || runtimeAppsScriptUrl || process.env.APPS_SCRIPT_URL || '');
       let forwardStatus = 'stored_locally';
 
       if (targetUrl) {
+        if (!isAllowedProxyTarget(targetUrl, allowedScriptHosts)) {
+          return res.status(403).json({ success: false, error: 'Disallowed Apps Script URL' });
+        }
         try {
           const response = await fetch(targetUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(safePayload)
           });
           forwardStatus = response.ok ? 'forwarded_to_apps_script' : `apps_script_status_${response.status}`;
         } catch (err: any) {
@@ -465,21 +747,25 @@ export function createApiApp(): express.Express {
         }
       }
 
-      return res.json({
+      const v1Result = {
         success: true,
         backend: 'V1',
         message: '✓ Apps script proxy payload received & processed',
         status: forwardStatus,
-        payload
-      });
+        payload: safePayload
+      };
+      if (dedupKey) {
+        recentAuditSyncIds.set(dedupKey, { timestamp: Date.now(), response: v1Result });
+      }
+      return res.json(v1Result);
     } catch (error: any) {
       console.error('Apps script proxy error:', error);
       return res.status(500).json({ success: false, error: error?.message || 'Proxy server error' });
     }
   });
 
-  // Dedicated Google Drive Photo Upload Endpoint
-  app.post('/api/upload-drive-photo', async (req, res) => {
+  // Dedicated Google Drive Photo Upload Endpoint (Authenticated)
+  app.post('/api/upload-drive-photo', requireAuth, async (req, res) => {
     try {
       const { photoId, visitId, photoLabel, image, outlet, category, field, filename, mime_type } =
         req.body || {};
@@ -487,7 +773,7 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ success: false, error: 'Missing image data' });
       }
 
-      if (useSheetsV2 && sheetsV2Url) {
+      if (useSheetsV2 && sheetsV2Url && sheetsV2ApiKey) {
         try {
           const v2PhotoPayload = {
             api_key: sheetsV2ApiKey,
@@ -509,13 +795,14 @@ export function createApiApp(): express.Express {
 
           if (response.ok) {
             const v2Res = await response.json();
-            if (v2Res && v2Res.url) {
+            const safeDriveUrl = sanitizeExternalUrl(v2Res?.url, false);
+            if (safeDriveUrl) {
               return res.json({
                 success: true,
                 backend: 'V2',
-                driveUrl: v2Res.url,
-                fileId: v2Res.file_id,
-                folderPath: v2Res.folder_path
+                driveUrl: safeDriveUrl,
+                fileId: sanitizeExternalText(v2Res.file_id, 120),
+                folderPath: sanitizeExternalText(v2Res.folder_path, 200)
               });
             }
           }
@@ -542,8 +829,9 @@ export function createApiApp(): express.Express {
           });
           if (response.ok) {
             const result = await response.json();
-            if (result && result.driveUrl) {
-              driveUrl = result.driveUrl;
+            const safeUrl = sanitizeExternalUrl(result?.driveUrl || result?.url, false);
+            if (safeUrl) {
+              driveUrl = safeUrl;
             }
           }
         } catch (err: any) {
@@ -552,8 +840,11 @@ export function createApiApp(): express.Express {
       }
 
       if (!driveUrl) {
-        const safeId = String(photoId || `photo_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
-        driveUrl = `https://drive.google.com/file/d/audit_${visitId || 'visit'}_${safeId}/view`;
+        return res.status(502).json({
+          success: false,
+          retryable: true,
+          error: 'Google Drive upload did not return a confirmed file URL'
+        });
       }
 
       return res.json({
@@ -564,16 +855,23 @@ export function createApiApp(): express.Express {
       });
     } catch (error: any) {
       console.error('Error in /api/upload-drive-photo:', error);
-      return res.status(500).json({ success: false, error: error?.message || 'Photo upload error' });
+      return res.status(500).json({ success: false, retryable: true, error: error?.message || 'Photo upload error' });
     }
   });
 
-  // Fetch all recorded audit logs
-  app.get('/api/sheets/logs', (_req, res) => {
+  // Fetch recorded audit logs (Authenticated & scoped by executive/supervisor role)
+  app.get('/api/sheets/logs', requireAuth, (req, res) => {
     try {
+      const session = req.authSession!;
+      const canViewAll = isServerSupervisorRole(session.role);
       if (fs.existsSync(AUDIT_LOGS_FILE)) {
-        const logs = JSON.parse(fs.readFileSync(AUDIT_LOGS_FILE, 'utf-8'));
-        return res.json({ success: true, logs });
+        const allLogs: any[] = JSON.parse(fs.readFileSync(AUDIT_LOGS_FILE, 'utf-8'));
+        const scopedLogs = canViewAll
+          ? allLogs
+          : (Array.isArray(allLogs) ? allLogs : []).filter((entry) =>
+              matchesSessionIdentity(session, entry?.repName, entry?.repId)
+            );
+        return res.json({ success: true, logs: scopedLogs });
       }
       return res.json({ success: true, logs: [] });
     } catch (error: any) {
@@ -581,12 +879,24 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Server-side n8n Webhook Proxy
-  app.post('/api/n8n/proxy', async (req, res) => {
+  // Server-side n8n Webhook Proxy (Authenticated + SSRF-allowlisted)
+  app.post('/api/n8n/proxy', requireAuth, async (req, res) => {
     try {
+      const session = req.authSession!;
       const { targetUrl, base64, fileName, mimeType, metadata } = req.body || {};
-      const primaryUrl =
-        targetUrl || process.env.N8N_WEBHOOK_URL || 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-visit-audit';
+      const allowedN8nHosts = [
+        'qfirestaurantchannel.n8n-wsk.com',
+        extractHostnameSafe(DEFAULT_N8N_WEBHOOK_URL)
+      ].filter(Boolean);
+
+      if (targetUrl && !isAllowedProxyTarget(String(targetUrl), allowedN8nHosts)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Disallowed n8n webhook target URL'
+        });
+      }
+
+      const primaryUrl = targetUrl ? String(targetUrl).trim() : DEFAULT_N8N_WEBHOOK_URL;
       const testUrl = primaryUrl.includes('/webhook/')
         ? primaryUrl.replace('/webhook/', '/webhook-test/')
         : primaryUrl;
@@ -596,7 +906,7 @@ export function createApiApp(): express.Express {
         urlsToTry.push(testUrl);
       }
 
-      console.log(`[n8n-proxy] Forwarding audit to n8n webhook(s): ${urlsToTry.join(' -> ')}`);
+      console.log(`[n8n-proxy] Forwarding audit to n8n webhook(s)`);
 
       let lastError = '';
       let lastStatus = 502;
@@ -620,6 +930,9 @@ export function createApiApp(): express.Express {
               formData.append(key, typeof val === 'object' ? JSON.stringify(val) : String(val ?? ''));
             }
           }
+          formData.set('auth_rep_name', session.name);
+          formData.set('auth_rep_id', session.repId);
+          formData.set('auth_actor_role', session.role);
 
           if (base64) {
             const cleanBase64 = typeof base64 === 'string' && base64.includes(',') ? base64.split(',')[1] : base64;
@@ -675,39 +988,256 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Master PJP Info Route
-  app.get('/api/pjp/info', (_req, res) => {
+  // Public Pre-Login Executive Selector Directory (strictly zero PINs, hashes, or commercial data)
+  app.get('/api/auth/executives', (_req, res) => {
+    const pool = mergeExecutivesWithFallback(cachedPjpPayload?.executives);
     return res.json({
-      success: true,
-      pjpSpreadsheetId: '19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94',
-      pjpSpreadsheetUrl:
-        'https://docs.google.com/spreadsheets/d/19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94/edit?usp=sharing',
-      columns: [
-        'Date',
-        'Day',
-        'Executive Name',
-        'Account Name',
-        'Outlet Name',
-        'Outlet Code (Optional)',
-        'Visit Order (Optional)',
-        'Area / Zone (Optional)'
-      ],
-      defaultPin: '2026',
-      executivesCount: 10
+      ok: true,
+      demoEnabled: isDemoLoginEnabled(),
+      executives: stripExecutiveCredentials(pool)
     });
   });
 
-  // Live Planograms Proxy & Short-TTL Cache
-  app.get('/api/planograms', async (req, res) => {
+  // Current Verified Session Inspection Route
+  app.get('/api/auth/session', (req, res) => {
+    const { token } = extractTokenFromRequest(req);
+    const session = verifySessionToken(token);
+    if (!session) {
+      return res.status(401).json({
+        ok: false,
+        authenticated: false,
+        profile: null
+      });
+    }
+    const profile: AuthSessionProfile = {
+      name: session.name,
+      username: session.username,
+      role: session.role,
+      territory: session.territory,
+      repId: session.repId,
+      isDemo: Boolean(session.isDemo)
+    };
+    return res.json({
+      ok: true,
+      authenticated: true,
+      profile,
+      token
+    });
+  });
+
+  // Explicit Logout & Session Revocation
+  app.post('/api/auth/logout', (req, res) => {
+    const { token } = extractTokenFromRequest(req);
+    if (token) {
+      revokeSessionToken(token);
+    }
+    clearSessionCookie(res, req);
+    return res.json({ ok: true, success: true });
+  });
+
+  // Server-side Executive PIN Verification + Signed Session Issuance + Rate Limiting
+  const handleAuthenticateExecutive = async (req: express.Request, res: express.Response) => {
+    const { username, pin, useDemo } = req.body || {};
+    const cleanUser = String(username || '').trim().toLowerCase();
+    const cleanPin = String(pin || '').trim();
+    const clientIp = getClientIp(req);
+
+    const rateCheck = checkLoginRateLimit(clientIp, cleanUser || 'unknown');
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+      return res.status(429).json({
+        ok: false,
+        success: false,
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+        error: rateCheck.reason
+      });
+    }
+
+    // Hydrate sheet executives once on cold start so sheet-defined executive PINs work before /api/pjp/live
+    if (!cachedPjpPayload?.executives || cachedPjpPayload.executives.length === 0) {
+      try {
+        const execUrl = `https://docs.google.com/spreadsheets/d/${PJP_MASTER_SHEET_ID}/export?format=csv&gid=${PJP_TAB_GIDS.executives}`;
+        const r = await fetch(execUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
+        if (r.ok) {
+          const text = await r.text();
+          if (text && !text.trim().startsWith('<')) {
+            const lines = text.trim().split(/\r?\n/);
+            if (lines.length >= 2) {
+              const headers = parseCsvLineSafe(lines[0]).map((h) => h.toLowerCase().trim());
+              const colIdx = (cands: string[], fb: number) => {
+                const exact = headers.findIndex((h) => cands.some((c) => h === c));
+                if (exact >= 0) return exact;
+                const partial = headers.findIndex((h) => cands.some((c) => h.includes(c)));
+                return partial >= 0 ? partial : fb;
+              };
+              const exRosterIdx = colIdx(['rep_roster', 'roster'], 0);
+              const exRepIdIdx = colIdx(['rep_id', 'repid'], 1);
+              const exUserIdx = colIdx(['username', 'name', 'executive'], 2);
+              const exPinIdx = colIdx(['pin'], 3);
+              const exTerrIdx = colIdx(['territory', 'area', 'account'], 4);
+              const exRoleIdx = headers.findIndex((h) => ['role', 'designation', 'title'].some((c) => h.includes(c)));
+              const hydrated: any[] = [];
+              for (let i = 1; i < lines.length; i++) {
+                if (!lines[i]?.trim()) continue;
+                const cols = parseCsvLineSafe(lines[i]);
+                const displayName = sanitizeExternalText(cols[exUserIdx] || '', 120);
+                const rawRepId = cleanSapString(cols[exRepIdIdx] || '');
+                if (!displayName && !rawRepId) continue;
+                const safeName = displayName || `Executive ${rawRepId}`;
+                const slug = safeName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || `rep_${rawRepId}`;
+                const rawSheetPin = String(cols[exPinIdx] || '').trim();
+                const pinHash = rawSheetPin ? normalizeToScryptHash(rawSheetPin, slug) : '';
+                const csvRole = exRoleIdx >= 0 ? sanitizeExternalText(cols[exRoleIdx] || '', 80) : '';
+                hydrated.push({
+                  repRoster: sanitizeExternalText(cols[exRosterIdx] || '', 40),
+                  repId: rawRepId ? (rawRepId.startsWith('#') ? rawRepId : `#${rawRepId}`) : '#19',
+                  rawRepId: rawRepId.replace(/^#/, ''),
+                  name: safeName,
+                  username: slug,
+                  ...(pinHash ? { pinHash } : {}),
+                  territory: sanitizeExternalText(cols[exTerrIdx] || 'Qatar Modern Trade', 120) || 'Qatar Modern Trade',
+                  ...(csvRole ? { role: csvRole } : {})
+                });
+              }
+              if (hydrated.length > 0) {
+                cachedPjpPayload = {
+                  ...(cachedPjpPayload || { visits: [], masterOutlets: [], fetchedAt: 0 }),
+                  executives: mergeExecutivesWithFallback(hydrated)
+                };
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal fallback to SERVER_FALLBACK_EXECUTIVES
+      }
+    }
+
+    const pool = mergeExecutivesWithFallback(cachedPjpPayload?.executives);
+
+    const matched =
+      pool.find((e: any) => String(e?.username || '').trim().toLowerCase() === cleanUser) ||
+      SERVER_FALLBACK_EXECUTIVES.find((e) => e.username.toLowerCase() === cleanUser);
+
+    if (!matched) {
+      recordLoginFailure(clientIp, cleanUser || 'unknown');
+      return res.status(401).json({ ok: false, success: false, error: 'Executive profile not found' });
+    }
+
+    if (useDemo) {
+      if (!isDemoLoginEnabled()) {
+        return res.status(403).json({
+          ok: false,
+          success: false,
+          error: 'Demo sign-in is disabled in production. Enter your 4-digit PIN.'
+        });
+      }
+      resetLoginFailures(clientIp, cleanUser);
+      const profile: AuthSessionProfile = {
+        name: matched.name,
+        username: matched.username,
+        role: matched.role,
+        territory: matched.territory,
+        repId: matched.repId,
+        isDemo: true
+      };
+      const token = createSignedSessionToken(profile);
+      setSessionCookie(res, req, token);
+      return res.json({
+        ok: true,
+        success: true,
+        profile,
+        token
+      });
+    }
+
+    if (!/^\d{4}$/.test(cleanPin)) {
+      recordLoginFailure(clientIp, cleanUser);
+      return res.status(401).json({
+        ok: false,
+        success: false,
+        error: 'PIN must be 4 digits'
+      });
+    }
+
+    // Resolve salted scrypt credential hash:
+    // 1) Explicit EXEC_PIN_HASHES_JSON env override
+    // 2) Live Google Sheet executive scrypt hash (or normalized legacy pin)
+    // 3) PJP_DEFAULT_SECURITY_PIN env var normalized to scrypt
+    const envHash = getEnvConfiguredPinHash(matched.username);
+    const sheetHash = matched.pinHash
+      ? String(matched.pinHash)
+      : (matched as any).pin
+      ? normalizeToScryptHash(String((matched as any).pin), matched.username)
+      : '';
+    const envDefaultPin = (process.env.PJP_DEFAULT_SECURITY_PIN || '').trim();
+    const defaultPinHash = envDefaultPin ? normalizeToScryptHash(envDefaultPin, matched.username) : '';
+
+    const resolvedHash = envHash || sheetHash || defaultPinHash;
+    if (!resolvedHash) {
+      return res.status(401).json({
+        ok: false,
+        success: false,
+        error: 'PIN credential is not configured on the server for this executive.'
+      });
+    }
+
+    if (!verifyCredentialScrypt(cleanPin, resolvedHash)) {
+      recordLoginFailure(clientIp, cleanUser);
+      return res.status(401).json({
+        ok: false,
+        success: false,
+        error: `Invalid PIN for ${matched.name || 'Executive'}`
+      });
+    }
+
+    resetLoginFailures(clientIp, cleanUser);
+    const profile: AuthSessionProfile = {
+      name: matched.name,
+      username: matched.username,
+      role: matched.role,
+      territory: matched.territory,
+      repId: matched.repId
+    };
+    const token = createSignedSessionToken(profile);
+    setSessionCookie(res, req, token);
+
+    return res.json({
+      ok: true,
+      success: true,
+      profile,
+      token
+    });
+  };
+
+  app.post('/api/auth/login', handleAuthenticateExecutive);
+  app.post('/api/pjp/verify-pin', handleAuthenticateExecutive);
+
+  // Live Planograms Proxy & Short-TTL Cache (Authenticated + Sanitized)
+  app.get('/api/planograms', requireAuth, async (req, res) => {
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
     const cacheAgeMs = cachedPlanogramsPayload ? Date.now() - cachedPlanogramsPayload.fetchedAt : Infinity;
+
+    const sanitizePlanogramList = (list: any[]) =>
+      list.map((p) => {
+        if (!p || typeof p !== 'object') return p;
+        return {
+          ...p,
+          cust_name: sanitizeExternalText(p.cust_name ?? p.custName, 200),
+          notes: p.notes ? sanitizeExternalText(p.notes, 1000) : undefined,
+          created_by: p.created_by || p.createdBy ? sanitizeExternalText(p.created_by || p.createdBy, 120) : undefined,
+          updated_by: p.updated_by || p.updatedBy ? sanitizeExternalText(p.updated_by || p.updatedBy, 120) : undefined,
+          image_original_url: sanitizeExternalUrl(p.image_original_url || p.imageOriginalUrl, false) || undefined,
+          image_annotated_url: sanitizeExternalUrl(p.image_annotated_url || p.imageAnnotatedUrl, false) || undefined
+        };
+      });
 
     if (!forceRefresh && cachedPlanogramsPayload && cacheAgeMs < 5 * 60 * 1000) {
       return res.json({
         ok: true,
         source: 'server_cache',
         fetchedAt: cachedPlanogramsPayload.fetchedAt,
-        planograms: cachedPlanogramsPayload.planograms
+        planograms: sanitizePlanogramList(cachedPlanogramsPayload.planograms)
       });
     }
 
@@ -722,8 +1252,9 @@ export function createApiApp(): express.Express {
       if (gasRes.ok) {
         const json = await gasRes.json();
         const rawList = Array.isArray(json?.planograms) ? json.planograms : Array.isArray(json) ? json : [];
+        const sanitizedList = sanitizePlanogramList(rawList);
         cachedPlanogramsPayload = {
-          planograms: rawList,
+          planograms: sanitizedList,
           fetchedAt: Date.now()
         };
         try {
@@ -735,7 +1266,7 @@ export function createApiApp(): express.Express {
           ok: true,
           source: 'live_gas',
           fetchedAt: cachedPlanogramsPayload.fetchedAt,
-          planograms: rawList
+          planograms: sanitizedList
         });
       }
     } catch (err: any) {
@@ -746,14 +1277,80 @@ export function createApiApp(): express.Express {
       ok: Boolean(cachedPlanogramsPayload),
       source: cachedPlanogramsPayload ? 'stale_cache' : 'empty_fallback',
       fetchedAt: cachedPlanogramsPayload?.fetchedAt || Date.now(),
-      planograms: cachedPlanogramsPayload?.planograms || []
+      planograms: sanitizePlanogramList(cachedPlanogramsPayload?.planograms || [])
     });
   });
 
   // Live 4-Tab MT PJP & GeoIntel Google Sheet Proxy + Optional Sheet 2 Sync
-  app.get('/api/pjp/live', async (req, res) => {
+  // Protected by requireAuth + role-based executive/supervisor scoping (never returns PINs or hashes)
+  app.get('/api/pjp/live', requireAuth, async (req, res) => {
+    const session = req.authSession!;
+    const canViewAllTeamData = isServerSupervisorRole(session.role);
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
     const cacheAgeMs = cachedPjpPayload ? Date.now() - cachedPjpPayload.fetchedAt : Infinity;
+
+    const buildScopedPjpPayload = (payload: {
+      customerMaster?: any[];
+      assignments?: any[];
+      scheduleRows?: any[];
+      executives?: any[];
+      visits?: any[];
+      masterOutlets?: any[];
+      sheet2Visits?: any[];
+      sheet2Audits?: any[];
+    }) => {
+      const sanitizedExecs = stripExecutiveCredentials(payload.executives);
+      if (canViewAllTeamData) {
+        return {
+          customerMaster: payload.customerMaster || [],
+          assignments: payload.assignments || [],
+          scheduleRows: payload.scheduleRows || [],
+          executives: sanitizedExecs,
+          visits: payload.visits || [],
+          masterOutlets: payload.masterOutlets || [],
+          sheet2Visits: payload.sheet2Visits || [],
+          sheet2Audits: payload.sheet2Audits || []
+        };
+      }
+
+      const ownAssignments = (payload.assignments || []).filter((a) =>
+        matchesSessionIdentity(session, a?.executive, a?.repId)
+      );
+      const ownScheduleRows = (payload.scheduleRows || []).filter((s) =>
+        matchesSessionIdentity(session, s?.executive, s?.repId)
+      );
+      const ownVisits = (payload.visits || []).filter((v) =>
+        matchesSessionIdentity(session, v?.executive, v?.repId)
+      );
+
+      const allowedSapCodes = new Set<string>();
+      for (const row of ownAssignments) {
+        if (row?.sapCode) allowedSapCodes.add(String(row.sapCode).trim());
+      }
+      for (const row of ownVisits) {
+        if (row?.sapCode) allowedSapCodes.add(String(row.sapCode).trim());
+      }
+
+      const ownSheet2Visits = (payload.sheet2Visits || []).filter(
+        (sv) =>
+          matchesSessionIdentity(session, undefined, sv?.repId) ||
+          (sv?.sapCode && allowedSapCodes.has(String(sv.sapCode).trim()))
+      );
+      const ownSheet2Audits = (payload.sheet2Audits || []).filter(
+        (sa) => sa?.sapCode && allowedSapCodes.has(String(sa.sapCode).trim())
+      );
+
+      return {
+        customerMaster: payload.customerMaster || [],
+        assignments: ownAssignments,
+        scheduleRows: ownScheduleRows,
+        executives: sanitizedExecs,
+        visits: ownVisits,
+        masterOutlets: payload.masterOutlets || [],
+        sheet2Visits: ownSheet2Visits,
+        sheet2Audits: ownSheet2Audits
+      };
+    };
 
     if (
       !forceRefresh &&
@@ -766,14 +1363,7 @@ export function createApiApp(): express.Express {
         ok: true,
         source: 'server_cache',
         fetchedAt: cachedPjpPayload.fetchedAt,
-        customerMaster: cachedPjpPayload.customerMaster || [],
-        assignments: cachedPjpPayload.assignments || [],
-        scheduleRows: cachedPjpPayload.scheduleRows || [],
-        executives: cachedPjpPayload.executives || [],
-        visits: cachedPjpPayload.visits || [],
-        masterOutlets: cachedPjpPayload.masterOutlets || [],
-        sheet2Visits: cachedPjpPayload.sheet2Visits || [],
-        sheet2Audits: cachedPjpPayload.sheet2Audits || []
+        ...buildScopedPjpPayload(cachedPjpPayload)
       });
     }
 
@@ -888,10 +1478,13 @@ export function createApiApp(): express.Express {
       const exUserIdx = findExCol(['username', 'name', 'executive'], 2);
       const exPinIdx = findExCol(['pin'], 3);
       const exTerrIdx = findExCol(['territory', 'area', 'account'], 4);
+      const exRoleIdx = execTable.headers.findIndex((h) =>
+        ['role', 'designation', 'title'].some((c) => h.includes(c))
+      );
 
-      const executives: any[] = [];
+      const rawSheetExecs: any[] = [];
       for (const cols of execTable.rows) {
-        const displayName = (cols[exUserIdx] || '').trim();
+        const displayName = sanitizeExternalText(cols[exUserIdx] || '', 120);
         const rawRepId = cleanSapString(cols[exRepIdIdx] || '');
         if (!displayName && !rawRepId) continue;
         const safeName = displayName || `Executive ${rawRepId}`;
@@ -899,17 +1492,22 @@ export function createApiApp(): express.Express {
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '_')
           .replace(/^_+|_+$/g, '');
-        executives.push({
-          repRoster: (cols[exRosterIdx] || '').trim(),
+        const finalSlug = slug || `rep_${rawRepId}`;
+        const rawSheetPin = String(cols[exPinIdx] || '').trim();
+        const pinHash = rawSheetPin ? normalizeToScryptHash(rawSheetPin, finalSlug) : '';
+        const csvRole = exRoleIdx >= 0 ? sanitizeExternalText(cols[exRoleIdx] || '', 80) : '';
+        rawSheetExecs.push({
+          repRoster: sanitizeExternalText(cols[exRosterIdx] || '', 40),
           repId: normalizeRepDisplay(rawRepId) || '#19',
           rawRepId: rawRepId.replace(/^#/, ''),
           name: safeName,
-          username: slug || `rep_${rawRepId}`,
-          pin: String(cols[exPinIdx] || '2026').trim() || '2026',
-          territory: (cols[exTerrIdx] || 'Qatar Modern Trade').trim() || 'Qatar Modern Trade',
-          role: 'Modern Trade Executive'
+          username: finalSlug,
+          ...(pinHash ? { pinHash } : {}),
+          territory: sanitizeExternalText(cols[exTerrIdx] || 'Qatar Modern Trade', 120) || 'Qatar Modern Trade',
+          ...(csvRole ? { role: csvRole } : {})
         });
       }
+      const executives = mergeExecutivesWithFallback(rawSheetExecs);
 
       // 3. Parse Executive_Assignments
       const assignTable = parseCsvTable(assignCsv);
@@ -1110,14 +1708,7 @@ export function createApiApp(): express.Express {
           ok: true,
           source: 'live_sheet',
           fetchedAt: cachedPjpPayload.fetchedAt,
-          customerMaster,
-          assignments,
-          scheduleRows,
-          executives,
-          visits,
-          masterOutlets,
-          sheet2Visits,
-          sheet2Audits
+          ...buildScopedPjpPayload(cachedPjpPayload)
         });
       }
     } catch (err: any) {
@@ -1128,19 +1719,33 @@ export function createApiApp(): express.Express {
       ok: Boolean(cachedPjpPayload),
       source: cachedPjpPayload ? 'stale_cache' : 'empty_fallback',
       fetchedAt: cachedPjpPayload?.fetchedAt || Date.now(),
-      customerMaster: cachedPjpPayload?.customerMaster || [],
-      assignments: cachedPjpPayload?.assignments || [],
-      scheduleRows: cachedPjpPayload?.scheduleRows || [],
-      executives: cachedPjpPayload?.executives || [],
-      visits: cachedPjpPayload?.visits || [],
-      masterOutlets: cachedPjpPayload?.masterOutlets || [],
-      sheet2Visits: cachedPjpPayload?.sheet2Visits || [],
-      sheet2Audits: cachedPjpPayload?.sheet2Audits || []
+      ...buildScopedPjpPayload(cachedPjpPayload || {})
     });
   });
 
-  // Cached Road Routing Proxy for Doha Field Sales Map (Google Routes API v2 primary, OSRM fallback)
-  app.post('/api/map/route', async (req, res) => {
+  // Master PJP Info Schema Route (Authenticated)
+  app.get('/api/pjp/info', requireAuth, (_req, res) => {
+    return res.json({
+      success: true,
+      pjpSpreadsheetId: '19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94',
+      pjpSpreadsheetUrl:
+        'https://docs.google.com/spreadsheets/d/19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94/edit?usp=sharing',
+      columns: [
+        'Date',
+        'Day',
+        'Executive Name',
+        'Account Name',
+        'Outlet Name',
+        'Outlet Code (Optional)',
+        'Visit Order (Optional)',
+        'Area / Zone (Optional)'
+      ],
+      executivesCount: 10
+    });
+  });
+
+  // Cached Road Routing Proxy for Doha Field Sales Map (Authenticated)
+  app.post('/api/map/route', requireAuth, async (req, res) => {
     try {
       const rawWaypoints = req.body?.waypoints;
       if (!Array.isArray(rawWaypoints) || rawWaypoints.length < 2 || rawWaypoints.length > 25) {
@@ -1310,8 +1915,8 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Google Maps Platform Client Key & Map Style ID Config
-  app.get('/api/maps/config', (_req, res) => {
+  // Google Maps Platform Client Key & Map Style ID Config (Authenticated)
+  app.get('/api/maps/config', requireAuth, (_req, res) => {
     const apiKey = (
       process.env.VITE_GOOGLE_MAPS_API_KEY ||
       process.env.GOOGLE_MAPS_API_KEY ||
@@ -1330,8 +1935,8 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // Google Maps Platform Routes API v2 Optimization Proxy
-  app.post('/api/pjp/optimize-route', async (req, res) => {
+  // Google Maps Platform Routes API v2 Optimization Proxy (Authenticated)
+  app.post('/api/pjp/optimize-route', requireAuth, async (req, res) => {
     try {
       const apiKey = (
         process.env.GOOGLE_MAPS_SERVER_API_KEY ||
@@ -1660,19 +2265,8 @@ export function createApiApp(): express.Express {
   });
 
   // =========================================================================
-  // FIELD REQUESTS API (Google Sheets Backend Sync + Persistent Server Cache)
+  // FIELD REQUESTS API (Authenticated + Server-Derived Roles & Scoping)
   // =========================================================================
-  const isServerSupervisorRole = (role: unknown): boolean => {
-    const clean = String(role || '').trim().toLowerCase();
-    return (
-      clean.includes('senior') ||
-      clean.includes('supervisor') ||
-      clean.includes('manager') ||
-      clean.includes('admin') ||
-      clean.includes('lead') ||
-      clean.includes('head')
-    );
-  };
 
   const readPersistedRequests = (): any[] => {
     try {
@@ -1762,8 +2356,10 @@ export function createApiApp(): express.Express {
     }
   };
 
-  app.get('/api/requests', async (_req, res) => {
+  app.get('/api/requests', requireAuth, async (req, res) => {
     try {
+      const session = req.authSession!;
+      const canViewAll = isServerSupervisorRole(session.role);
       const localList = readPersistedRequests();
       const targetUrl =
         (useSheetsV2 && sheetsV2Url ? sheetsV2Url : '') ||
@@ -1795,25 +2391,25 @@ export function createApiApp(): express.Express {
                 if (item?.id) byId.set(item.id, item);
               });
               remoteList.forEach((r) => {
-                const id = String(r.id || r.reference_code || '');
+                const id = sanitizeExternalText(r.id || r.reference_code || '', 100);
                 if (!id) return;
                 const normalized = {
                   id,
-                  referenceCode: String(r.referenceCode || r.reference_code || id),
-                  type: String(r.type || 'Other'),
-                  outletId: r.outletId || r.outlet_id || undefined,
-                  outletSapCode: r.outletSapCode || r.outlet_sap_code || undefined,
-                  outletName: String(r.outletName || r.outlet_name || 'General'),
-                  priority: String(r.priority || 'Normal'),
-                  description: String(r.description || ''),
-                  status: String(r.status || 'Pending'),
-                  createdByName: String(r.createdByName || r.created_by_name || ''),
-                  createdByRepId: String(r.createdByRepId || r.created_by_rep_id || ''),
-                  createdByRole: String(r.createdByRole || r.created_by_role || 'Modern Trade Executive'),
+                  referenceCode: sanitizeExternalText(r.referenceCode || r.reference_code || id, 60),
+                  type: sanitizeExternalText(r.type || 'Other', 80),
+                  outletId: r.outletId || r.outlet_id ? sanitizeExternalText(r.outletId || r.outlet_id, 80) : undefined,
+                  outletSapCode: r.outletSapCode || r.outlet_sap_code ? sanitizeExternalText(r.outletSapCode || r.outlet_sap_code, 60) : undefined,
+                  outletName: sanitizeExternalText(r.outletName || r.outlet_name || 'General', 200),
+                  priority: sanitizeExternalText(r.priority || 'Normal', 30),
+                  description: sanitizeExternalText(r.description || '', 2000),
+                  status: sanitizeExternalText(r.status || 'Pending', 40),
+                  createdByName: sanitizeExternalText(r.createdByName || r.created_by_name || '', 120),
+                  createdByRepId: sanitizeExternalText(r.createdByRepId || r.created_by_rep_id || '', 40),
+                  createdByRole: sanitizeExternalText(r.createdByRole || r.created_by_role || 'Modern Trade Executive', 100),
                   createdAt: String(r.createdAt || r.created_at || new Date().toISOString()),
                   updatedAt: String(r.updatedAt || r.updated_at || new Date().toISOString()),
-                  managerRemarks: r.managerRemarks || r.manager_remarks || undefined,
-                  reviewedBy: r.reviewedBy || r.reviewed_by || undefined,
+                  managerRemarks: r.managerRemarks || r.manager_remarks ? sanitizeExternalText(r.managerRemarks || r.manager_remarks, 1000) : undefined,
+                  reviewedBy: r.reviewedBy || r.reviewed_by ? sanitizeExternalText(r.reviewedBy || r.reviewed_by, 120) : undefined,
                   reviewedAt: r.reviewedAt || r.reviewed_at || undefined,
                   statusHistory: Array.isArray(r.statusHistory) ? r.statusHistory : []
                 };
@@ -1831,7 +2427,11 @@ export function createApiApp(): express.Express {
         }
       }
 
-      const sorted = [...merged].sort(
+      const visible = canViewAll
+        ? merged
+        : merged.filter((r) => matchesSessionIdentity(session, r?.createdByName, r?.createdByRepId));
+
+      const sorted = [...visible].sort(
         (a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0)
       );
 
@@ -1847,43 +2447,46 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/requests', async (req, res) => {
+  app.post('/api/requests', requireAuth, async (req, res) => {
     try {
+      const session = req.authSession!;
       const body = req.body || {};
-      const type = String(body.type || '').trim();
-      const outletName = String(body.outletName || '').trim();
-      const priority = String(body.priority || 'Normal').trim();
-      const description = String(body.description || '').trim();
-      const createdByName = String(body.createdByName || '').trim();
-      const createdByRepId = String(body.createdByRepId || '').trim();
-      const createdByRole = String(body.createdByRole || 'Modern Trade Executive').trim();
+      const type = sanitizeExternalText(body.type || '', 80);
+      const outletName = sanitizeExternalText(body.outletName || '', 200);
+      const priority = sanitizeExternalText(body.priority || 'Normal', 30) || 'Normal';
+      const description = sanitizeExternalText(body.description || '', 2000);
+      // Identity always derived from verified server session (never trust client-supplied createdBy*)
+      const createdByName = session.name;
+      const createdByRepId = session.repId;
+      const createdByRole = session.role;
 
-      if (!type || !outletName || !description || !createdByName) {
+      if (!type || !outletName || !description) {
         return res.status(400).json({
           success: false,
-          error: 'Missing required fields: type, outletName, description, or createdByName'
+          error: 'Missing required fields: type, outletName, or description'
         });
       }
 
       const existing = readPersistedRequests();
       const nowIso = new Date().toISOString();
       const seqNum = String(existing.length + 1).padStart(4, '0');
-      const id = String(body.clientRequestId || `req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+      const id = sanitizeExternalText(
+        body.clientRequestId || `req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        100
+      );
       const referenceCode = `REQ-${nowIso.slice(0, 4)}-${seqNum}`;
+      const safeAttachment = sanitizeExternalUrl(body.attachmentDataUrl, true);
 
       const record = {
         id,
         referenceCode,
         type,
-        outletId: body.outletId ? String(body.outletId) : undefined,
-        outletSapCode: body.outletSapCode ? String(body.outletSapCode) : undefined,
+        outletId: body.outletId ? sanitizeExternalText(body.outletId, 80) : undefined,
+        outletSapCode: body.outletSapCode ? sanitizeExternalText(body.outletSapCode, 60) : undefined,
         outletName,
         priority,
         description,
-        attachmentDataUrl:
-          typeof body.attachmentDataUrl === 'string' && body.attachmentDataUrl.startsWith('data:image/')
-            ? body.attachmentDataUrl.slice(0, 2_500_000)
-            : undefined,
+        attachmentDataUrl: safeAttachment ? safeAttachment.slice(0, 2_500_000) : undefined,
         planogramRef: body.planogramRef && typeof body.planogramRef === 'object' ? body.planogramRef : undefined,
         status: 'Pending',
         createdByName,
@@ -1920,17 +2523,11 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.patch('/api/requests/:id', async (req, res) => {
+  app.patch('/api/requests/:id', requireAuth, requireSupervisor, async (req, res) => {
     try {
+      const session = req.authSession!;
       const id = String(req.params.id || '').trim();
-      const { status, managerRemarks, actorName, actorRole } = req.body || {};
-
-      if (!isServerSupervisorRole(actorRole)) {
-        return res.status(403).json({
-          success: false,
-          error: 'Only supervisors or senior executives can approve, reject, or complete requests.'
-        });
-      }
+      const { status, managerRemarks } = req.body || {};
 
       const validStatuses = ['Approved', 'Rejected', 'Completed'];
       if (!validStatuses.includes(String(status))) {
@@ -1951,20 +2548,20 @@ export function createApiApp(): express.Express {
 
       const nowIso = new Date().toISOString();
       const current = existing[idx];
-      const cleanRemarks = String(managerRemarks || '').trim();
+      const cleanRemarks = sanitizeExternalText(managerRemarks || '', 1000);
       const updated = {
         ...current,
         status: String(status),
         managerRemarks: cleanRemarks || current.managerRemarks,
-        reviewedBy: String(actorName || 'Supervisor'),
+        reviewedBy: session.name,
         reviewedAt: nowIso,
         updatedAt: nowIso,
         statusHistory: [
           ...(Array.isArray(current.statusHistory) ? current.statusHistory : []),
           {
             status: String(status),
-            actor: String(actorName || 'Supervisor'),
-            actorRole: String(actorRole || 'Supervisor'),
+            actor: session.name,
+            actorRole: session.role,
             timestamp: nowIso,
             note: cleanRemarks || `Marked as ${status}`
           }

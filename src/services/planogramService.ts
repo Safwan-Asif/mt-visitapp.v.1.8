@@ -18,6 +18,11 @@ import {
   getComplianceStatusFromPct,
   getMinComplianceStatus
 } from '../config/planogramConfig';
+import {
+  apiFetch,
+  sanitizeExternalImageUrl,
+  sanitizeExternalText
+} from '../utils/authSession';
 
 const PLANOGRAM_CACHE_STORAGE_KEY = 'mta_planograms_active_cache_v1';
 
@@ -52,30 +57,26 @@ function normalizePlanogramRecord(raw: any): PlanogramRecord | null {
   const idVal = raw.planogram_id ?? raw.id ?? `${sapVal || 'plan'}-${raw.category || 'cat'}-v${raw.version || 1}`;
 
   return {
-    planogram_id: String(idVal),
-    sap_code: String(sapVal).trim(),
-    cust_name: String(custVal).trim(),
+    planogram_id: sanitizeExternalText(idVal, 100),
+    sap_code: sanitizeExternalText(sapVal, 60),
+    cust_name: sanitizeExternalText(custVal, 200),
     category: normalizePlanogramCategory(raw.category),
     version: Number(raw.version) || 1,
-    status: String(raw.status || 'active').trim().toLowerCase(),
+    status: sanitizeExternalText(raw.status || 'active', 30).toLowerCase(),
     superseded_at: raw.superseded_at ? String(raw.superseded_at) : undefined,
-    created_by: raw.created_by || raw.createdBy ? String(raw.created_by || raw.createdBy) : undefined,
+    created_by: raw.created_by || raw.createdBy ? sanitizeExternalText(raw.created_by || raw.createdBy, 120) : undefined,
     created_at: raw.created_at || raw.createdAt ? String(raw.created_at || raw.createdAt) : undefined,
-    updated_by: raw.updated_by || raw.updatedBy ? String(raw.updated_by || raw.updatedBy) : undefined,
+    updated_by: raw.updated_by || raw.updatedBy ? sanitizeExternalText(raw.updated_by || raw.updatedBy, 120) : undefined,
     updated_at: raw.updated_at || raw.updatedAt ? String(raw.updated_at || raw.updatedAt) : undefined,
     bays_json: Array.isArray(parsedBays) ? parsedBays : [],
     brand_totals_json: parsedBrandTotals && typeof parsedBrandTotals === 'object' ? parsedBrandTotals : {},
     total_faces: Number(raw.total_faces ?? raw.totalFaces) || 0,
     rows_found: Number(raw.rows_found ?? raw.rowCount ?? raw.rowsFound) || 0,
     image_original_url:
-      raw.image_original_url || raw.imageOriginalUrl
-        ? String(raw.image_original_url || raw.imageOriginalUrl)
-        : undefined,
+      sanitizeExternalImageUrl(raw.image_original_url || raw.imageOriginalUrl, false) || undefined,
     image_annotated_url:
-      raw.image_annotated_url || raw.imageAnnotatedUrl
-        ? String(raw.image_annotated_url || raw.imageAnnotatedUrl)
-        : undefined,
-    notes: raw.notes ? String(raw.notes) : undefined,
+      sanitizeExternalImageUrl(raw.image_annotated_url || raw.imageAnnotatedUrl, false) || undefined,
+    notes: raw.notes ? sanitizeExternalText(raw.notes, 1000) : undefined,
     target_sos:
       raw.target_sos !== undefined && raw.target_sos !== null && String(raw.target_sos).trim() !== ''
         ? Number(raw.target_sos)
@@ -112,7 +113,7 @@ export async function fetchActivePlanograms(forceRefresh: boolean = false): Prom
 
   try {
     const url = forceRefresh ? '/api/planograms?force=1' : '/api/planograms';
-    const res = await fetch(url);
+    const res = await apiFetch(url);
     if (res.ok) {
       const json = await res.json();
       const rawList: any[] = Array.isArray(json?.planograms) ? json.planograms : [];

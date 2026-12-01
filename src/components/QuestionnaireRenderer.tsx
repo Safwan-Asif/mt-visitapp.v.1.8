@@ -12,7 +12,9 @@ import {
   Loader2,
   Trash2,
   Sparkles,
-  Circle
+  Circle,
+  AlertTriangle,
+  RefreshCw
 } from 'lucide-react';
 import { CategoryType } from '../types';
 import { useTheme } from '../ThemeContext';
@@ -31,6 +33,7 @@ interface QuestionnaireRendererProps {
   visitId: string;
   isAiRunning: boolean;
   hasAiError?: boolean;
+  aiErrorMessage?: string;
   aiProgressPercent: number;
   previewPhotoUrl?: string | null;
   onRetryAi?: () => void;
@@ -120,6 +123,7 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
   visitId,
   isAiRunning,
   hasAiError = false,
+  aiErrorMessage,
   aiProgressPercent,
   previewPhotoUrl,
   onRetryAi,
@@ -255,11 +259,11 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
   }, [answers, newProductsList]);
 
   useEffect(() => {
-    if (isCompleted && !isAiRunning && !hasCompletedRef.current) {
+    if (isCompleted && !isAiRunning && !hasAiError && !hasCompletedRef.current) {
       hasCompletedRef.current = true;
       onComplete(answers, finalNewProducts);
     }
-  }, [isCompleted, isAiRunning, answers, finalNewProducts, onComplete]);
+  }, [isCompleted, isAiRunning, hasAiError, answers, finalNewProducts, onComplete]);
 
   const currentSectionId = SECTION_ORDER[blockIndex];
   const currentSectionQuestions = useMemo(() => {
@@ -472,7 +476,7 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
             {category} · Vision AI
           </p>
           <h2 className="font-heading font-extrabold text-[28px] leading-none text-[var(--text-primary)]">
-            Processing with AI
+            {hasAiError && !isAiRunning ? 'AI Analysis Issue' : 'Processing with AI'}
           </h2>
         </div>
 
@@ -488,35 +492,60 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
             <Sparkles size={36} className="text-[#00C8FF] opacity-55" />
           )}
           <div className="absolute inset-0 bg-gradient-to-t from-[#020D1F]/80 via-transparent to-[#020D1F]/40" />
-          <div className="w-full h-2 bg-gradient-to-r from-transparent via-[#00C8FF] to-transparent shadow-[0_0_24px_#00C8FF] animate-scan-laser-rod absolute left-0 z-20" />
+          {isAiRunning && (
+            <div className="w-full h-2 bg-gradient-to-r from-transparent via-[#00C8FF] to-transparent shadow-[0_0_24px_#00C8FF] animate-scan-laser-rod absolute left-0 z-20" />
+          )}
         </div>
 
-        {/* 4-Stage Live Checklist */}
-        <div className="w-full glass-panel rounded-3xl p-4 space-y-3 text-left">
-          {stages.map((st) => (
-            <div key={st.label} className="flex items-center gap-3 text-xs">
-              {st.done ? (
-                <CheckCircle2 size={16} className="text-[#22C55E] shrink-0" />
-              ) : st.active ? (
-                <Loader2 size={16} className="text-[#00C8FF] animate-spin shrink-0" />
-              ) : (
-                <Circle size={15} className="text-[var(--text-muted)] shrink-0" />
-              )}
-              <span
-                className={
-                  st.done || st.active
-                    ? 'font-bold text-[var(--text-primary)]'
-                    : 'font-medium text-[var(--text-muted)]'
-                }
-              >
-                {st.label}
-              </span>
+        {hasAiError && !isAiRunning ? (
+          <div className="w-full glass-panel rounded-3xl p-4 space-y-2 text-left border border-amber-500/45 bg-amber-500/10">
+            <div className="flex items-start gap-2.5 text-amber-600 dark:text-amber-300">
+              <AlertTriangle size={18} className="shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-xs font-extrabold">Vision AI could not analyze this photo</p>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  {aiErrorMessage || 'The remote AI service did not return detections. Retry analysis or verify facings manually.'}
+                </p>
+              </div>
             </div>
-          ))}
-        </div>
+          </div>
+        ) : (
+          <div className="w-full glass-panel rounded-3xl p-4 space-y-3 text-left">
+            {stages.map((st) => (
+              <div key={st.label} className="flex items-center gap-3 text-xs">
+                {st.done ? (
+                  <CheckCircle2 size={16} className="text-[#22C55E] shrink-0" />
+                ) : st.active ? (
+                  <Loader2 size={16} className="text-[#00C8FF] animate-spin shrink-0" />
+                ) : (
+                  <Circle size={15} className="text-[var(--text-muted)] shrink-0" />
+                )}
+                <span
+                  className={
+                    st.done || st.active
+                      ? 'font-bold text-[var(--text-primary)]'
+                      : 'font-medium text-[var(--text-muted)]'
+                  }
+                >
+                  {st.label}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
 
-        {/* Non-trapping Manual Fallback Escape Hatch */}
-        <div className="w-full pt-3">
+        {/* Retry / Non-trapping Manual Fallback Escape Hatch */}
+        <div className="w-full pt-3 space-y-2">
+          {hasAiError && !isAiRunning && onRetryAi && (
+            <button
+              type="button"
+              onClick={() => onRetryAi()}
+              className="w-full min-h-[46px] rounded-full btn-electric-blue text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98]"
+            >
+              <RefreshCw size={14} />
+              <span>Retry Vision AI</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

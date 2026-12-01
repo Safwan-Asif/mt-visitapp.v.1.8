@@ -58,8 +58,8 @@ export const PjpLandingView: React.FC<PjpLandingViewProps> = ({
       transition={{ duration: 0.24 }}
       className="flex-1 flex flex-col justify-between w-full max-w-md mx-auto md:max-w-none px-4 pt-3 pb-[calc(88px+env(safe-area-inset-bottom,0px))] md:px-2 md:py-2 overflow-y-auto no-scrollbar"
     >
-      {/* Top Brand Header Bar (Mobile + Compact) */}
-      <div className="flex items-center justify-between gap-3 shrink-0">
+      {/* Top Brand Header Bar (Mobile only — DesktopSidebar renders branding on md+) */}
+      <div className="flex md:hidden items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-8 h-8 rounded-xl btn-electric-blue flex items-center justify-center text-[11px] font-extrabold tracking-wider shrink-0">
             QFI

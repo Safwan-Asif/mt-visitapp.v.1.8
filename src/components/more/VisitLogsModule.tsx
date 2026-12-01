@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { CategoryAuditRecord, Outlet, UserProfile } from '../../types';
 import { fetchServerAuditLogs } from '../../services/googleSheetsService';
+import { getDohaDateKey, getDohaClockShort } from '../../utils/dohaTime';
 import { LivePjpDataset, matchesExecutiveIdentity } from '../../services/pjpService';
 import { normalizeSapCode } from '../../services/planogramService';
 import { MoreSubViewHeader, ResilientDriveImage, formatDateOnly } from './MoreSharedUI';
@@ -89,23 +90,19 @@ export const VisitLogsModule: React.FC<VisitLogsModuleProps> = ({
     const grouped = new Map<string, VisitLogRecord>();
 
     const normalizeDate = (raw?: string): string => {
-      if (!raw) return new Date().toISOString().slice(0, 10);
-      if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+      if (!raw) return getDohaDateKey();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(raw.trim())) return raw.trim();
       const parsed = Date.parse(raw);
-      return Number.isNaN(parsed)
-        ? new Date().toISOString().slice(0, 10)
-        : new Date(parsed).toISOString().slice(0, 10);
+      if (!Number.isNaN(parsed)) return getDohaDateKey(new Date(parsed));
+      if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+      return getDohaDateKey();
     };
 
     const formatClock = (raw?: string): string => {
       if (!raw) return '—';
       const parsed = Date.parse(raw);
       if (Number.isNaN(parsed)) return '—';
-      return new Intl.DateTimeFormat('en-GB', {
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false
-      }).format(new Date(parsed));
+      return getDohaClockShort(new Date(parsed));
     };
 
     // 1. Live session audits grouped by visitId or outlet+date

@@ -181,6 +181,15 @@ export function resolveOutletPinVisual(
   };
 }
 
+function escapeHtmlAttr(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 /**
  * Larger 3D-styled Leaflet teardrop location pin DivIcon with visit-order badge,
  * specular shading, sharper inner icons, secondary health/visit dot, and animated cyan halo.
@@ -192,15 +201,21 @@ export function createOutletPinIcon(
 ): L.DivIcon {
   const spec = resolveOutletPinVisual(outlet, activeLayer);
   const scale = isSelected ? 1.14 : 1;
-  const gradId = `pin3d-${outlet.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const gradId = `pin3d-${outlet.id.replace(/[^a-zA-Z0-9_-]/g, '') || 'pin'}`;
+  const safeOrderText = escapeHtmlAttr(outlet.visitOrder);
+  const safeCenterLabel = escapeHtmlAttr(spec.centerLabel);
+  const safeSecondaryHex = escapeHtmlAttr(spec.secondaryAlertHex);
+  const safeHighlightHex = escapeHtmlAttr(spec.highlightHex);
+  const safePrimaryHex = escapeHtmlAttr(spec.primaryHex);
+  const safeShadeHex = escapeHtmlAttr(spec.shadeHex);
 
   const orderBadgeHtml =
     outlet.scheduledForToday && outlet.visitOrder !== null
-      ? `<span style="position:absolute;top:-3px;left:-4px;min-width:16px;height:16px;padding:0 3px;border-radius:9999px;background:#020D1F;border:1.5px solid #00C8FF;color:#F1F5FF;font-size:9.5px;font-weight:800;font-family:'Barlow Condensed',sans-serif;display:flex;align-items:center;justify-content:center;line-height:1;box-shadow:0 2px 5px rgba(0,0,0,0.7);">${outlet.visitOrder}</span>`
+      ? `<span style="position:absolute;top:-3px;left:-4px;min-width:16px;height:16px;padding:0 3px;border-radius:9999px;background:#020D1F;border:1.5px solid #00C8FF;color:#F1F5FF;font-size:9.5px;font-weight:800;font-family:'Barlow Condensed',sans-serif;display:flex;align-items:center;justify-content:center;line-height:1;box-shadow:0 2px 5px rgba(0,0,0,0.7);">${safeOrderText}</span>`
       : '';
 
   const secondaryDotHtml = spec.secondaryAlertHex
-    ? `<span style="position:absolute;top:-1px;right:-2px;width:11px;height:11px;border-radius:9999px;background:${spec.secondaryAlertHex};border:2px solid #020D1F;box-shadow:0 2px 5px rgba(0,0,0,0.7);"></span>`
+    ? `<span style="position:absolute;top:-1px;right:-2px;width:11px;height:11px;border-radius:9999px;background:${safeSecondaryHex};border:2px solid #020D1F;box-shadow:0 2px 5px rgba(0,0,0,0.7);"></span>`
     : '';
 
   const storeSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l1-5h16l1 5"/><path d="M3 9a2 2 0 0 0 4 0 2 2 0 0 0 4 0 2 2 0 0 0 4 0 2 2 0 0 0 4 0"/><path d="M5 12v8h14v-8"/></svg>`;
@@ -213,7 +228,7 @@ export function createOutletPinIcon(
       : spec.centerMode === 'alert'
       ? alertHtml
       : spec.centerMode === 'label' && spec.centerLabel
-      ? `<span style="font-size:${spec.centerLabel.length > 2 ? '9.5px' : '11px'};font-weight:800;color:#FFFFFF;line-height:1;font-family:'Barlow Condensed',sans-serif;letter-spacing:0.02em;">${spec.centerLabel}</span>`
+      ? `<span style="font-size:${spec.centerLabel.length > 2 ? '9.5px' : '11px'};font-weight:800;color:#FFFFFF;line-height:1;font-family:'Barlow Condensed',sans-serif;letter-spacing:0.02em;">${safeCenterLabel}</span>`
       : storeSvg;
 
   const html = `
@@ -221,9 +236,9 @@ export function createOutletPinIcon(
       <svg width="40" height="48" viewBox="0 0 40 48" fill="none" xmlns="http://www.w3.org/2000/svg">
         <defs>
           <linearGradient id="${gradId}" x1="8" y1="2" x2="32" y2="44" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stop-color="${spec.highlightHex}" />
-            <stop offset="52%" stop-color="${spec.primaryHex}" />
-            <stop offset="100%" stop-color="${spec.shadeHex}" />
+            <stop offset="0%" stop-color="${safeHighlightHex}" />
+            <stop offset="52%" stop-color="${safePrimaryHex}" />
+            <stop offset="100%" stop-color="${safeShadeHex}" />
           </linearGradient>
         </defs>
         <path d="M20 2C10.0589 2 2 10.0589 2 20C2 32.6 20 46 20 46C20 46 38 32.6 38 20C38 10.0589 29.9411 2 20 2Z" fill="url(#${gradId})" stroke="${isSelected ? '#FFFFFF' : '#061221'}" stroke-width="${isSelected ? '2.8' : '2'}"/>

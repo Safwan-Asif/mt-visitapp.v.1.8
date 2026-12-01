@@ -1,6 +1,7 @@
 /// <reference types="google.maps" />
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { apiFetch } from '../utils/authSession';
 import {
   APIProvider,
   Map as GoogleMap,
@@ -496,7 +497,7 @@ export const PjpGoogleMap: React.FC<PjpGoogleMapProps> = ({
 
     let cancelled = false;
     if (!inflightConfigPromise) {
-      inflightConfigPromise = fetch('/api/maps/config')
+      inflightConfigPromise = apiFetch('/api/maps/config')
         .then(async (r) => {
           const ct = r.headers.get('content-type') || '';
           if (!r.ok || !ct.includes('application/json')) {

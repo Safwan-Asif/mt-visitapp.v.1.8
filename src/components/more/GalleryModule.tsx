@@ -12,6 +12,7 @@ import {
 import { CATEGORIES } from '../../constants';
 import { CategoryAuditRecord, CategoryType, Outlet, UserProfile } from '../../types';
 import { fetchServerAuditLogs } from '../../services/googleSheetsService';
+import { getDohaDateKey } from '../../utils/dohaTime';
 import {
   MoreSubViewHeader,
   ResilientDriveImage,
@@ -66,10 +67,11 @@ export function buildHistoricalGalleryItems(params: {
   const seen = new Set<string>();
 
   const toDateKey = (ts: string): string => {
-    if (/^\d{4}-\d{2}-\d{2}/.test(ts)) return ts.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(ts.trim())) return ts.trim();
     const parsed = Date.parse(ts);
-    if (!Number.isNaN(parsed)) return new Date(parsed).toISOString().slice(0, 10);
-    return new Date().toISOString().slice(0, 10);
+    if (!Number.isNaN(parsed)) return getDohaDateKey(new Date(parsed));
+    if (/^\d{4}-\d{2}-\d{2}/.test(ts)) return ts.slice(0, 10);
+    return getDohaDateKey();
   };
 
   // 1. Live & session audits (preserve Original & Analysed pairs when available)

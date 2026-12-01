@@ -4,6 +4,7 @@ import {
   FieldRequestStatus,
   FieldRequestType
 } from '../types';
+import { apiFetch } from '../utils/authSession';
 
 const REQUESTS_STORAGE_KEY = 'mta_field_requests_v1';
 
@@ -68,7 +69,7 @@ export async function fetchFieldRequests(): Promise<{
 }> {
   const cached = readCachedRequests();
   try {
-    const res = await fetch('/api/requests');
+    const res = await apiFetch('/api/requests');
     if (res.ok) {
       const json = await res.json();
       const serverList: FieldRequest[] = Array.isArray(json?.requests) ? json.requests : [];
@@ -144,7 +145,7 @@ export async function createFieldRequest(
   };
 
   try {
-    const res = await fetch('/api/requests', {
+    const res = await apiFetch('/api/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -182,7 +183,7 @@ export async function updateFieldRequestStatus(params: {
   actorRole: string;
 }): Promise<{ request: FieldRequest | null; synced: boolean; error?: string }> {
   try {
-    const res = await fetch(`/api/requests/${encodeURIComponent(params.id)}`, {
+    const res = await apiFetch(`/api/requests/${encodeURIComponent(params.id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

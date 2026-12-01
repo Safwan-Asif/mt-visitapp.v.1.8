@@ -1,6 +1,11 @@
 import { CategoryType, BoundingBox } from '../types';
-import { DEFAULT_AI_COUNTS, SAMPLE_BOUNDING_BOXES, resolveCategoryKey } from '../constants';
+import { resolveCategoryKey } from '../constants';
 import { normalizeBrandAlias } from '../config/planogramConfig';
+import {
+  apiFetch,
+  sanitizeExternalImageUrl,
+  sanitizeExternalText
+} from '../utils/authSession';
 
 export const N8N_DEFAULT_WEBHOOK_URL = 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-visit-audit';
 export const N8N_PRODUCTION_WEBHOOK_URL = 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-visit-audit';
@@ -510,18 +515,47 @@ export function normalizeN8nResponse(rawInput: any, category?: CategoryType): No
       ? rawPlanRows.length
       : undefined;
 
+  const explicitSuccess =
+    typeof target.success === 'string'
+      ? target.success.trim().toLowerCase() !== 'false'
+      : target.success !== undefined
+      ? Boolean(target.success)
+      : target.status === 'error'
+      ? false
+      : true;
+
+  const rawErrorMsg =
+    target.errorDetail ||
+    target.error_message ||
+    target.errorMessage ||
+    (typeof target.error === 'string' ? target.error : undefined) ||
+    (!explicitSuccess ? target.reason || target.message : undefined);
+
+  const errorMessage =
+    typeof rawErrorMsg === 'string' && rawErrorMsg.trim()
+      ? rawErrorMsg.trim()
+      : !explicitSuccess
+      ? 'Vision AI workflow returned failure status.'
+      : undefined;
+
+  const safeAnnotatedImage =
+    annotatedImage && (annotatedImage.startsWith('http') || annotatedImage.startsWith('data:'))
+      ? sanitizeExternalImageUrl(annotatedImage, true) || undefined
+      : annotatedImage;
+
   const result: NormalizedN8nAuditResult = {
-    success: target.success !== undefined ? Boolean(target.success) : true,
+    success: explicitSuccess && !errorMessage,
     total_facings: totalFacings,
     counts: (Object.keys(normalizedCategoryCounts).length > 0 ? normalizedCategoryCounts : resolvedCounts) as any,
-    annotated_image: annotatedImage,
+    annotated_image: safeAnnotatedImage,
     boxes: Array.isArray(target.boxes) ? target.boxes : undefined,
     planRows: rawPlanRows,
     rows_found: rowsFound,
     unmapped_brands: unmappedBrands.length > 0 ? unmappedBrands : undefined,
     needs_review: Boolean(target.needs_review ?? target.needsReview ?? false) || unmappedBrands.length > 0,
-    replyText: target.replyText,
-    meta: target.meta
+    replyText: target.replyText ? sanitizeExternalText(target.replyText, 2000) : undefined,
+    meta: target.meta,
+    ...(errorMessage ? { error: sanitizeExternalText(errorMessage, 500) } : {})
   };
 
   // Requirement 7: Temporary development logging
@@ -971,8 +1005,8 @@ export async function sendAuditToN8n(
         source: 'n8n_remote',
         statusCode: response.status,
         message: 'Received processed image',
-        counts: { ...DEFAULT_AI_COUNTS[catKey] },
-        boxes: SAMPLE_BOUNDING_BOXES[catKey] || [],
+        counts: {},
+        boxes: [],
         annotatedImageUrl: objectUrl,
         latencyMs,
         timestamp: new Date().toLocaleTimeString(),
@@ -990,17 +1024,20 @@ export async function sendAuditToN8n(
     const normalized = normalizeN8nResponse(responseText, catKey);
     safeLogN8nDiagnostics(`Processed Webhook Response [${targetEndpoint}]`, responseText.slice(0, 200), normalized);
 
-    if (normalized.error) {
-      const isMissingRespond = /No Respond to Webhook node/i.test(normalized.error);
+    if (!normalized.success || normalized.error) {
+      const errText = normalized.error || 'Vision AI analysis returned failure status.';
+      const isMissingRespond = /No Respond to Webhook node/i.test(errText);
       return {
         success: false,
         source: 'simulated_fallback',
         statusCode: response.status,
         isMissingRespondNode: isMissingRespond,
-        errorDetail: normalized.error,
-        message: 'Could not analyse the photo. Please try again',
-        counts: { ...DEFAULT_AI_COUNTS[catKey] },
-        boxes: SAMPLE_BOUNDING_BOXES[catKey] || [],
+        errorDetail: errText,
+        message: errText,
+        counts: {},
+        boxes: [],
+        rawResponse: responseText,
+        rawNormalized: normalized,
         latencyMs,
         timestamp: new Date().toLocaleTimeString(),
         payloadSummary: { ...payloadSummary, endpoint: targetEndpoint }
@@ -1011,7 +1048,7 @@ export async function sendAuditToN8n(
     const refH = imageDimensions?.height || 800;
     const boxes = normalized.boxes && normalized.boxes.length > 0
       ? normalizeN8nBoxes(normalized.boxes, refW, refH)
-      : SAMPLE_BOUNDING_BOXES[catKey];
+      : [];
 
     return {
       success: true,
@@ -1040,7 +1077,7 @@ export async function sendAuditToN8n(
     const proxyController = new AbortController();
     const proxyTimeoutId = setTimeout(() => proxyController.abort(), timeoutMs);
 
-    const proxyResponse = await fetch('/api/n8n/proxy', {
+    const proxyResponse = await apiFetch('/api/n8n/proxy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1184,17 +1221,16 @@ export async function sendAuditToN8n(
     }
   }
 
-  // Graceful fallback to on-device simulated AI model if network is completely unreachable
+  // Explicit failure response when Vision AI cannot be reached or returned an HTTP error
   const latencyMs = Math.round(performance.now() - startTime);
-  const fallbackCatKey = resolveCategoryKey(metadata.category);
   return {
     success: false,
     source: 'simulated_fallback',
     isMissingRespondNode: false,
-    errorDetail: "Couldn't analyze this photo. Retry",
-    message: 'Analysis complete (on-device mode)',
-    counts: { ...DEFAULT_AI_COUNTS[fallbackCatKey] },
-    boxes: SAMPLE_BOUNDING_BOXES[fallbackCatKey] || [],
+    errorDetail: "Couldn't analyze this photo. Retry or enter facings manually.",
+    message: "Couldn't analyze this photo. Retry or enter facings manually.",
+    counts: {},
+    boxes: [],
     latencyMs,
     timestamp: new Date().toLocaleTimeString(),
     payloadSummary
@@ -1251,7 +1287,7 @@ export const SAMPLE_N8N_OUTPUT_JSON = JSON.stringify(
  * for Google Sheet & Google Drive record insertion without requiring Google Sign-In.
  */
 export async function sendAuditToSheetWriteN8n(
-  metadata: N8nPayloadMetadata & { photoUrl?: string; replyText?: string }
+  metadata: N8nPayloadMetadata & { photoUrl?: string; replyText?: string; auditId?: string }
 ): Promise<{ success: boolean; message: string }> {
   const endpoint = N8N_SHEET_WRITE_PROD_WEBHOOK_URL;
   console.log('[sendAuditToSheetWriteN8n] Sending payload to:', endpoint);
@@ -1264,6 +1300,9 @@ export async function sendAuditToSheetWriteN8n(
 
   // 1. Construct Multipart Form-Data
   const formData = new FormData();
+  if (metadata.auditId) {
+    formData.append('audit_id', metadata.auditId);
+  }
   formData.append('outlet_id', metadata.outletId);
   formData.append('outlet_name', metadata.outletName);
   formData.append('account_name', metadata.accountName || metadata.outletName);
@@ -1346,6 +1385,7 @@ export async function sendAuditToSheetWriteN8n(
   try {
     const rawBase64 = metadata.photoUrl && metadata.photoUrl.startsWith('data:') ? (metadata.photoUrl.split(',')[1] || metadata.photoUrl) : '';
     const jsonPayload = {
+      ...(metadata.auditId ? { audit_id: metadata.auditId } : {}),
       outlet_id: metadata.outletId,
       outlet_name: metadata.outletName,
       account_name: metadata.accountName || metadata.outletName,

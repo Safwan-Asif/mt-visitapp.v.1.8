@@ -3,10 +3,10 @@ import { Lock, User, Delete, CheckCircle, Sun, Moon, ChevronDown } from 'lucide-
 import { UserProfile } from '../types';
 import { useTheme } from '../ThemeContext';
 import {
-  fetchLivePjpData,
   getCachedExecutives,
   SyncedExecutiveProfile
 } from '../services/pjpService';
+import { apiFetch, setAuthSessionToken } from '../utils/authSession';
 
 interface LoginScreenProps {
   onLogin: (user: UserProfile) => void;
@@ -22,13 +22,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
   );
   const [pin, setPin] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [demoEnabled, setDemoEnabled] = useState(true);
 
   useEffect(() => {
     let active = true;
-    fetchLivePjpData(false)
-      .then((dataset) => {
-        if (!active) return;
-        const liveExecs = getCachedExecutives(dataset);
+    apiFetch('/api/auth/executives')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        if (typeof data.demoEnabled === 'boolean') {
+          setDemoEnabled(data.demoEnabled);
+        }
+        const liveExecs: SyncedExecutiveProfile[] = Array.isArray(data.executives)
+          ? data.executives
+          : [];
         if (liveExecs.length > 0) {
           setExecutives(liveExecs);
           setSelectedExecutiveUsername((prev) =>
@@ -46,6 +54,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
     executives.find((p) => p.username === selectedExecutiveUsername) || executives[0];
 
   const handleKeyPress = (num: string) => {
+    if (isSubmitting) return;
     if (pin.length < 4) {
       const nextPin = pin + num;
       setPin(nextPin);
@@ -57,35 +66,54 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
   };
 
   const handleDelete = () => {
+    if (isSubmitting) return;
     setPin((prev) => prev.slice(0, -1));
     setError(null);
   };
 
-  const attemptLogin = (userStr: string, pinStr: string) => {
-    if (pinStr.length !== 4) {
+  const attemptLogin = async (userStr: string, pinStr: string, useDemo = false) => {
+    if (isSubmitting) return;
+    if (!useDemo && pinStr.length !== 4) {
       setError('PIN must be 4 digits');
       return;
     }
-    const exec = executives.find((p) => p.username === userStr) || executives[0];
-    const expectedPin = String(exec?.pin || '2026').trim();
-    if (pinStr !== expectedPin) {
-      setError(`Invalid PIN for ${exec?.name || 'Executive'}`);
-      return;
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/pjp/verify-pin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          useDemo
+            ? { username: userStr, useDemo: true }
+            : { username: userStr, pin: pinStr }
+        )
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok || !data?.profile) {
+        setError(data?.error || `Invalid PIN for ${activeExecutive?.name || 'Executive'}`);
+        return;
+      }
+      if (data.token) {
+        setAuthSessionToken(data.token);
+      }
+      const profile: UserProfile = {
+        name: data.profile.name,
+        username: data.profile.username,
+        role: data.profile.role,
+        territory: data.profile.territory,
+        repId: data.profile.repId
+      };
+      onLogin(profile);
+    } catch {
+      setError('Unable to reach authentication server. Please try again.');
+    } finally {
+      setIsSubmitting(false);
     }
-    const profile: UserProfile = {
-      name: exec.name,
-      username: exec.username,
-      role: exec.role,
-      territory: exec.territory,
-      repId: exec.repId
-    };
-    onLogin(profile);
   };
 
   const handleQuickDemo = () => {
-    const demoPin = String(activeExecutive?.pin || '2026').trim();
-    setPin(demoPin);
-    attemptLogin(selectedExecutiveUsername, demoPin);
+    attemptLogin(selectedExecutiveUsername, '', true);
   };
 
   return (
@@ -260,23 +288,29 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                 </button>
               ))}
 
-              <button
-                type="button"
-                onClick={handleQuickDemo}
-                className={`h-12 rounded-2xl text-[11px] font-bold ov-tabular transition-all flex items-center justify-center text-center leading-tight px-1 active:scale-95 cursor-pointer border ${
-                  isDark
-                    ? 'bg-[#0066FF]/20 hover:bg-[#0066FF]/30 border-[#008DFF]/50 text-[#00C8FF]'
-                    : 'bg-[#0066FF]/10 hover:bg-[#0066FF]/15 border-[#0066FF]/25 text-[#0066FF]'
-                }`}
-                title="Auto-fill Executive Demo PIN"
-              >
-                Demo ({activeExecutive?.pin || '2026'})
-              </button>
+              {demoEnabled ? (
+                <button
+                  type="button"
+                  onClick={handleQuickDemo}
+                  disabled={isSubmitting}
+                  className={`h-12 rounded-2xl text-[11px] font-bold ov-tabular transition-all flex items-center justify-center text-center leading-tight px-1 active:scale-95 cursor-pointer border disabled:opacity-60 ${
+                    isDark
+                      ? 'bg-[#0066FF]/20 hover:bg-[#0066FF]/30 border-[#008DFF]/50 text-[#00C8FF]'
+                      : 'bg-[#0066FF]/10 hover:bg-[#0066FF]/15 border-[#0066FF]/25 text-[#0066FF]'
+                  }`}
+                  title="Sign in with Demo Session"
+                >
+                  Quick Demo
+                </button>
+              ) : (
+                <div className="h-12 rounded-2xl ov-glass-recessed opacity-40" aria-hidden="true" />
+              )}
 
               <button
                 type="button"
                 onClick={() => handleKeyPress('0')}
-                className="h-12 rounded-2xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 hover:brightness-105 text-base font-bold ov-tabular text-[var(--text-primary)] transition-all flex items-center justify-center active:scale-95 cursor-pointer"
+                disabled={isSubmitting}
+                className="h-12 rounded-2xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 hover:brightness-105 text-base font-bold ov-tabular text-[var(--text-primary)] transition-all flex items-center justify-center active:scale-95 cursor-pointer disabled:opacity-60"
               >
                 0
               </button>
@@ -284,7 +318,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
               <button
                 type="button"
                 onClick={handleDelete}
-                className="h-12 rounded-2xl ov-glass-recessed hover:border-rose-500/40 text-[var(--text-secondary)] hover:text-[#EF4444] transition-all flex items-center justify-center active:scale-95 cursor-pointer"
+                disabled={isSubmitting}
+                className="h-12 rounded-2xl ov-glass-recessed hover:border-rose-500/40 text-[var(--text-secondary)] hover:text-[#EF4444] transition-all flex items-center justify-center active:scale-95 cursor-pointer disabled:opacity-60"
                 aria-label="Delete last digit"
               >
                 <Delete size={18} />
@@ -294,9 +329,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
             <button
               type="button"
               onClick={() => attemptLogin(selectedExecutiveUsername, pin)}
-              disabled={pin.length !== 4}
+              disabled={pin.length !== 4 || isSubmitting}
               className={`w-full max-w-[276px] min-h-[48px] py-3 rounded-2xl font-bold text-xs tracking-wide transition-all flex items-center justify-center gap-2 ${
-                pin.length === 4
+                pin.length === 4 && !isSubmitting
                   ? isDark
                     ? 'btn-electric-blue active:scale-[0.99] cursor-pointer'
                     : 'bg-[#0066FF] text-white shadow-lg shadow-[#0066FF]/25 hover:brightness-110 active:scale-[0.99] cursor-pointer'
@@ -304,7 +339,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
               }`}
             >
               <CheckCircle size={15} />
-              <span className="whitespace-nowrap">Sign In &amp; Start Route</span>
+              <span className="whitespace-nowrap">
+                {isSubmitting ? 'Verifying PIN…' : 'Sign In & Start Route'}
+              </span>
             </button>
           </div>
         </div>

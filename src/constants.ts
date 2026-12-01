@@ -246,7 +246,6 @@ import {
   getPjpRouteForExecutive,
   PJP_GOOGLE_SHEET_URL,
   PJP_GOOGLE_SHEET_ID,
-  PJP_DEFAULT_SECURITY_PIN,
   MasterOutletRecord
 } from './data/pjpMasterData';
 
@@ -256,8 +255,7 @@ export {
   getMasterOutletsForExecutive, 
   getPjpRouteForExecutive,
   PJP_GOOGLE_SHEET_URL,
-  PJP_GOOGLE_SHEET_ID,
-  PJP_DEFAULT_SECURITY_PIN
+  PJP_GOOGLE_SHEET_ID
 };
 
 // Executive profiles available on login (Safwan Asif + 9 Field Merchandiser Executives)

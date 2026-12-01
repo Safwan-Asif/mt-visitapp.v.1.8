@@ -9,7 +9,6 @@ import { CATEGORIES, INITIAL_OUTLETS, MasterOutletOption } from '../constants';
 import {
   ALL_EXECUTIVE_PROFILES,
   MASTER_PJP_OUTLETS,
-  PJP_DEFAULT_SECURITY_PIN,
   PJP_SCHEDULE_VISITS,
   PjpVisitRow
 } from '../data/pjpMasterData';
@@ -20,6 +19,8 @@ import {
   resolveDohaAreaCoords,
   isSyntheticOrOffshoreCoord
 } from '../utils/dohaCoords';
+import { getDohaDateKey, getDohaWeekday } from '../utils/dohaTime';
+import { apiFetch } from '../utils/authSession';
 
 export { OLD_DOHA_PORT_FALLBACK };
 
@@ -31,7 +32,6 @@ export interface SyncedExecutiveProfile {
   rawRepId: string;
   name: string;
   username: string;
-  pin: string;
   territory: string;
   role: string;
 }
@@ -127,7 +127,6 @@ export function getFallbackPjpDataset(): LivePjpDataset {
       rawRepId: String(e.repId || '').replace(/^#/, ''),
       name: e.name,
       username: e.username,
-      pin: e.pin || PJP_DEFAULT_SECURITY_PIN,
       territory: e.territory,
       role: e.role
     })),
@@ -173,7 +172,7 @@ export async function fetchLivePjpData(forceRefresh: boolean = false): Promise<L
 
   try {
     const url = forceRefresh ? '/api/pjp/live?force=1' : '/api/pjp/live';
-    const res = await fetch(url);
+    const res = await apiFetch(url);
     if (res.ok) {
       const json = await res.json();
       const customerMaster = Array.isArray(json?.customerMaster) ? json.customerMaster : [];
@@ -265,7 +264,7 @@ export async function optimizePjpRouteWithGoogleMaps(
   options?: { optimizeOrder?: boolean }
 ): Promise<OptimizedPjpRouteResult> {
   const optimizeOrder = options?.optimizeOrder !== false;
-  const response = await fetch('/api/pjp/optimize-route', {
+  const response = await apiFetch('/api/pjp/optimize-route', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -306,22 +305,18 @@ export async function optimizePjpRouteWithGoogleMaps(
 function pickScheduleDateForExecutive<T extends { date?: string; day?: string }>(rows: T[]): string {
   if (rows.length === 0) return '';
   const now = new Date();
-  const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
-    now.getDate()
-  ).padStart(2, '0')}`;
-  const todayUtc = now.toISOString().slice(0, 10);
+  const dohaToday = getDohaDateKey(now);
 
-  if (rows.some((r) => r.date === localToday)) return localToday;
-  if (rows.some((r) => r.date === todayUtc)) return todayUtc;
+  if (rows.some((r) => r.date === dohaToday)) return dohaToday;
 
-  const todayWeekday = now.toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase();
+  const todayWeekday = getDohaWeekday(now).toLowerCase();
   const weekdayMatch = rows.find((r) => String(r.day || '').trim().toLowerCase() === todayWeekday);
   if (weekdayMatch?.date) return weekdayMatch.date;
 
   // Prefer closest future/current date, otherwise most recent past date
   const uniqueDates = Array.from(new Set(rows.map((r) => String(r.date || '')).filter(Boolean))).sort();
   if (uniqueDates.length === 0) return '';
-  const nextOrToday = uniqueDates.find((d) => d >= localToday);
+  const nextOrToday = uniqueDates.find((d) => d >= dohaToday);
   return nextOrToday || uniqueDates[uniqueDates.length - 1];
 }
 
@@ -949,7 +944,7 @@ export function buildGeoIntelMapOutlets(params: {
       (latestLocalTs && latestLocalTs.slice(0, 10).match(/^\d{4}-\d{2}-\d{2}$/)
         ? latestLocalTs.slice(0, 10)
         : latestLocalTs
-        ? new Date().toISOString().slice(0, 10)
+        ? getDohaDateKey()
         : '') ||
       s2Visit?.date ||
       s2Flour?.date ||
@@ -1029,7 +1024,7 @@ export function buildGeoIntelMapOutlets(params: {
       planogramPercentage: 0,
       previousPlanogramPercentage: 0,
       oosSkuCount: 0,
-      lastVisitDate: allCompleted ? new Date().toISOString().slice(0, 10) : '',
+      lastVisitDate: allCompleted ? getDohaDateKey() : '',
       issues: []
     });
   });
@@ -1163,18 +1158,7 @@ export interface SavedCustomPjpRoute {
 }
 
 export function getTodayDohaDateKey(): string {
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Qatar',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit'
-    }).format(new Date());
-  } catch {
-    const now = new Date();
-    const dohaMs = now.getTime() + 3 * 60 * 60 * 1000;
-    return new Date(dohaMs).toISOString().slice(0, 10);
-  }
+  return getDohaDateKey();
 }
 
 export function loadTodayCustomPjpRoute(username?: string): SavedCustomPjpRoute | null {

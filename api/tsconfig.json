@@ -9,5 +9,5 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["./**/*.ts", "../serverApp.ts"]
+  "include": ["./**/*.ts", "../serverApp.ts", "../serverAuth.ts"]
 }

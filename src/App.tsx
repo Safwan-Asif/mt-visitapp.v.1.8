@@ -19,7 +19,13 @@ import { DesktopSidebar, MobileBottomNav, AppTab } from './components/Navigation
 import { MoreWorkspaceScreen } from './components/more/MoreWorkspaceScreen';
 import { HomeAnalyticsScreen } from './components/HomeAnalyticsScreen';
 import { MobileMapScreen } from './components/map/MobileMapScreen';
-import { sendAuditToAppsScriptProxy, autoSaveAuditToGoogleSheet } from './services/googleSheetsService';
+import { getDohaDateKey, getDohaClockShort } from './utils/dohaTime';
+import {
+  apiFetch,
+  logoutServerSession,
+  setOnUnauthorizedHandler,
+  verifyServerSession
+} from './utils/authSession';
 import { fetchActivePlanograms, getCachedActivePlanograms } from './services/planogramService';
 import { fetchFieldRequests, getCachedFieldRequests } from './services/requestsService';
 import {
@@ -98,14 +104,83 @@ try {
   // Ignore quota errors during initial sweep
 }
 
+function restoreWorkspaceForVerifiedUser(verifiedUser: UserProfile): {
+  outlets: Outlet[];
+  audits: Record<string, CategoryAuditRecord>;
+  isCustomPjpRoute: boolean;
+  customRouteDate: string | null;
+} {
+  try {
+    const userOutletsKey = `mta_outlets_${verifiedUser.username}`;
+    const userAuditsKey = `mta_audits_${verifiedUser.username}`;
+
+    let parsedAudits: Record<string, CategoryAuditRecord> = {};
+    try {
+      const rawAudits = localStorage.getItem(userAuditsKey);
+      if (rawAudits) parsedAudits = JSON.parse(rawAudits) || {};
+    } catch {
+      parsedAudits = {};
+    }
+
+    const cachedPjp = getCachedLivePjpData();
+    const savedUserOutlets = localStorage.getItem(userOutletsKey);
+    let parsedOutlets: Outlet[] = [];
+    try {
+      parsedOutlets = savedUserOutlets ? JSON.parse(savedUserOutlets) : [];
+    } catch {
+      parsedOutlets = [];
+    }
+
+    const savedTodayRoute = loadTodayCustomPjpRoute(verifiedUser.username);
+    const hasLiveCache =
+      (cachedPjp.scheduleRows?.length || 0) > 0 || (cachedPjp.visits?.length || 0) > 0;
+
+    let restoredOutlets: Outlet[];
+    if (savedTodayRoute && hasLiveCache) {
+      const reconciled = reconcileOutletsWithLivePjp(
+        Array.isArray(parsedOutlets) ? parsedOutlets : [],
+        verifiedUser.name,
+        cachedPjp,
+        verifiedUser.repId,
+        parsedAudits
+      );
+      restoredOutlets = applySavedRouteOrder(reconciled, savedTodayRoute.orderedIds);
+    } else if (savedTodayRoute && Array.isArray(parsedOutlets) && parsedOutlets.length > 0) {
+      restoredOutlets = applySavedRouteOrder(parsedOutlets, savedTodayRoute.orderedIds);
+    } else if (hasLiveCache) {
+      restoredOutlets = reconcileOutletsWithLivePjp(
+        Array.isArray(parsedOutlets) ? parsedOutlets : [],
+        verifiedUser.name,
+        cachedPjp,
+        verifiedUser.repId,
+        parsedAudits
+      );
+    } else if (Array.isArray(parsedOutlets) && parsedOutlets.length > 0) {
+      restoredOutlets = parsedOutlets;
+    } else {
+      restoredOutlets = getInitialOutletsForExecutive(verifiedUser.name);
+    }
+
+    return {
+      outlets: restoredOutlets,
+      audits: parsedAudits,
+      isCustomPjpRoute: Boolean(savedTodayRoute),
+      customRouteDate: savedTodayRoute?.date || null
+    };
+  } catch {
+    return {
+      outlets: getInitialOutletsForExecutive(verifiedUser.name),
+      audits: {},
+      isCustomPjpRoute: false,
+      customRouteDate: null
+    };
+  }
+}
+
 export default function App() {
   const { isDark, toggleTheme } = useTheme();
 
-  // Always require login/password on startup
-  try {
-    localStorage.removeItem('mta_user');
-  } catch {}
-
+  const [isCheckingSession, setIsCheckingSession] = useState<boolean>(true);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [outlets, setOutlets] = useState<Outlet[]>(INITIAL_OUTLETS);
   const [audits, setAudits] = useState<Record<string, CategoryAuditRecord>>({});
@@ -171,6 +246,50 @@ export default function App() {
   const [isSyncingMatch, setIsSyncingMatch] = useState<boolean>(false);
   const [isCustomPjpRoute, setIsCustomPjpRoute] = useState<boolean>(false);
   const [customRouteDate, setCustomRouteDate] = useState<string | null>(null);
+
+  useEffect(() => {
+    setOnUnauthorizedHandler(() => {
+      setUser(null);
+      setSelectedOutlet(null);
+      setSelectedCategory(null);
+      setIsFinishingOutlet(false);
+      setIsMobileMapSheetOpen(false);
+      setIsPjpOutletDetailOpen(false);
+      setCurrentScreen('LOGIN');
+    });
+    return () => setOnUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    // Remove legacy unsigned client user storage so client localStorage can never assert identity/roles
+    try {
+      localStorage.removeItem('mta_user');
+    } catch {}
+
+    verifyServerSession()
+      .then((res) => {
+        if (!active) return;
+        if (res.authenticated && res.profile) {
+          const restored = restoreWorkspaceForVerifiedUser(res.profile);
+          setUser(res.profile);
+          setOutlets(restored.outlets);
+          setAudits(restored.audits);
+          setIsCustomPjpRoute(restored.isCustomPjpRoute);
+          setCustomRouteDate(restored.customRouteDate);
+          setCurrentScreen('PJP');
+          syncPjpAndPlanograms(res.profile.name, res.profile.repId, restored.audits, false);
+        }
+      })
+      .finally(() => {
+        if (active) setIsCheckingSession(false);
+      });
+
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!user) return;
@@ -306,7 +425,9 @@ export default function App() {
 
   const handleLogin = (userProfile: UserProfile) => {
     setUser(userProfile);
-    safeSetLocalStorage('mta_user', JSON.stringify(userProfile));
+    try {
+      localStorage.removeItem('mta_user');
+    } catch {}
 
     const userOutletsKey = `mta_outlets_${userProfile.username}`;
     const userAuditsKey = `mta_audits_${userProfile.username}`;
@@ -385,10 +506,8 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    void logoutServerSession();
     setUser(null);
-    try {
-      localStorage.removeItem('mta_user');
-    } catch {}
     setSelectedOutlet(null);
     setSelectedCategory(null);
     setIsFinishingOutlet(false);
@@ -456,65 +575,6 @@ export default function App() {
     setOutlets((prev) =>
       prev.map((o) => (o.id === selectedOutlet.id ? nextSelectedOutlet : o))
     );
-
-    const counts = record.counts || record.aiCounts || {};
-    const annotatedImg = record.annotatedImage || record.annotatedPhotoUrl || record.n8nStatus?.annotatedImageUrl || record.photoDataUrl || record.photoUrl || '';
-    const sosPct = record.shareOfShelfPct ?? record.primarySharePct ?? 0;
-    const sosLabel = record.shareOfShelfLabel || (selectedCategory === 'Edible Oil' ? 'QFI SOS (YARA+ZAIN+DAWI+AL RAI+ADEERA)' : 'QFM SOS (QFM)');
-    const discrepancyLog = record.discrepancyLog || 'No manual overrides (AI counts accepted)';
-    const originalAiCounts = record.originalAiCounts || counts;
-    const unmappedRemark = selectedOutlet.unmappedRemark || '';
-
-    sendAuditToAppsScriptProxy({
-      timestamp: record.timestamp || new Date().toISOString(),
-      repId: user?.repId || '#9',
-      outletId: selectedOutlet.id,
-      outletName: selectedOutlet.name,
-      accountName: selectedOutlet.name.split(' - ')[0] || selectedOutlet.name,
-      category: selectedCategory,
-      totalFacings: record.totalFacings,
-      counts: counts,
-      originalAiCounts: originalAiCounts,
-      discrepancyLog: discrepancyLog,
-      unmappedRemark: unmappedRemark,
-      latitude: record.latitude,
-      longitude: record.longitude,
-      locationSource: record.locationSource,
-      photoDataUrl: record.photoDataUrl || record.photoUrl,
-      photoUrl: record.photoUrl,
-      annotatedImage: annotatedImg
-    }).then((res) => {
-      console.log('[App] Google Apps Script Proxy dispatch status:', res.message, res.payloadSent);
-    }).catch((err) => {
-      console.warn('[App] Google Apps Script Proxy error:', err);
-    });
-
-    autoSaveAuditToGoogleSheet({
-      timestamp: record.timestamp || new Date().toLocaleString(),
-      outletId: selectedOutlet.id,
-      outletName: selectedOutlet.name,
-      accountName: selectedOutlet.name.split(' - ')[0] || selectedOutlet.name,
-      outletCode: selectedOutlet.code || selectedOutlet.id,
-      category: selectedCategory,
-      repId: user?.repId || '#9',
-      repName: user?.name || 'Safwan Asif',
-      totalFacings: record.totalFacings,
-      shareOfShelfPct: sosPct,
-      shareOfShelfLabel: sosLabel,
-      counts: counts,
-      originalAiCounts: originalAiCounts,
-      discrepancyLog: discrepancyLog,
-      unmappedRemark: unmappedRemark,
-      latitude: record.latitude,
-      longitude: record.longitude,
-      locationSource: record.locationSource,
-      priceTagOk: record.priceTagOk,
-      posmShelfSticker: record.posmShelfSticker,
-      posmWobblers: record.posmWobblers,
-      needsReview: record.needsReview ?? false,
-      photoDataUrl: annotatedImg,
-      replyText: record.replyText || 'Visit Audit Record'
-    }).catch((e) => console.warn('[App] Auto-save background note:', e));
 
     if (!deferExit) {
       setCurrentScreen('OUTLET_OVERVIEW');
@@ -696,7 +756,18 @@ export default function App() {
 
         {/* Active Route Viewport */}
         <main className="flex-1 overflow-hidden relative flex flex-col">
-          {currentScreen === 'LOGIN' && <LoginScreen onLogin={handleLogin} />}
+          {isCheckingSession && (
+            <div className="flex-1 flex flex-col items-center justify-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-[#0066FF] text-white font-extrabold text-xs flex items-center justify-center shadow-lg">
+                QFI
+              </div>
+              <p className="text-xs font-semibold text-[var(--text-secondary)]">
+                Verifying secure session…
+              </p>
+            </div>
+          )}
+
+          {!isCheckingSession && currentScreen === 'LOGIN' && <LoginScreen onLogin={handleLogin} />}
 
           {isAuthenticated && currentScreen === 'CAMERA_WORKFLOW' && selectedOutlet && selectedCategory && (
             <CameraWorkflowScreen
@@ -741,19 +812,21 @@ export default function App() {
                       : o
                   )
                 );
-                const visitId = selectedOutlet.visitId || `visit_${selectedOutlet.id}_${new Date().toISOString().slice(0, 10)}`;
-                fetch('/api/sheets/apps-script-proxy', {
+                const dohaToday = getDohaDateKey();
+                const visitId = selectedOutlet.visitId || `visit_${selectedOutlet.id}_${dohaToday}`;
+                apiFetch('/api/sheets/apps-script-proxy', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
+                    auditId: `${visitId}|finish_outlet`,
                     payload: {
                       action: 'sync_visit',
                       visit_id: visitId,
                       visit: {
                         visit_id: visitId,
-                        date: new Date().toISOString().slice(0, 10),
+                        date: dohaToday,
                         start_time: '09:00',
-                        end_time: new Date().toTimeString().slice(0, 5),
+                        end_time: getDohaClockShort(),
                         rep: user?.name || 'Safwan Asif',
                         outlet: selectedOutlet.name,
                         gps_lat: null,

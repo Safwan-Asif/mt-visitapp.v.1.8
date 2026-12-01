@@ -386,7 +386,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     return items.slice(0, 5);
   }, [outlets, audits, oosMetrics, pendingOutlets]);
 
-  // --- SOS Category Filter Averages & Trendline Data (Y-axis: 0% to 50%) ---
+  // --- SOS Category Filter Averages & Trendline Data (Y-axis: 0% to 100%) ---
   const categorySosStats = useMemo(() => {
     const computeAvg = (cat: SosFilterCategory): { avg: number | null; count: number } => {
       const relevant =
@@ -535,9 +535,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     const n = Math.max(trendPoints.length, 1);
     return trendPoints.map((pt, idx) => {
       const x = n === 1 ? padL + plotW / 2 : padL + (idx / (n - 1)) * plotW;
-      const clampedYVal = pt.value === null ? null : Math.min(Math.max(pt.value, 0), 50);
+      const clampedYVal = pt.value === null ? null : Math.min(Math.max(pt.value, 0), 100);
       const y =
-        clampedYVal === null ? null : padT + plotH - (clampedYVal / 50) * plotH;
+        clampedYVal === null ? null : padT + plotH - (clampedYVal / 100) * plotH;
       return { ...pt, x, y };
     });
   }, [trendPoints, plotW, plotH]);
@@ -931,7 +931,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           )}
         </section>
 
-        {/* 6. SOS — CATEGORY CARDS + TRENDLINE (X: Outlets, Y: 0% to 50%) */}
+        {/* 6. SOS — CATEGORY CARDS + TRENDLINE (X: Outlets, Y: 0% to 100%) */}
         <section className="ov-panel rounded-3xl p-4 sm:p-5 space-y-4">
           <div className="flex items-baseline justify-between gap-2 flex-wrap pb-2.5 border-b border-black/[0.06] dark:border-white/[0.08]">
             <div>
@@ -939,7 +939,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                 SOS Performance by Category
               </h2>
               <p className="text-xs text-[var(--text-secondary)]">
-                Select a category card to filter outlet shelf share (0%–50%)
+                Select a category card to filter outlet shelf share (0%–100%)
               </p>
             </div>
             {activeNode && activeNode.value !== null && (
@@ -1010,7 +1010,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             })}
           </div>
 
-          {/* Trendline SVG Chart (Y-axis 0% to 50%, no benchmark line) */}
+          {/* Trendline SVG Chart (Y-axis 0% to 100%, no benchmark line) */}
           <div className="w-full relative ov-chart-well rounded-2xl p-3">
             <svg
               viewBox={`0 0 ${chartW} ${chartH}`}
@@ -1033,9 +1033,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                 </linearGradient>
               </defs>
 
-              {/* Y-Axis Gridlines (0%, 25%, 50%) */}
-              {[0, 25, 50].map((tick) => {
-                const y = padT + plotH - (tick / 50) * plotH;
+              {/* Y-Axis Gridlines (0%, 25%, 50%, 75%, 100%) */}
+              {[0, 25, 50, 75, 100].map((tick) => {
+                const y = padT + plotH - (tick / 100) * plotH;
                 return (
                   <g key={tick}>
                     <line

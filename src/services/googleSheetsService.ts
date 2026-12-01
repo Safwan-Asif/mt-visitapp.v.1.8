@@ -5,6 +5,9 @@ import {
 } from './googleAuthService';
 import { sendAuditToSheetWriteN8n } from './n8nService';
 import { PlanogramComplianceResult } from '../types';
+import { getDohaDateKey, getDohaTimeKey } from '../utils/dohaTime';
+import { resolveQuestionnairePhotoUrlsForPayload } from '../utils/photoStorage';
+import { apiFetch } from '../utils/authSession';
 
 // Target Google Sheet & Drive Folder provided by user for Audits
 export const TARGET_SPREADSHEET_ID = '1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8';
@@ -103,6 +106,10 @@ export interface AppsScriptProxyResult {
 }
 
 export interface AuditSheetRowPayload {
+  auditId?: string;
+  skipAppsScriptForward?: boolean;
+  skipAppsScriptProxy?: boolean;
+  forceRetry?: boolean;
   timestamp?: string;
   outletId: string;
   outletName: string;
@@ -186,7 +193,7 @@ export async function sendAuditToAppsScriptProxy(
   };
 
   try {
-    const response = await fetch('/api/sheets/apps-script-proxy', {
+    const response = await apiFetch('/api/sheets/apps-script-proxy', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
@@ -293,11 +300,12 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
     }
   }
 
-  // 1. PRIMARY PERSISTENCE: ALWAYS call n8n mt-sheet-write production webhook FIRST!
+  // 1. PRIMARY PERSISTENCE: Call n8n mt-sheet-write production webhook once
   let n8nResult = { success: false, message: '' };
   try {
     console.log('[autoSaveAuditToGoogleSheet] Triggering n8n mt-sheet-write webhook...');
     n8nResult = await sendAuditToSheetWriteN8n({
+      auditId: auditData.auditId,
       outletId: auditData.outletId,
       outletName: auditData.outletName,
       accountName: auditData.accountName || '',
@@ -328,8 +336,10 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
     console.warn('[autoSaveAuditToGoogleSheet] n8n dispatch exception:', n8nErr);
   }
 
-  // 2. OPTIONAL SECONDARY PROXIES (non-blocking)
+  // 2. SERVER AUDIT LOG PERSISTENCE (/api/sheets/log)
   const payload = {
+    auditId: auditData.auditId,
+    skipAppsScriptForward: auditData.skipAppsScriptForward ?? true,
     timestamp: timestampStr,
     outletId: auditData.outletId,
     outletName: auditData.outletName,
@@ -356,33 +366,47 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
     replyText: auditData.replyText || 'QFI Visit Audit Record'
   };
 
-  fetch('/api/sheets/log', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  }).catch(() => {});
+  let logPersistedOk = false;
+  try {
+    const logRes = await apiFetch('/api/sheets/log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    logPersistedOk = logRes.ok;
+  } catch {
+    logPersistedOk = false;
+  }
 
-  sendAuditToAppsScriptProxy({
-    timestamp: payload.timestamp,
-    repId: payload.repId,
-    outletId: payload.outletId,
-    category: payload.category,
-    totalFacings: payload.totalFacings,
-    counts: payload.counts,
-    originalAiCounts: payload.originalAiCounts,
-    discrepancyLog: payload.discrepancyLog,
-    unmappedRemark: payload.unmappedRemark,
-    photoDataUrl: payload.photoDataUrl
-  }).catch(() => {});
+  if (!auditData.skipAppsScriptProxy) {
+    await sendAuditToAppsScriptProxy({
+      timestamp: payload.timestamp,
+      repId: payload.repId,
+      outletId: payload.outletId,
+      outletName: payload.outletName,
+      accountName: payload.accountName,
+      category: payload.category,
+      totalFacings: payload.totalFacings,
+      counts: payload.counts,
+      originalAiCounts: payload.originalAiCounts,
+      discrepancyLog: payload.discrepancyLog,
+      unmappedRemark: payload.unmappedRemark,
+      latitude: payload.latitude,
+      longitude: payload.longitude,
+      locationSource: payload.locationSource,
+      photoDataUrl: payload.photoDataUrl
+    }).catch(() => {});
+  }
 
+  const anySuccess = n8nResult.success || directSheetsSuccess || logPersistedOk;
   const statusMsg = n8nResult.success
     ? '✓ Audit row & photo sent to n8n Google Sheet webhook!'
     : directSheetsSuccess
     ? '✓ Recorded directly to Google Sheet'
-    : n8nResult.message || '✓ Saved to Google Sheet & Drive';
+    : n8nResult.message || (logPersistedOk ? 'Saved to audit log cache; remote webhook unreachable.' : 'Auto-sync failed');
 
   return {
-    success: true,
+    success: anySuccess && (n8nResult.success || directSheetsSuccess),
     message: statusMsg,
     spreadsheetId: TARGET_SPREADSHEET_ID,
     spreadsheetUrl: TARGET_SPREADSHEET_URL,
@@ -397,7 +421,7 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
  */
 export async function fetchServerAuditLogs(): Promise<any[]> {
   try {
-    const res = await fetch('/api/sheets/logs');
+    const res = await apiFetch('/api/sheets/logs');
     if (res.ok) {
       const data = await res.json();
       return data.logs || [];
@@ -648,8 +672,8 @@ export function transformQuestionnaireToTables(
   ctx: QuestionnaireTransformContext
 ): MultiTableSyncPayload {
   const now = new Date();
-  const dateStr = now.toISOString().split('T')[0];
-  const timeStr = now.toTimeString().split(' ')[0];
+  const dateStr = getDohaDateKey(now);
+  const timeStr = getDohaTimeKey(now);
   const gps_lat = typeof ctx.latitude === 'number' ? Number(ctx.latitude.toFixed(6)) : null;
   const gps_lng = typeof ctx.longitude === 'number' ? Number(ctx.longitude.toFixed(6)) : null;
 
@@ -873,7 +897,8 @@ export async function syncFieldIntelToGoogleSheets(
   outletId: string,
   category: string,
   auditRecord?: any,
-  visitMetadata?: Partial<VisitRow>
+  visitMetadata?: Partial<VisitRow>,
+  options?: { auditId?: string; forceRetry?: boolean }
 ): Promise<boolean> {
   try {
     if (auditRecord) {
@@ -915,8 +940,8 @@ export async function syncFieldIntelToGoogleSheets(
       // Build planogram_compliance row-level AI diagnostics detail rows (linked via visit_id)
       if (compliance?.hasPlanogram && compliance.bayDiagnostics.length > 0) {
         const now = new Date();
-        const dateStr = now.toISOString().split('T')[0];
-        const timeStr = now.toTimeString().split(' ')[0];
+        const dateStr = getDohaDateKey(now);
+        const timeStr = getDohaTimeKey(now);
         const detailRows: PlanogramComplianceRow[] = [];
 
         compliance.bayDiagnostics.forEach((bay) => {
@@ -955,11 +980,12 @@ export async function syncFieldIntelToGoogleSheets(
 
     const payload = {
       action: 'sync_visit',
+      audit_id: options?.auditId || `${visitId}|${category}`,
       visit_id: visitId,
       timestamp: new Date().toISOString(),
       visit: visitMetadata ? {
         visit_id: visitId,
-        date: visitMetadata.date || new Date().toISOString().slice(0, 10),
+        date: visitMetadata.date || getDohaDateKey(),
         start_time: visitMetadata.start_time || '09:00',
         end_time: visitMetadata.end_time || '09:30',
         rep: visitMetadata.rep || 'Safwan Asif',
@@ -973,23 +999,138 @@ export async function syncFieldIntelToGoogleSheets(
       tables: multiTablePayload
     };
 
-    const response = await fetch('/api/sheets/apps-script-proxy', {
+    const response = await apiFetch('/api/sheets/apps-script-proxy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ payload })
+      body: JSON.stringify({
+        auditId: options?.auditId || `${visitId}|${category}`,
+        forceRetry: Boolean(options?.forceRetry),
+        payload
+      })
     });
 
     if (response.ok) {
       clearAutosaveQuestionnaire(visitId, outletId, category);
       return true;
     }
+    return false;
   } catch (err) {
     console.warn('[GoogleSheetsService] Multi-table proxy sync note:', err);
+    return false;
+  }
+}
+
+export interface OrchestratedAuditSyncParams {
+  auditId: string;
+  visitId: string;
+  outletId: string;
+  outletName: string;
+  category: string;
+  answers: Record<string, any>;
+  newProducts: Array<Record<string, any>>;
+  transformContext: QuestionnaireTransformContext;
+  auditRecordForSync: any;
+  visitMetadata: Partial<VisitRow>;
+  sheetRowPayload: AuditSheetRowPayload;
+  targets?: Array<'apps_script' | 'sheet_write'>;
+  forceRetry?: boolean;
+}
+
+export interface OrchestratedAuditSyncResult {
+  success: boolean;
+  auditId: string;
+  appsScriptOk: boolean;
+  sheetWriteOk: boolean;
+  failedTargets: Array<'apps_script' | 'sheet_write'>;
+  failedPhotoIds: string[];
+  message?: string;
+}
+
+/**
+ * Single authoritative audit-save synchronization orchestrator.
+ * Guarantees each destination receives one logical record per auditId and preserves recoverable photo status.
+ */
+export async function orchestrateAuditSaveSync(
+  params: OrchestratedAuditSyncParams
+): Promise<OrchestratedAuditSyncResult> {
+  const targets = params.targets && params.targets.length > 0
+    ? params.targets
+    : (['apps_script', 'sheet_write'] as const);
+
+  const photoResolution = await resolveQuestionnairePhotoUrlsForPayload(
+    params.answers,
+    params.newProducts,
+    params.visitId
+  );
+
+  const multiTables = transformQuestionnaireToTables(
+    photoResolution.resolvedAnswers,
+    photoResolution.resolvedNewProducts,
+    params.transformContext
+  );
+
+  let appsScriptOk = !targets.includes('apps_script');
+  let sheetWriteOk = !targets.includes('sheet_write');
+  const failedTargets: Array<'apps_script' | 'sheet_write'> = [];
+
+  const tasks: Promise<void>[] = [];
+
+  if (targets.includes('apps_script')) {
+    tasks.push(
+      syncFieldIntelToGoogleSheets(
+        multiTables,
+        params.visitId,
+        params.outletId,
+        params.category,
+        params.auditRecordForSync,
+        params.visitMetadata,
+        { auditId: params.auditId, forceRetry: params.forceRetry }
+      ).then((ok) => {
+        appsScriptOk = ok;
+        if (!ok) failedTargets.push('apps_script');
+      })
+    );
   }
 
-  // Clear autosave anyway since local state has been incorporated into audit record
-  clearAutosaveQuestionnaire(visitId, outletId, category);
-  return true;
+  if (targets.includes('sheet_write')) {
+    tasks.push(
+      autoSaveAuditToGoogleSheet({
+        ...params.sheetRowPayload,
+        auditId: params.auditId,
+        skipAppsScriptForward: true,
+        skipAppsScriptProxy: true,
+        forceRetry: params.forceRetry
+      })
+        .then((res) => {
+          sheetWriteOk = Boolean(res.success);
+          if (!sheetWriteOk) failedTargets.push('sheet_write');
+        })
+        .catch(() => {
+          sheetWriteOk = false;
+          failedTargets.push('sheet_write');
+        })
+    );
+  }
+
+  await Promise.all(tasks);
+
+  const success = failedTargets.length === 0 && photoResolution.failedPhotoIds.length === 0;
+  let message: string | undefined;
+  if (failedTargets.length > 0) {
+    message = `Sync pending for ${failedTargets.join(', ')}. Tap Retry Sync to re-send safely.`;
+  } else if (photoResolution.failedPhotoIds.length > 0) {
+    message = `${photoResolution.failedPhotoIds.length} questionnaire photo(s) kept offline for retry.`;
+  }
+
+  return {
+    success,
+    auditId: params.auditId,
+    appsScriptOk,
+    sheetWriteOk,
+    failedTargets,
+    failedPhotoIds: photoResolution.failedPhotoIds,
+    message
+  };
 }
 
 /**
@@ -1011,8 +1152,8 @@ export async function syncPlanogramScorecardAck(params: {
     const ackRow: PlanogramScorecardAckRow = {
       row_key: `${params.visitId}|${params.category}|scorecard_ack|0`,
       visit_id: params.visitId,
-      date: now.toISOString().split('T')[0],
-      time: now.toTimeString().split(' ')[0],
+      date: getDohaDateKey(now),
+      time: getDohaTimeKey(now),
       rep: params.rep,
       sap_code: params.sapCode || params.compliance.sapCode || '',
       outlet: params.outletName || params.outletId,
@@ -1028,7 +1169,7 @@ export async function syncPlanogramScorecardAck(params: {
       executive_note: (params.executiveNote || '').trim()
     };
 
-    const res = await fetch('/api/sheets/apps-script-proxy', {
+    const res = await apiFetch('/api/sheets/apps-script-proxy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

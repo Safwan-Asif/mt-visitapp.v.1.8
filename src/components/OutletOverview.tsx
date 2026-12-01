@@ -17,6 +17,7 @@ import {
   getPlannedQfiTotal
 } from '../services/planogramService';
 import { CategoryMonogramBadge, MiniProgressRing } from './pjp/PjpPrimitives';
+import { getDohaDateKey } from '../utils/dohaTime';
 
 interface OutletOverviewProps {
   outlet: Outlet;
@@ -67,7 +68,7 @@ export const OutletOverview: React.FC<OutletOverviewProps> = ({
     return (
       <FinishOutletScreen
         outlet={outlet}
-        visitId={outlet.visitId || `visit_${outlet.id}_${new Date().toISOString().slice(0, 10)}`}
+        visitId={outlet.visitId || `visit_${outlet.id}_${getDohaDateKey()}`}
         isLastPendingOutlet={isLastPendingOutlet}
         onFinishOutlet={(confidence) => {
           onFinishScreenChange?.(false);
