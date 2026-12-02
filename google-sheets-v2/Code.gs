@@ -69,6 +69,11 @@ var SCHEMAS = {
     "brand_compliant", "company_compliant", "edited_by_rep", "acknowledged_at",
     "executive_note", "synced_at"
   ],
+  vision_jobs: [
+    "audit_id", "visit_id", "outlet_id", "category", "bay_key", "rep_id", "rep_name",
+    "status", "stage", "execution_id", "claim_token", "callback_id", "drive_id", "drive_url",
+    "result_json", "error_message", "attempt_count", "created_at", "updated_at"
+  ],
   sync_log: [
     "timestamp", "visit_id", "action", "status", "message"
   ],
@@ -262,6 +267,31 @@ function doPost(e) {
       return handleSyncVisit(data);
     }
 
+    // Action 3: Atomic Vision AI Job Lock & Deduplication
+    if (data.action === "claim_vision_job") {
+      return handleClaimVisionJob(data);
+    }
+
+    // Action 4: Update Persistent Vision Job State & Results
+    if (data.action === "update_vision_job") {
+      return handleUpdateVisionJob(data);
+    }
+
+    // Action 5: Query Existing Vision Job State / Results
+    if (data.action === "get_vision_job") {
+      return handleGetVisionJob(data);
+    }
+
+    // Action 6: Authoritative Idempotent n8n Async Callback Completion / Failure
+    if (data.action === "callback_vision_job") {
+      return handleCallbackVisionJob(data);
+    }
+
+    // Action 7: Safe n8n Execution Reconciliation (for expired processing leases)
+    if (data.action === "reconcile_vision_job") {
+      return handleReconcileVisionJob(data);
+    }
+
     // Unknown action
     return jsonResponse({ ok: false, error: "Unsupported action: " + data.action }, 400);
 
@@ -317,6 +347,15 @@ function handleSyncVisit(data) {
     var rows = tables[tableName];
     if (!rows || !Array.isArray(rows) || rows.length === 0) {
       return;
+    }
+
+    if (tableName === "category_audits") {
+      rows = rows.map(function(row) {
+        if (!row || typeof row !== "object") return row;
+        var safeRow = Object.assign({}, row);
+        safeRow.annotated_drive_photo_url = sanitizeHttpsUrlForSheet(safeRow.annotated_drive_photo_url);
+        return safeRow;
+      });
     }
 
     try {
@@ -543,6 +582,845 @@ function getOrCreateFolder(parent, name) {
     return folders.next();
   }
   return parent.createFolder(name);
+}
+
+// ============================================================================
+// 6B. ATOMIC VISION JOB LOCKING & DEDUPLICATION (vision_jobs + CacheService)
+// ============================================================================
+
+function sanitizeHttpsUrlForSheet(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  var trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  if (/^https:\/\//i.test(trimmed)) return trimmed;
+  return "";
+}
+
+function getOrInitVisionJobsSheet(ss) {
+  var sheet = ss.getSheetByName("vision_jobs");
+  if (!sheet) {
+    setupSheet();
+    sheet = ss.getSheetByName("vision_jobs");
+    return sheet;
+  }
+
+  // Non-destructively reconcile any newly added schema columns (e.g. callback_id)
+  var requiredHeaders = SCHEMAS.vision_jobs;
+  var existingCols = Math.max(1, sheet.getLastColumn());
+  var currentHeaders = sheet.getRange(1, 1, 1, existingCols).getValues()[0].map(function(h) {
+    return String(h || "").trim();
+  });
+  var missingHeaders = requiredHeaders.filter(function(h) {
+    return currentHeaders.indexOf(h) === -1;
+  });
+
+  if (missingHeaders.length > 0) {
+    var startCol = existingCols + 1;
+    if (sheet.getMaxColumns() < existingCols + missingHeaders.length) {
+      sheet.insertColumnsAfter(sheet.getMaxColumns(), existingCols + missingHeaders.length - sheet.getMaxColumns());
+    }
+    var addedRange = sheet.getRange(1, startCol, 1, missingHeaders.length);
+    addedRange.setValues([missingHeaders]);
+    addedRange.setFontWeight("bold");
+    addedRange.setFontColor(THEME.headerText);
+    addedRange.setBackground(THEME.teal);
+  }
+
+  return sheet;
+}
+
+function readVisionJobRowByAuditId(sheet, auditId) {
+  var lastRow = sheet.getLastRow();
+  var cols = sheet.getLastColumn();
+  if (lastRow <= 1 || cols === 0) return null;
+
+  var headers = sheet.getRange(1, 1, 1, cols).getValues()[0];
+  var idColIdx = headers.indexOf("audit_id");
+  if (idColIdx === -1) return null;
+
+  var keyValues = sheet.getRange(2, idColIdx + 1, lastRow - 1, 1).getValues();
+  for (var r = keyValues.length - 1; r >= 0; r--) {
+    if (String(keyValues[r][0]).trim() === auditId) {
+      var rowNumber = r + 2;
+      var rowVals = sheet.getRange(rowNumber, 1, 1, cols).getValues()[0];
+      var record = {};
+      for (var c = 0; c < headers.length; c++) {
+        record[headers[c]] = rowVals[c];
+      }
+      var parsedResult = null;
+      if (record.result_json && typeof record.result_json === "string") {
+        try {
+          parsedResult = JSON.parse(record.result_json);
+        } catch (e) {
+          parsedResult = null;
+        }
+      }
+      return {
+        rowNumber: rowNumber,
+        headers: headers,
+        cols: cols,
+        record: record,
+        parsedResult: parsedResult
+      };
+    }
+  }
+  return null;
+}
+
+var VISION_ABANDONED_PRE_UPLOAD_TTL_MS = 45 * 1000;
+var VISION_ABANDONED_UPLOADING_TTL_MS = 90 * 1000;
+var VISION_ACTIVE_PROCESSING_LEASE_MS = 300 * 1000;
+
+function normalizeAuditCategoryStrictForSheet(rawCategory) {
+  if (rawCategory === undefined || rawCategory === null) return "";
+  var cleaned = String(rawCategory).trim().toLowerCase().replace(/[\s_-]+/g, "_");
+  if (!cleaned) return "";
+  if (cleaned === "edible_oil" || cleaned === "oil") return "edible_oil";
+  if (cleaned === "flour") return "flour";
+  if (cleaned === "pasta") return "pasta";
+  return null;
+}
+
+function generateVisionClaimToken(auditId, attemptCount) {
+  var rand = Math.random().toString(36).slice(2, 10);
+  return "clm_" + String(auditId || "job").slice(-16) + "_a" + String(attemptCount || 1) + "_" + Date.now().toString(36) + "_" + rand;
+}
+
+function isLargeBase64StringForSheet(val) {
+  if (typeof val !== "string") return false;
+  var s = val.trim();
+  if (!s) return false;
+  if (/^data:image\//i.test(s)) return true;
+  // Raw Base64 image blobs (>500 chars with no spaces and not an HTTPS URL)
+  if (s.length > 500 && !/^https?:\/\//i.test(s) && s.indexOf(" ") === -1 && /^[A-Za-z0-9+/=_\r\n]+$/.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+function stripLargeBase64FromObj(val, depth) {
+  if (depth === undefined) depth = 0;
+  if (val === null || val === undefined || depth > 8) return val;
+  if (typeof val === "string") {
+    return isLargeBase64StringForSheet(val) ? "" : val;
+  }
+  if (typeof val !== "object") return val;
+  if (Object.prototype.toString.call(val) === "[object Array]") {
+    return val.map(function(item) {
+      return stripLargeBase64FromObj(item, depth + 1);
+    });
+  }
+  var imageKeys = {
+    annotated_image: true, annotatedImage: true, image_base64: true, imageBase64: true,
+    base64: true, base64_image: true, processed_image: true, processedImage: true,
+    output_image: true, outputImage: true, result_image: true, resultImage: true,
+    photo: true, raw_image: true, rawImage: true, image_data: true
+  };
+  var out = {};
+  var keys = Object.keys(val);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (k === "rawResponse") continue;
+    var v = val[k];
+    if (imageKeys[k] && typeof v === "string" && !/^https:\/\//i.test(v.trim())) {
+      out[k] = "";
+      continue;
+    }
+    if (typeof v === "string" && isLargeBase64StringForSheet(v)) {
+      out[k] = "";
+      continue;
+    }
+    out[k] = stripLargeBase64FromObj(v, depth + 1);
+  }
+  return out;
+}
+
+function computeVisionJobLifecycleMeta(rec) {
+  var curStatus = String(rec.status || "").trim().toLowerCase();
+  var curStage = String(rec.stage || "").trim().toLowerCase();
+  var execId = String(rec.execution_id || "").trim();
+  var updatedMs = rec.updated_at ? new Date(rec.updated_at).getTime() : 0;
+  var ageMs = updatedMs > 0 && !isNaN(updatedMs) ? Math.max(0, Date.now() - updatedMs) : 0;
+
+  // Abandoned pre-upload ONLY if n8n has NOT assigned an execution_id yet
+  var isAbandonedPreUpload =
+    !execId &&
+    (curStatus === "submitted" || curStatus === "processing") &&
+    (curStage === "upload_interrupted" ||
+      (curStatus === "submitted" && curStage === "preparing_image" && ageMs >= VISION_ABANDONED_PRE_UPLOAD_TTL_MS) ||
+      (curStage === "uploading_image" && ageMs >= VISION_ABANDONED_UPLOADING_TTL_MS));
+
+  var isStaleProcessing =
+    (curStatus === "submitted" || curStatus === "processing") &&
+    !isAbandonedPreUpload &&
+    ageMs >= VISION_ACTIVE_PROCESSING_LEASE_MS;
+
+  return {
+    curStatus: curStatus,
+    curStage: curStage,
+    executionId: execId,
+    ageMs: ageMs,
+    recoverableAbandonedClaim: isAbandonedPreUpload,
+    staleProcessing: isStaleProcessing
+  };
+}
+
+function handleClaimVisionJob(data) {
+  var auditId = String(data.audit_id || "").trim();
+  if (!auditId) {
+    return jsonResponse({ ok: false, error: "audit_id is required" }, 400);
+  }
+
+  var normalizedCat = normalizeAuditCategoryStrictForSheet(data.category);
+  if (normalizedCat === null) {
+    return jsonResponse({
+      ok: false,
+      error: "Unsupported category '" + String(data.category) + "'. Expected edible_oil, flour, or pasta."
+    }, 400);
+  }
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getOrInitVisionJobsSheet(ss);
+  var nowIso = new Date().toISOString();
+  var allowFailedRetry = Boolean(data.allow_failed_retry);
+  var allowStaleRecovery = data.allow_stale_claim_recovery !== false;
+
+  var existing = readVisionJobRowByAuditId(sheet, auditId);
+  if (existing) {
+    var rec = existing.record;
+    var meta = computeVisionJobLifecycleMeta(rec);
+    var curStatus = meta.curStatus;
+
+    if (curStatus === "completed") {
+      return jsonResponse({
+        ok: true,
+        allowed: false,
+        deduplicated: true,
+        audit_id: auditId,
+        status: "completed",
+        stage: rec.stage || "analysis_complete",
+        execution_id: String(rec.execution_id || ""),
+        claim_token: String(rec.claim_token || ""),
+        callback_id: String(rec.callback_id || ""),
+        drive_id: String(rec.drive_id || ""),
+        drive_url: sanitizeHttpsUrlForSheet(String(rec.drive_url || "")),
+        result: existing.parsedResult,
+        updated_at: rec.updated_at || nowIso
+      });
+    }
+
+    if (curStatus === "submitted" || curStatus === "processing") {
+      // ONLY pre-upload claims with NO execution_id can be reclaimed directly.
+      // Expired processing leases require explicit execution reconciliation first.
+      var canReclaimPreUpload = allowStaleRecovery && meta.recoverableAbandonedClaim;
+
+      if (!canReclaimPreUpload) {
+        return jsonResponse({
+          ok: true,
+          allowed: false,
+          deduplicated: true,
+          audit_id: auditId,
+          status: curStatus,
+          stage: rec.stage || (curStatus === "submitted" ? "preparing_image" : "ai_analysis_in_progress"),
+          execution_id: meta.executionId,
+          claim_token: String(rec.claim_token || ""),
+          drive_id: String(rec.drive_id || ""),
+          drive_url: sanitizeHttpsUrlForSheet(String(rec.drive_url || "")),
+          recoverable_abandoned_claim: meta.recoverableAbandonedClaim,
+          stale_processing: meta.staleProcessing,
+          requires_execution_reconciliation: meta.staleProcessing,
+          age_ms: meta.ageMs,
+          updated_at: rec.updated_at || nowIso
+        });
+      }
+
+      var reclaimedAttempt = (Number(rec.attempt_count) || 1) + 1;
+      var newClaimToken = generateVisionClaimToken(auditId, reclaimedAttempt);
+      var reclaimedObj = Object.assign({}, rec, {
+        status: "submitted",
+        stage: "preparing_image",
+        execution_id: "",
+        claim_token: newClaimToken,
+        callback_id: "",
+        error_message: "",
+        attempt_count: reclaimedAttempt,
+        updated_at: nowIso
+      });
+      var reclaimedRow = existing.headers.map(function(h) {
+        return reclaimedObj[h] !== undefined && reclaimedObj[h] !== null ? reclaimedObj[h] : "";
+      });
+      sheet.getRange(existing.rowNumber, 1, 1, existing.cols).setValues([reclaimedRow]);
+
+      return jsonResponse({
+        ok: true,
+        allowed: true,
+        deduplicated: false,
+        recovered_abandoned_claim: true,
+        audit_id: auditId,
+        status: "submitted",
+        stage: "preparing_image",
+        claim_token: newClaimToken,
+        attempt_count: reclaimedAttempt,
+        updated_at: nowIso
+      });
+    }
+
+    if (curStatus === "failed" && !allowFailedRetry) {
+      return jsonResponse({
+        ok: true,
+        allowed: false,
+        deduplicated: true,
+        audit_id: auditId,
+        status: "failed",
+        stage: "failed",
+        execution_id: String(rec.execution_id || ""),
+        error_message: String(rec.error_message || "Previous analysis attempt failed"),
+        updated_at: rec.updated_at || nowIso
+      });
+    }
+
+    // Re-claiming a confirmed failed job when explicit retry is requested
+    var nextAttempt = (Number(rec.attempt_count) || 1) + 1;
+    var retryClaimToken = generateVisionClaimToken(auditId, nextAttempt);
+    var updatedObj = Object.assign({}, rec, {
+      status: "submitted",
+      stage: "preparing_image",
+      execution_id: "",
+      claim_token: retryClaimToken,
+      callback_id: "",
+      error_message: "",
+      attempt_count: nextAttempt,
+      updated_at: nowIso
+    });
+    var updatedRow = existing.headers.map(function(h) {
+      return updatedObj[h] !== undefined && updatedObj[h] !== null ? updatedObj[h] : "";
+    });
+    sheet.getRange(existing.rowNumber, 1, 1, existing.cols).setValues([updatedRow]);
+
+    return jsonResponse({
+      ok: true,
+      allowed: true,
+      deduplicated: false,
+      audit_id: auditId,
+      status: "submitted",
+      stage: "preparing_image",
+      claim_token: retryClaimToken,
+      attempt_count: nextAttempt,
+      updated_at: nowIso
+    });
+  }
+
+  var initialClaimToken = generateVisionClaimToken(auditId, 1);
+  var cols = sheet.getLastColumn();
+  var headers = sheet.getRange(1, 1, 1, cols).getValues()[0];
+  var newRecord = {
+    audit_id: auditId,
+    visit_id: String(data.visit_id || ""),
+    outlet_id: String(data.outlet_id || ""),
+    category: normalizedCat,
+    bay_key: String(data.bay_key || ""),
+    rep_id: String(data.rep_id || ""),
+    rep_name: String(data.rep_name || ""),
+    status: "submitted",
+    stage: "preparing_image",
+    execution_id: "",
+    claim_token: initialClaimToken,
+    callback_id: "",
+    drive_id: "",
+    drive_url: "",
+    result_json: "",
+    error_message: "",
+    attempt_count: 1,
+    created_at: nowIso,
+    updated_at: nowIso
+  };
+  var rowValues = headers.map(function(h) {
+    return newRecord[h] !== undefined && newRecord[h] !== null ? newRecord[h] : "";
+  });
+  sheet.appendRow(rowValues);
+
+  return jsonResponse({
+    ok: true,
+    allowed: true,
+    deduplicated: false,
+    audit_id: auditId,
+    status: "submitted",
+    stage: "preparing_image",
+    claim_token: initialClaimToken,
+    attempt_count: 1,
+    created_at: nowIso,
+    updated_at: nowIso
+  });
+}
+
+function serializeVisionResult(resultObj) {
+  if (resultObj === undefined || resultObj === null) return "";
+  var cleaned = stripLargeBase64FromObj(resultObj, 0);
+  var serialized = JSON.stringify(cleaned);
+  // Google Sheets hard limit is 50,000 characters per cell. Drop optional debug metadata rather than truncating JSON!
+  if (serialized.length > 46000 && typeof cleaned === "object" && cleaned !== null) {
+    var compact = Object.assign({}, cleaned);
+    delete compact.meta;
+    delete compact.rawResponse;
+    serialized = JSON.stringify(compact);
+    if (serialized.length > 46000) {
+      delete compact.replyText;
+      serialized = JSON.stringify(compact);
+    }
+    if (serialized.length > 46000 && compact.boxes && compact.boxes.length) {
+      // Preserve counts, planRows, total_facings, drive_url cleanly even on extreme density shelves
+      compact.boxes_omitted_for_cell_limit = true;
+      compact.boxes_count = compact.boxes.length;
+      delete compact.boxes;
+      serialized = JSON.stringify(compact);
+    }
+  }
+  return serialized;
+}
+
+function handleUpdateVisionJob(data) {
+  var auditId = String(data.audit_id || "").trim();
+  if (!auditId) {
+    return jsonResponse({ ok: false, error: "audit_id is required" }, 400);
+  }
+
+  var normalizedCat = normalizeAuditCategoryStrictForSheet(data.category);
+  if (normalizedCat === null) {
+    return jsonResponse({
+      ok: false,
+      error: "Unsupported category '" + String(data.category) + "'. Expected edible_oil, flour, or pasta."
+    }, 400);
+  }
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getOrInitVisionJobsSheet(ss);
+  var nowIso = new Date().toISOString();
+  var existing = readVisionJobRowByAuditId(sheet, auditId);
+
+  var incomingStatus = String(data.status || "").trim().toLowerCase();
+  var validStatuses = { submitted: true, processing: true, completed: true, failed: true };
+  var nextStatus = validStatuses[incomingStatus] ? incomingStatus : (existing ? String(existing.record.status || "processing") : "processing");
+
+  var safeDriveUrl = sanitizeHttpsUrlForSheet(String(data.drive_url || ""));
+  var safeDriveId = String(data.drive_id || "").trim();
+  var incomingExecId = String(data.execution_id || "").trim();
+  var incomingClaimToken = String(data.claim_token || "").trim();
+
+  if (existing) {
+    var currentStatus = String(existing.record.status || "").toLowerCase();
+    var existingClaimToken = String(existing.record.claim_token || "").trim();
+
+    // Never regress an already completed job back to processing/submitted/failed
+    if (currentStatus === "completed" && nextStatus !== "completed") {
+      return jsonResponse({
+        ok: true,
+        deduplicated: true,
+        audit_id: auditId,
+        status: "completed",
+        stage: existing.record.stage || "analysis_complete",
+        execution_id: String(existing.record.execution_id || ""),
+        claim_token: existingClaimToken,
+        callback_id: String(existing.record.callback_id || ""),
+        drive_id: String(existing.record.drive_id || ""),
+        drive_url: sanitizeHttpsUrlForSheet(String(existing.record.drive_url || "")),
+        result: existing.parsedResult,
+        updated_at: existing.record.updated_at || nowIso
+      });
+    }
+
+    // Ownership guard: reject state overwrite if another claim_token owns this job
+    if (existingClaimToken && incomingClaimToken && existingClaimToken !== incomingClaimToken) {
+      return jsonResponse({
+        ok: true,
+        deduplicated: true,
+        reason: "stale_claim_owner",
+        audit_id: auditId,
+        status: currentStatus,
+        stage: String(existing.record.stage || ""),
+        execution_id: String(existing.record.execution_id || ""),
+        updated_at: String(existing.record.updated_at || nowIso)
+      });
+    }
+
+    var serializedResult =
+      data.result !== undefined && data.result !== null
+        ? serializeVisionResult(data.result)
+        : String(existing.record.result_json || "");
+
+    var merged = Object.assign({}, existing.record, {
+      status: nextStatus,
+      stage: String(data.stage || existing.record.stage || nextStatus),
+      execution_id: incomingExecId || String(existing.record.execution_id || ""),
+      claim_token: existingClaimToken || incomingClaimToken,
+      callback_id: data.callback_id ? String(data.callback_id) : String(existing.record.callback_id || ""),
+      drive_id: safeDriveId || existing.record.drive_id || "",
+      drive_url: safeDriveUrl || sanitizeHttpsUrlForSheet(String(existing.record.drive_url || "")),
+      result_json: serializedResult,
+      error_message: data.error_message !== undefined ? String(data.error_message || "") : String(existing.record.error_message || ""),
+      updated_at: nowIso
+    });
+    var updatedRow = existing.headers.map(function(h) {
+      return merged[h] !== undefined && merged[h] !== null ? merged[h] : "";
+    });
+    sheet.getRange(existing.rowNumber, 1, 1, existing.cols).setValues([updatedRow]);
+
+    return jsonResponse({
+      ok: true,
+      audit_id: auditId,
+      status: merged.status,
+      stage: merged.stage,
+      execution_id: merged.execution_id,
+      claim_token: merged.claim_token,
+      callback_id: merged.callback_id,
+      drive_id: merged.drive_id,
+      drive_url: merged.drive_url,
+      result: data.result ? stripLargeBase64FromObj(data.result, 0) : (existing.parsedResult || null),
+      updated_at: nowIso
+    });
+  }
+
+  var cols = sheet.getLastColumn();
+  var headers = sheet.getRange(1, 1, 1, cols).getValues()[0];
+  var created = {
+    audit_id: auditId,
+    visit_id: String(data.visit_id || ""),
+    outlet_id: String(data.outlet_id || ""),
+    category: normalizedCat,
+    bay_key: String(data.bay_key || ""),
+    rep_id: String(data.rep_id || ""),
+    rep_name: String(data.rep_name || ""),
+    status: nextStatus,
+    stage: String(data.stage || nextStatus),
+    execution_id: incomingExecId,
+    claim_token: incomingClaimToken || generateVisionClaimToken(auditId, 1),
+    callback_id: String(data.callback_id || ""),
+    drive_id: safeDriveId,
+    drive_url: safeDriveUrl,
+    result_json: serializeVisionResult(data.result),
+    error_message: String(data.error_message || ""),
+    attempt_count: 1,
+    created_at: nowIso,
+    updated_at: nowIso
+  };
+  var rowValues = headers.map(function(h) {
+    return created[h] !== undefined && created[h] !== null ? created[h] : "";
+  });
+  sheet.appendRow(rowValues);
+
+  return jsonResponse({
+    ok: true,
+    audit_id: auditId,
+    status: created.status,
+    stage: created.stage,
+    execution_id: created.execution_id,
+    claim_token: created.claim_token,
+    callback_id: created.callback_id,
+    drive_id: created.drive_id,
+    drive_url: created.drive_url,
+    result: data.result ? stripLargeBase64FromObj(data.result, 0) : null,
+    updated_at: nowIso
+  });
+}
+
+function handleReconcileVisionJob(data) {
+  var auditId = String(data.audit_id || "").trim();
+  if (!auditId) {
+    return jsonResponse({ ok: false, error: "audit_id is required" }, 400);
+  }
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getOrInitVisionJobsSheet(ss);
+  var existing = readVisionJobRowByAuditId(sheet, auditId);
+  var nowIso = new Date().toISOString();
+
+  if (!existing) {
+    return jsonResponse({ ok: true, found: false, audit_id: auditId });
+  }
+
+  var rec = existing.record;
+  var curStatus = String(rec.status || "").trim().toLowerCase();
+  var storedExecId = String(rec.execution_id || "").trim();
+  var incomingExecId = String(data.execution_id || "").trim();
+  var outcome = String(data.outcome || "").trim().toLowerCase();
+
+  // Never override an already completed job
+  if (curStatus === "completed") {
+    return jsonResponse({
+      ok: true,
+      audit_id: auditId,
+      status: "completed",
+      stage: rec.stage || "analysis_complete",
+      execution_id: storedExecId,
+      drive_id: String(rec.drive_id || ""),
+      drive_url: sanitizeHttpsUrlForSheet(String(rec.drive_url || "")),
+      result: existing.parsedResult,
+      updated_at: String(rec.updated_at || nowIso)
+    });
+  }
+
+  // Ensure reconciliation targets the actual owning execution
+  if (storedExecId && incomingExecId && storedExecId !== incomingExecId) {
+    return jsonResponse({
+      ok: true,
+      deduplicated: true,
+      reason: "stale_execution_owner",
+      audit_id: auditId,
+      status: curStatus,
+      execution_id: storedExecId,
+      updated_at: String(rec.updated_at || nowIso)
+    });
+  }
+
+  if (outcome === "still_running") {
+    var extended = Object.assign({}, rec, {
+      status: "processing",
+      stage: "ai_analysis_in_progress",
+      execution_id: storedExecId || incomingExecId,
+      updated_at: nowIso
+    });
+    var extRow = existing.headers.map(function(h) {
+      return extended[h] !== undefined && extended[h] !== null ? extended[h] : "";
+    });
+    sheet.getRange(existing.rowNumber, 1, 1, existing.cols).setValues([extRow]);
+    return jsonResponse({
+      ok: true,
+      reconciled: true,
+      execution_still_running: true,
+      audit_id: auditId,
+      status: "processing",
+      stage: "ai_analysis_in_progress",
+      execution_id: extended.execution_id,
+      updated_at: nowIso
+    });
+  }
+
+  if (outcome === "confirmed_failed") {
+    var failedObj = Object.assign({}, rec, {
+      status: "failed",
+      stage: "failed",
+      execution_id: storedExecId || incomingExecId,
+      error_message: String(data.error_message || "Confirmed n8n execution failure during reconciliation."),
+      updated_at: nowIso
+    });
+    var failedRow = existing.headers.map(function(h) {
+      return failedObj[h] !== undefined && failedObj[h] !== null ? failedObj[h] : "";
+    });
+    sheet.getRange(existing.rowNumber, 1, 1, existing.cols).setValues([failedRow]);
+    logSync(String(rec.visit_id || auditId), "reconcile_vision_job", "FAILED", "Reconciled dead execution " + failedObj.execution_id);
+    return jsonResponse({
+      ok: true,
+      reconciled: true,
+      confirmed_failed: true,
+      audit_id: auditId,
+      status: "failed",
+      stage: "failed",
+      execution_id: failedObj.execution_id,
+      error_message: failedObj.error_message,
+      updated_at: nowIso
+    });
+  }
+
+  return jsonResponse({
+    ok: true,
+    audit_id: auditId,
+    status: curStatus,
+    stage: String(rec.stage || ""),
+    execution_id: storedExecId,
+    updated_at: String(rec.updated_at || nowIso)
+  });
+}
+
+function handleCallbackVisionJob(data) {
+  var auditId = String(data.audit_id || "").trim();
+  if (!auditId) {
+    return jsonResponse({ ok: false, error: "audit_id is required" }, 400);
+  }
+
+  var callbackId = String(data.callback_id || "").trim();
+  var incomingExecId = String(data.execution_id || "").trim();
+  var incomingStatus = String(data.status || "completed").trim().toLowerCase() === "failed" ? "failed" : "completed";
+  var incomingStage = incomingStatus === "completed" ? "analysis_complete" : "failed";
+  var safeDriveUrl = sanitizeHttpsUrlForSheet(String(data.drive_url || ""));
+  var safeDriveId = String(data.drive_id || "").trim();
+  var nowIso = new Date().toISOString();
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getOrInitVisionJobsSheet(ss);
+  var existing = readVisionJobRowByAuditId(sheet, auditId);
+
+  if (existing) {
+    var rec = existing.record;
+    var currentStatus = String(rec.status || "").trim().toLowerCase();
+    var existingCallbackId = String(rec.callback_id || "").trim();
+    var existingExecId = String(rec.execution_id || "").trim();
+
+    // Execution ownership protection: reject callback from a superseded execution_id
+    if (existingExecId && incomingExecId && existingExecId !== incomingExecId) {
+      return jsonResponse({
+        ok: true,
+        deduplicated: true,
+        reason: "stale_execution_owner",
+        audit_id: auditId,
+        status: currentStatus,
+        stage: String(rec.stage || ""),
+        execution_id: existingExecId,
+        callback_id: existingCallbackId,
+        drive_id: String(rec.drive_id || ""),
+        drive_url: sanitizeHttpsUrlForSheet(String(rec.drive_url || "")),
+        result: existing.parsedResult,
+        error_message: String(rec.error_message || ""),
+        updated_at: String(rec.updated_at || nowIso)
+      });
+    }
+
+    // Strictly idempotent callback protection:
+    // 1) Never overwrite an already completed audit (protects Drive URL, counts, and Boxes from duplicate callbacks)
+    // 2) Reject/deduplicate exact duplicate callback_id delivery
+    // 3) Ignore duplicate failed callbacks once already failed
+    if (
+      currentStatus === "completed" ||
+      (callbackId && existingCallbackId && existingCallbackId === callbackId) ||
+      (currentStatus === "failed" && incomingStatus === "failed")
+    ) {
+      return jsonResponse({
+        ok: true,
+        deduplicated: true,
+        reason: currentStatus === "completed" ? "already_completed" : (callbackId && existingCallbackId === callbackId ? "duplicate_callback_id" : "already_failed"),
+        audit_id: auditId,
+        status: currentStatus,
+        stage: String(rec.stage || (currentStatus === "completed" ? "analysis_complete" : "failed")),
+        execution_id: existingExecId || incomingExecId,
+        callback_id: existingCallbackId || callbackId,
+        drive_id: String(rec.drive_id || ""),
+        drive_url: sanitizeHttpsUrlForSheet(String(rec.drive_url || "")),
+        result: existing.parsedResult,
+        error_message: String(rec.error_message || ""),
+        updated_at: String(rec.updated_at || nowIso)
+      });
+    }
+
+    var merged = Object.assign({}, rec, {
+      status: incomingStatus,
+      stage: incomingStage,
+      execution_id: existingExecId || incomingExecId,
+      callback_id: callbackId || existingCallbackId,
+      drive_id: safeDriveId || rec.drive_id || "",
+      drive_url: safeDriveUrl || sanitizeHttpsUrlForSheet(String(rec.drive_url || "")),
+      result_json: incomingStatus === "completed" ? serializeVisionResult(data.result) : String(rec.result_json || ""),
+      error_message: incomingStatus === "failed" ? String(data.error_message || "Vision AI processing failed") : "",
+      updated_at: nowIso
+    });
+    var updatedRow = existing.headers.map(function(h) {
+      return merged[h] !== undefined && merged[h] !== null ? merged[h] : "";
+    });
+    sheet.getRange(existing.rowNumber, 1, 1, existing.cols).setValues([updatedRow]);
+
+    logSync(String(rec.visit_id || auditId), "callback_vision_job", incomingStatus.toUpperCase(), "audit_id=" + auditId + (callbackId ? " cb=" + callbackId : ""));
+
+    return jsonResponse({
+      ok: true,
+      deduplicated: false,
+      audit_id: auditId,
+      status: merged.status,
+      stage: merged.stage,
+      execution_id: merged.execution_id,
+      callback_id: merged.callback_id,
+      drive_id: merged.drive_id,
+      drive_url: merged.drive_url,
+      result: data.result ? stripLargeBase64FromObj(data.result, 0) : null,
+      error_message: merged.error_message,
+      updated_at: nowIso
+    });
+  }
+
+  var cols = sheet.getLastColumn();
+  var headers = sheet.getRange(1, 1, 1, cols).getValues()[0];
+  var created = {
+    audit_id: auditId,
+    visit_id: String(data.visit_id || ""),
+    outlet_id: String(data.outlet_id || ""),
+    category: String(data.category || ""),
+    bay_key: String(data.bay_key || ""),
+    rep_id: String(data.rep_id || ""),
+    rep_name: String(data.rep_name || ""),
+    status: incomingStatus,
+    stage: incomingStage,
+    execution_id: incomingExecId,
+    claim_token: "",
+    callback_id: callbackId,
+    drive_id: safeDriveId,
+    drive_url: safeDriveUrl,
+    result_json: incomingStatus === "completed" ? serializeVisionResult(data.result) : "",
+    error_message: incomingStatus === "failed" ? String(data.error_message || "Vision AI processing failed") : "",
+    attempt_count: 1,
+    created_at: nowIso,
+    updated_at: nowIso
+  };
+  var rowValues = headers.map(function(h) {
+    return created[h] !== undefined && created[h] !== null ? created[h] : "";
+  });
+  sheet.appendRow(rowValues);
+  logSync(auditId, "callback_vision_job", incomingStatus.toUpperCase(), "created_from_callback audit_id=" + auditId);
+
+  return jsonResponse({
+    ok: true,
+    deduplicated: false,
+    audit_id: auditId,
+    status: created.status,
+    stage: created.stage,
+    execution_id: created.execution_id,
+    callback_id: created.callback_id,
+    drive_id: created.drive_id,
+    drive_url: created.drive_url,
+    result: data.result ? stripLargeBase64FromObj(data.result, 0) : null,
+    error_message: created.error_message,
+    updated_at: nowIso
+  });
+}
+
+function handleGetVisionJob(data) {
+  var auditId = String(data.audit_id || "").trim();
+  if (!auditId) {
+    return jsonResponse({ ok: false, error: "audit_id is required" }, 400);
+  }
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getOrInitVisionJobsSheet(ss);
+  var existing = readVisionJobRowByAuditId(sheet, auditId);
+  if (!existing) {
+    return jsonResponse({
+      ok: true,
+      found: false,
+      audit_id: auditId
+    });
+  }
+
+  var rec = existing.record;
+  var meta = computeVisionJobLifecycleMeta(rec);
+  return jsonResponse({
+    ok: true,
+    found: true,
+    audit_id: auditId,
+    visit_id: String(rec.visit_id || ""),
+    outlet_id: String(rec.outlet_id || ""),
+    category: String(rec.category || ""),
+    bay_key: String(rec.bay_key || ""),
+    status: String(rec.status || "processing"),
+    stage: String(rec.stage || "ai_analysis_in_progress"),
+    execution_id: meta.executionId,
+    claim_token: String(rec.claim_token || ""),
+    callback_id: String(rec.callback_id || ""),
+    drive_id: String(rec.drive_id || ""),
+    drive_url: sanitizeHttpsUrlForSheet(String(rec.drive_url || "")),
+    result: existing.parsedResult,
+    error_message: String(rec.error_message || ""),
+    attempt_count: Number(rec.attempt_count) || 1,
+    recoverable_abandoned_claim: meta.recoverableAbandonedClaim,
+    stale_processing: meta.staleProcessing,
+    requires_execution_reconciliation: meta.staleProcessing,
+    age_ms: meta.ageMs,
+    updated_at: String(rec.updated_at || "")
+  });
 }
 
 // ============================================================================

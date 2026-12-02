@@ -54,9 +54,23 @@ export interface BoundingBox {
   labelBackground?: string;
 }
 
+export type VisionJobStatus = 'submitted' | 'processing' | 'completed' | 'failed';
+
+export type VisionProcessingStage =
+  | 'preparing_image'
+  | 'uploading_image'
+  | 'upload_interrupted'
+  | 'ai_analysis_in_progress'
+  | 'processing_shelf_detections'
+  | 'finalizing_results'
+  | 'analysis_complete'
+  | 'interrupted'
+  | 'failed';
+
 export interface CategoryAuditRecord {
   outletId: string;
   visitId?: string;
+  auditId?: string;
   category: CategoryType;
   priceTagOk: boolean;
   posmShelfSticker: boolean;
@@ -76,6 +90,8 @@ export interface CategoryAuditRecord {
   photoDataUrl?: string;
   annotatedPhotoUrl?: string;
   annotatedImage?: string;
+  driveId?: string;
+  driveUrl?: string;
   timestamp: string;
   auditDurationSeconds: number;
   needsReview?: boolean;
@@ -96,6 +112,9 @@ export interface CategoryAuditRecord {
     retried?: boolean;
     endpoint?: string;
     annotatedImageUrl?: string;
+    auditId?: string;
+    driveId?: string;
+    driveUrl?: string;
   };
 }
 
@@ -107,6 +126,11 @@ export interface AisleSessionData {
   key: AisleKey;
   label: string;
   status: AisleStatus;
+  auditId?: string;
+  jobStatus?: VisionJobStatus;
+  processingStage?: VisionProcessingStage;
+  driveId?: string;
+  driveUrl?: string;
   capturedPhotoUrl?: string;
   capturedFileName?: string;
   annotatedPhotoUrl?: string;

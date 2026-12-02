@@ -3,7 +3,7 @@ import {
   uploadImageToGoogleDrive,
   appendRowToGoogleSheetDirect
 } from './googleAuthService';
-import { sendAuditToSheetWriteN8n } from './n8nService';
+import { sendAuditToSheetWriteN8n, validateHttpsDriveUrl } from './n8nService';
 import { PlanogramComplianceResult } from '../types';
 import { getDohaDateKey, getDohaTimeKey } from '../utils/dohaTime';
 import { resolveQuestionnairePhotoUrlsForPayload } from '../utils/photoStorage';
@@ -83,6 +83,8 @@ export interface AuditSheetRowPayload {
   posmShelfSticker: boolean;
   posmWobblers: boolean;
   needsReview: boolean;
+  driveId?: string;
+  driveUrl?: string;
   photoDataUrl?: string;
   photoUrl?: string;
   replyText?: string;
@@ -185,7 +187,9 @@ export async function sendAuditToAppsScriptProxy(
  * 2. Simultaneously forwards to backend Express proxy (/api/sheets/log) and Apps Script proxy.
  */
 export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload): Promise<AutoSaveResult> {
-  const photoUrl = auditData.photoDataUrl || auditData.photoUrl || '';
+  const rawPhotoCandidate = auditData.driveUrl || auditData.photoUrl || auditData.photoDataUrl || '';
+  let safeHttpsPhotoUrl = validateHttpsDriveUrl(rawPhotoCandidate);
+  let preservedDriveId = auditData.driveId || '';
   const timestampStr = auditData.timestamp || new Date().toLocaleString();
   const outletCode = auditData.outletCode || auditData.outletId || 'STORE';
   const brandBreakdownStr = auditData.counts
@@ -194,26 +198,31 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
         .join(' | ')
     : '';
 
-  let driveImageUrl = '';
+  let driveImageUrl = safeHttpsPhotoUrl;
   let directDriveSuccess = false;
   let directSheetsSuccess = false;
 
   const accessToken = getGoogleAccessToken();
 
-  // Try direct Google Drive API Upload + Google Sheets API Append if user is authenticated with Google Workspace
+  // Only upload directly if user has Workspace token AND no confirmed HTTPS Drive URL exists yet
   if (accessToken) {
     try {
-      if (photoUrl && photoUrl.startsWith('data:image')) {
+      if (!safeHttpsPhotoUrl && rawPhotoCandidate.startsWith('data:image')) {
         const fileName = `Audit_${outletCode}_${auditData.category.replace(/\s+/g, '_')}_${Date.now()}.png`;
         const uploadResult = await uploadImageToGoogleDrive(
           accessToken,
-          photoUrl,
+          rawPhotoCandidate,
           fileName,
           TARGET_DRIVE_FOLDER_ID
         );
-        driveImageUrl = uploadResult.webViewLink;
-        directDriveSuccess = true;
-        console.log('[GoogleWorkspaceSync] Direct Drive upload success:', uploadResult.webViewLink);
+        const uploadedSafe = validateHttpsDriveUrl(uploadResult.webViewLink);
+        if (uploadedSafe) {
+          driveImageUrl = uploadedSafe;
+          safeHttpsPhotoUrl = uploadedSafe;
+          preservedDriveId = uploadResult.fileId || preservedDriveId;
+          directDriveSuccess = true;
+          console.log('[GoogleWorkspaceSync] Direct Drive upload success:', uploadedSafe);
+        }
       }
 
       const rowValues = [
@@ -235,7 +244,7 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
         auditData.posmShelfSticker ? 'Yes' : 'No',
         auditData.posmWobblers ? 'Yes' : 'No',
         auditData.needsReview ? 'Yes' : 'No',
-        driveImageUrl || photoUrl || 'No Photo Link'
+        safeHttpsPhotoUrl || 'No Photo Link'
       ];
 
       await appendRowToGoogleSheetDirect(
@@ -251,12 +260,13 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
     }
   }
 
-  // 1. PRIMARY PERSISTENCE: Call n8n mt-sheet-write production webhook once
+  // 1. PRIMARY PERSISTENCE: Call n8n mt-sheet-write production webhook once with HTTPS-only URL
   let n8nResult = { success: false, message: '' };
   try {
     console.log('[autoSaveAuditToGoogleSheet] Triggering n8n mt-sheet-write webhook...');
     n8nResult = await sendAuditToSheetWriteN8n({
       auditId: auditData.auditId,
+      forceRetry: auditData.forceRetry,
       outletId: auditData.outletId,
       outletName: auditData.outletName,
       accountName: auditData.accountName || '',
@@ -280,7 +290,9 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
       posmWobblers: auditData.posmWobblers,
       needsReview: auditData.needsReview,
       timestamp: timestampStr,
-      photoUrl: driveImageUrl || photoUrl,
+      driveId: preservedDriveId,
+      driveUrl: safeHttpsPhotoUrl,
+      photoUrl: safeHttpsPhotoUrl,
       replyText: auditData.replyText || 'QFI Visit Audit Record'
     });
   } catch (n8nErr: any) {
@@ -291,6 +303,7 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
   const payload = {
     auditId: auditData.auditId,
     skipAppsScriptForward: auditData.skipAppsScriptForward ?? true,
+    forceRetry: Boolean(auditData.forceRetry),
     timestamp: timestampStr,
     outletId: auditData.outletId,
     outletName: auditData.outletName,
@@ -313,7 +326,10 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
     posmShelfSticker: auditData.posmShelfSticker,
     posmWobblers: auditData.posmWobblers,
     needsReview: auditData.needsReview,
-    photoDataUrl: driveImageUrl || photoUrl,
+    driveId: preservedDriveId,
+    driveUrl: safeHttpsPhotoUrl,
+    photoUrl: safeHttpsPhotoUrl,
+    photoDataUrl: safeHttpsPhotoUrl,
     replyText: auditData.replyText || 'QFI Visit Audit Record'
   };
 
@@ -345,7 +361,7 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
       latitude: payload.latitude,
       longitude: payload.longitude,
       locationSource: payload.locationSource,
-      photoDataUrl: payload.photoDataUrl
+      photoDataUrl: safeHttpsPhotoUrl
     }).catch(() => {});
   }
 
@@ -874,7 +890,9 @@ export async function syncFieldIntelToGoogleSheets(
         posm_sticker: auditRecord.posmShelfSticker ? 'Yes' : 'No',
         posm_wobbler: auditRecord.posmWobblers ? 'Yes' : 'No',
         needs_review: auditRecord.needsReview ? 'Yes' : 'No',
-        annotated_drive_photo_url: auditRecord.annotatedImage || auditRecord.photoUrl || '',
+        annotated_drive_photo_url: validateHttpsDriveUrl(
+          auditRecord.driveUrl || auditRecord.annotatedImage || auditRecord.photoUrl || ''
+        ),
         overall_score: compliance?.hasPlanogram ? compliance.overallScore : null,
         compliance_status: compliance?.hasPlanogram ? compliance.overallStatus : 'NO_PLANOGRAM',
         brand_wise_pct: compliance?.hasPlanogram ? compliance.brandWisePct : null,

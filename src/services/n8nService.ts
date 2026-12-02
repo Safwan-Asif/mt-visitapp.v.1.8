@@ -1,4 +1,4 @@
-import { CategoryType, BoundingBox } from '../types';
+import { CategoryType, BoundingBox, VisionJobStatus, VisionProcessingStage } from '../types';
 import { resolveCategoryKey } from '../constants';
 import { normalizeBrandAlias } from '../config/planogramConfig';
 import {
@@ -21,7 +21,7 @@ export function getN8nWebhookUrl(): string {
     const saved = localStorage.getItem(STORAGE_KEY_N8N_URL);
     if (saved && saved.trim()) return saved.trim();
   }
-  return (import.meta.env.VITE_N8N_WEBHOOK_URL as string) || N8N_DEFAULT_WEBHOOK_URL;
+  return (import.meta.env?.VITE_N8N_WEBHOOK_URL as string) || N8N_DEFAULT_WEBHOOK_URL;
 }
 
 export function setN8nWebhookUrl(url: string): void {
@@ -30,7 +30,365 @@ export function setN8nWebhookUrl(url: string): void {
   }
 }
 
+/**
+ * Validates that an image URL is a strict HTTPS URL (never Base64 data: or blob:).
+ * Returns cleaned HTTPS URL or empty string.
+ */
+export function validateHttpsDriveUrl(rawUrl?: string | null): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('data:') || lower.startsWith('blob:') || lower.startsWith('javascript:')) {
+    return '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Extracts Google Drive file ID and HTTPS URL from n8n payloads.
+ */
+export function extractDriveFileIdAndUrl(obj: any): { driveId?: string; driveUrl?: string } {
+  if (!obj || typeof obj !== 'object') return {};
+  const scopes = [obj, obj.rawNormalized, obj.meta].filter(
+    (s) => s && typeof s === 'object'
+  );
+
+  let driveId: string | undefined;
+  let driveUrl: string | undefined;
+
+  const idKeys = [
+    'drive_id',
+    'driveId',
+    'drive_file_id',
+    'driveFileId',
+    'file_id',
+    'fileId',
+    'annotated_file_id',
+    'annotatedFileId'
+  ];
+  const urlKeys = [
+    'drive_url',
+    'driveUrl',
+    'annotated_drive_url',
+    'annotatedDriveUrl',
+    'annotated_drive_photo_url',
+    'annotatedDrivePhotoUrl',
+    'drive_photo_url',
+    'drivePhotoUrl',
+    'drive_image_url',
+    'driveImageUrl',
+    'webViewLink',
+    'webContentLink',
+    'alternateLink',
+    'annotated_image',
+    'annotatedImage',
+    'annotated_image_url',
+    'annotatedImageUrl',
+    'annotatedImageUrl',
+    'photo_url',
+    'photoUrl'
+  ];
+
+  for (const scope of scopes) {
+    if (!driveId) {
+      for (const k of idKeys) {
+        const val = scope[k];
+        if (typeof val === 'string' && /^[a-zA-Z0-9_-]{10,120}$/.test(val.trim())) {
+          driveId = val.trim();
+          break;
+        }
+      }
+    }
+    if (!driveUrl) {
+      for (const k of urlKeys) {
+        const safe = validateHttpsDriveUrl(scope[k]);
+        if (safe) {
+          driveUrl = safe;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!driveUrl) {
+    const scanned = findGoogleDriveUrlInObject(obj);
+    if (scanned) {
+      const safe = validateHttpsDriveUrl(scanned.replace(/^http:\/\//i, 'https://'));
+      if (safe) driveUrl = safe;
+    }
+  }
+
+  if (driveUrl && !driveId) {
+    try {
+      const parsed = new URL(driveUrl);
+      const mFile = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+      const mShort = parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]+)/);
+      const qId = parsed.searchParams.get('id');
+      const candidate = (mFile?.[1] || mShort?.[1]?.split('=')[0] || qId || '').trim();
+      if (/^[a-zA-Z0-9_-]{10,120}$/.test(candidate)) {
+        driveId = candidate;
+      }
+    } catch {
+      // Ignore malformed URL
+    }
+  }
+
+  if (driveId && !driveUrl) {
+    driveUrl = `https://drive.google.com/file/d/${driveId}/view`;
+  }
+
+  return { driveId, driveUrl };
+}
+
+/**
+ * Generates a clean, URL-safe unique audit submission ID per confirmed capture.
+ */
+export function generateAuditSubmissionId(params: {
+  visitId: string;
+  outletId: string;
+  category: string;
+  bayKey: string;
+  captureNonce?: string;
+}): string {
+  const clean = (s: string) =>
+    String(s || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40);
+  const nonce =
+    params.captureNonce ||
+    `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  return `aud_${clean(params.visitId)}_${clean(params.outletId)}_${clean(params.category)}_${clean(params.bayKey)}_${clean(nonce)}`.slice(
+    0,
+    150
+  );
+}
+
+/**
+ * Strictly normalizes product categories to canonical n8n routing values.
+ * Returns null for unknown/empty categories rather than silently defaulting to Edible Oil.
+ */
+export function normalizeAuditCategoryKey(
+  rawCategory?: string | null
+): 'edible_oil' | 'flour' | 'pasta' | null {
+  if (!rawCategory || typeof rawCategory !== 'string') return null;
+  const cleaned = rawCategory.trim().toLowerCase().replace(/[\s_-]+/g, '_');
+  if (!cleaned) return null;
+  if (cleaned === 'edible_oil' || cleaned === 'oil') return 'edible_oil';
+  if (cleaned === 'flour') return 'flour';
+  if (cleaned === 'pasta') return 'pasta';
+  return null;
+}
+
+export interface VisionJobClaimResponse {
+  ok: boolean;
+  allowed: boolean;
+  deduplicated?: boolean;
+  networkError?: boolean;
+  persistentStoreUnavailable?: boolean;
+  recoveredAbandonedClaim?: boolean;
+  recoverableAbandonedClaim?: boolean;
+  staleProcessing?: boolean;
+  executionStillRunning?: boolean;
+  requiresExecutionReconciliation?: boolean;
+  ageMs?: number;
+  audit_id: string;
+  status?: VisionJobStatus;
+  stage?: VisionProcessingStage | string;
+  execution_id?: string;
+  claim_token?: string;
+  drive_id?: string;
+  drive_url?: string;
+  result?: any;
+  error_message?: string;
+  updated_at?: string;
+}
+
+export async function claimAuditVisionJob(params: {
+  auditId: string;
+  visitId?: string;
+  outletId?: string;
+  category?: string;
+  bayKey?: string;
+  allowFailedRetry?: boolean;
+  allowStaleClaimRecovery?: boolean;
+}): Promise<VisionJobClaimResponse> {
+  try {
+    const res = await apiFetch('/api/audits/jobs/claim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        audit_id: params.auditId,
+        visit_id: params.visitId || '',
+        outlet_id: params.outletId || '',
+        category: params.category || '',
+        bay_key: params.bayKey || '',
+        allow_failed_retry: Boolean(params.allowFailedRetry),
+        allow_stale_claim_recovery: params.allowStaleClaimRecovery !== false
+      })
+    });
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      const storeUnavailable =
+        res.status === 503 && Boolean(errBody?.persistent_store_unavailable);
+      return {
+        ok: false,
+        allowed: false,
+        persistentStoreUnavailable: storeUnavailable,
+        networkError: !storeUnavailable && (res.status >= 500 || res.status === 0),
+        audit_id: params.auditId,
+        error_message: errBody?.error || `Job claim rejected (HTTP ${res.status})`
+      };
+    }
+
+    const data = await res.json();
+    return {
+      ok: Boolean(data?.ok ?? true),
+      allowed: Boolean(data?.allowed),
+      deduplicated: Boolean(data?.deduplicated),
+      recoveredAbandonedClaim: Boolean(data?.recovered_abandoned_claim),
+      recoverableAbandonedClaim: Boolean(data?.recoverable_abandoned_claim),
+      staleProcessing: Boolean(data?.stale_processing),
+      executionStillRunning: Boolean(data?.execution_still_running),
+      requiresExecutionReconciliation: Boolean(data?.requires_execution_reconciliation),
+      ageMs: Number(data?.age_ms) || 0,
+      audit_id: data?.audit_id || params.auditId,
+      status: data?.status,
+      stage: data?.stage,
+      execution_id: data?.execution_id || '',
+      claim_token: data?.claim_token || '',
+      drive_id: data?.drive_id || '',
+      drive_url: validateHttpsDriveUrl(data?.drive_url || ''),
+      result: data?.result || null,
+      error_message: data?.error_message || '',
+      updated_at: data?.updated_at || ''
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      allowed: false,
+      networkError: true,
+      audit_id: params.auditId,
+      error_message: err?.message || 'Network unavailable while claiming audit lock'
+    };
+  }
+}
+
+export async function updateAuditVisionJobState(params: {
+  auditId: string;
+  visitId?: string;
+  outletId?: string;
+  category?: string;
+  bayKey?: string;
+  status: VisionJobStatus;
+  stage: VisionProcessingStage;
+  executionId?: string;
+  claimToken?: string;
+  driveId?: string;
+  driveUrl?: string;
+  result?: any;
+  errorMessage?: string;
+}): Promise<void> {
+  try {
+    await apiFetch('/api/audits/jobs/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        audit_id: params.auditId,
+        visit_id: params.visitId || '',
+        outlet_id: params.outletId || '',
+        category: params.category || '',
+        bay_key: params.bayKey || '',
+        status: params.status,
+        stage: params.stage,
+        execution_id: params.executionId || '',
+        claim_token: params.claimToken || '',
+        drive_id: params.driveId || '',
+        drive_url: validateHttpsDriveUrl(params.driveUrl || ''),
+        result: params.result || null,
+        error_message: params.errorMessage || ''
+      })
+    });
+  } catch {
+    // Non-fatal state update failure
+  }
+}
+
+export async function fetchAuditVisionJobStatus(auditId: string): Promise<{
+  ok: boolean;
+  found: boolean;
+  networkError?: boolean;
+  persistentStoreUnavailable?: boolean;
+  recoverable_abandoned_claim?: boolean;
+  stale_processing?: boolean;
+  requires_execution_reconciliation?: boolean;
+  age_ms?: number;
+  audit_id: string;
+  status?: VisionJobStatus;
+  stage?: VisionProcessingStage;
+  execution_id?: string;
+  drive_id?: string;
+  drive_url?: string;
+  result?: any;
+  error_message?: string;
+  updated_at?: string;
+}> {
+  try {
+    const res = await apiFetch(`/api/audits/jobs/${encodeURIComponent(auditId)}`, {
+      method: 'GET'
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      const storeUnavailable =
+        res.status === 503 && Boolean(errBody?.persistent_store_unavailable);
+      return {
+        ok: false,
+        found: false,
+        persistentStoreUnavailable: storeUnavailable,
+        networkError: !storeUnavailable && res.status >= 500,
+        audit_id: auditId,
+        error_message: errBody?.error || undefined
+      };
+    }
+    const data = await res.json();
+    return {
+      ok: Boolean(data?.ok),
+      found: Boolean(data?.found),
+      recoverable_abandoned_claim: Boolean(data?.recoverable_abandoned_claim),
+      stale_processing: Boolean(data?.stale_processing),
+      requires_execution_reconciliation: Boolean(data?.requires_execution_reconciliation),
+      age_ms: Number(data?.age_ms) || 0,
+      audit_id: data?.audit_id || auditId,
+      status: data?.status,
+      stage: data?.stage,
+      execution_id: data?.execution_id || '',
+      drive_id: data?.drive_id || '',
+      drive_url: validateHttpsDriveUrl(data?.drive_url || ''),
+      result: data?.result || null,
+      error_message: data?.error_message || '',
+      updated_at: data?.updated_at || ''
+    };
+  } catch {
+    return {
+      ok: false,
+      found: false,
+      networkError: true,
+      audit_id: auditId
+    };
+  }
+}
+
 export interface N8nPayloadMetadata {
+  auditId?: string;
   outletId: string;
   outletName: string;
   accountName?: string;
@@ -66,8 +424,28 @@ export interface N8nPayloadMetadata {
   };
 }
 
+export interface SendAuditToN8nOptions {
+  auditId?: string;
+  visitId?: string;
+  bayKey?: string;
+  allowFailedRetry?: boolean;
+  pollIntervalMs?: number;
+  maxAsyncWaitMs?: number;
+  onStageChange?: (stage: VisionProcessingStage) => void;
+}
+
 export interface N8nTransmissionResult {
   success: boolean;
+  auditId?: string;
+  jobStatus?: VisionJobStatus;
+  processingStage?: VisionProcessingStage;
+  deduplicated?: boolean;
+  deduplicatedInProgress?: boolean;
+  isNetworkInterrupted?: boolean;
+  recoverableAbandonedClaim?: boolean;
+  persistentStoreUnavailable?: boolean;
+  driveId?: string;
+  driveUrl?: string;
   source: 'n8n_remote' | 'simulated_fallback';
   statusCode?: number;
   message: string;
@@ -99,6 +477,12 @@ export interface N8nTransmissionResult {
     fileSizeKb: number;
     fileName: string;
     mimeType: string;
+    attachmentField?: string;
+    attachmentCount?: number;
+    base64FieldCount?: number;
+    originalBytes?: number;
+    compressedBytes?: number;
+    sentDimensions?: { width: number; height: number };
   };
 }
 
@@ -213,7 +597,10 @@ export interface NormalizedN8nAuditResult {
     [brand: string]: number;
   };
   annotated_image?: string;
+  drive_id?: string;
+  drive_url?: string;
   boxes?: any[];
+  dimensions?: { width: number; height: number };
   planRows?: Array<{ row: number; faces: Record<string, number> }>;
   rows_found?: number;
   unmapped_brands?: string[];
@@ -649,12 +1036,39 @@ export function normalizeN8nResponse(rawInput: any, category?: CategoryType): No
       ? sanitizeExternalImageUrl(annotatedImage, true) || undefined
       : annotatedImage;
 
+  const { driveId, driveUrl } = extractDriveFileIdAndUrl({
+    ...target,
+    annotated_image: safeAnnotatedImage || annotatedImage
+  });
+
+  const explicitWidth = Number(
+    target.imagemediametadata?.width ||
+      target.imageMediaMetadata?.width ||
+      target.image?.width ||
+      target.meta?.width ||
+      target.dimensions?.width ||
+      0
+  );
+  const explicitHeight = Number(
+    target.imagemediametadata?.height ||
+      target.imageMediaMetadata?.height ||
+      target.image?.height ||
+      target.meta?.height ||
+      target.dimensions?.height ||
+      0
+  );
+
   const result: NormalizedN8nAuditResult = {
     success: explicitSuccess && !errorMessage,
     total_facings: totalFacings,
     counts: (Object.keys(normalizedCategoryCounts).length > 0 ? normalizedCategoryCounts : resolvedCounts) as any,
-    annotated_image: safeAnnotatedImage,
+    annotated_image: safeAnnotatedImage || driveUrl,
+    drive_id: driveId,
+    drive_url: driveUrl,
     boxes: Array.isArray(target.boxes) ? target.boxes : undefined,
+    ...(explicitWidth > 0 && explicitHeight > 0
+      ? { dimensions: { width: explicitWidth, height: explicitHeight } }
+      : {}),
     planRows: rawPlanRows,
     rows_found: rowsFound,
     unmapped_brands: unmappedBrands.length > 0 ? unmappedBrands : undefined,
@@ -664,12 +1078,12 @@ export function normalizeN8nResponse(rawInput: any, category?: CategoryType): No
     ...(errorMessage ? { error: sanitizeExternalText(errorMessage, 500) } : {})
   };
 
-  // Requirement 7: Temporary development logging
   console.log('[n8n Dev Diagnostics] Normalized Response:', {
     keys: Object.keys(result),
     total_facings: result.total_facings,
     counts: result.counts,
-    annotated_image_starts_with_data_image: typeof result.annotated_image === 'string' && result.annotated_image.startsWith('data:image/'),
+    drive_id: result.drive_id,
+    drive_url: result.drive_url,
     needs_review: result.needs_review
   });
 
@@ -811,10 +1225,20 @@ export function normalizeN8nBoxes(
   }
 
   const isPixelMode = maxBoxX > 100 || maxBoxY > 100;
-  // CV models in n8n (YOLO/Roboflow/OpenCV) normalize coordinates relative to their inference resolution (e.g. ~835x800)
-  // We derive the inference frame from the detection extents so the boxes fit the shelf exactly
-  const spaceWidth = isPixelMode ? Math.max(maxBoxX + 8, 835) : 100;
-  const spaceHeight = isPixelMode ? Math.max(maxBoxY + 8, 785) : 100;
+  // Respect actual transmitted inference dimensions (e.g. 1920x1080 compressed frame) when valid;
+  // fall back to detection extents if caller did not supply explicit frame dimensions.
+  const hasValidRef =
+    Number.isFinite(refWidth) && Number.isFinite(refHeight) && refWidth > 100 && refHeight > 100;
+  const spaceWidth = isPixelMode
+    ? hasValidRef && maxBoxX <= refWidth * 1.05
+      ? refWidth
+      : Math.max(maxBoxX + 8, hasValidRef ? refWidth : 835)
+    : 100;
+  const spaceHeight = isPixelMode
+    ? hasValidRef && maxBoxY <= refHeight * 1.05
+      ? refHeight
+      : Math.max(maxBoxY + 8, hasValidRef ? refHeight : 785)
+    : 100;
 
   return rawBoxes.map((box, index) => {
     const id = box.id || `box-${index + 1}`;
@@ -879,22 +1303,29 @@ export function normalizeN8nBoxes(
  * as Multipart Form-Data to the n8n webhook.
  * Automatically falls back to simulated AI if the n8n endpoint times out or fails.
  */
-/**
- * Ensures any photo input (File, Blob, base64 data URL, or remote URL) is converted
- * into a lightweight, high-quality JPEG Blob (<400KB) and Base64 strings for n8n transmission.
- */
 export async function prepareN8nImagePayload(
   photoSource: string | Blob | File
-): Promise<{ jpegBlob: Blob; base64DataUrl: string; rawBase64: string; fileName: string }> {
+): Promise<{
+  jpegBlob: Blob;
+  base64DataUrl: string;
+  rawBase64: string;
+  fileName: string;
+  originalBytes: number;
+  compressedBytes: number;
+  sentWidth?: number;
+  sentHeight?: number;
+}> {
   let base64DataUrl = '';
   let fileName = `shelf_capture_${Date.now()}.jpg`;
+  let originalBytes = 0;
 
   if (photoSource instanceof File && photoSource.name) {
     fileName = photoSource.name;
   }
 
-  // 1. Convert input to data URL string first
+  // 1. Read input as Blob / DataURL to determine original byte footprint
   if (photoSource instanceof Blob) {
+    originalBytes = photoSource.size;
     try {
       base64DataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -907,13 +1338,17 @@ export async function prepareN8nImagePayload(
     }
   } else if (typeof photoSource === 'string') {
     base64DataUrl = photoSource;
+    if (photoSource.startsWith('data:')) {
+      const b64 = photoSource.split(',')[1] || '';
+      originalBytes = Math.round((b64.length * 3) / 4);
+    }
   }
 
   if (!base64DataUrl || !base64DataUrl.startsWith('data:')) {
-    // If remote URL or object URL, fetch and convert to data URL
     try {
       const res = await fetch(photoSource as string);
       const blob = await res.blob();
+      originalBytes = blob.size || originalBytes;
       base64DataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onloadend = () => resolve(reader.result as string);
@@ -921,17 +1356,25 @@ export async function prepareN8nImagePayload(
         reader.readAsDataURL(blob);
       });
     } catch {
-      base64DataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+      base64DataUrl =
+        'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
     }
   }
 
-  // 2. Compress/downscale high-res mobile camera photos to max 1920x1920 at 0.85 quality
+  // 2. High-detail compression profile: max 1920px dimension, JPEG at 85% quality
   let optimizedDataUrl = base64DataUrl;
   let jpegBlob: Blob | null = null;
+  let sentWidth: number | undefined;
+  let sentHeight: number | undefined;
 
-  if (typeof window !== 'undefined' && base64DataUrl.startsWith('data:image/')) {
+  if (typeof window !== 'undefined' && typeof Image !== 'undefined' && base64DataUrl.startsWith('data:image/')) {
     try {
-      optimizedDataUrl = await new Promise<string>((resolve) => {
+      const compressed = await new Promise<{
+        dataUrl: string;
+        blob: Blob | null;
+        width?: number;
+        height?: number;
+      }>((resolve) => {
         const img = new Image();
         img.onload = () => {
           const MAX_DIM = 1920;
@@ -950,87 +1393,97 @@ export async function prepareN8nImagePayload(
           canvas.width = w;
           canvas.height = h;
           const ctx = canvas.getContext('2d');
-          if (!ctx) return resolve(base64DataUrl);
+          if (!ctx) return resolve({ dataUrl: base64DataUrl, blob: null });
           ctx.drawImage(img, 0, 0, w, h);
-          resolve(canvas.toDataURL('image/jpeg', 0.85));
+          const outDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+          if (typeof canvas.toBlob === 'function') {
+            canvas.toBlob(
+              (b) => resolve({ dataUrl: outDataUrl, blob: b, width: w, height: h }),
+              'image/jpeg',
+              0.85
+            );
+          } else {
+            resolve({ dataUrl: outDataUrl, blob: null, width: w, height: h });
+          }
         };
-        img.onerror = () => resolve(base64DataUrl);
+        img.onerror = () => resolve({ dataUrl: base64DataUrl, blob: null });
         img.src = base64DataUrl;
       });
+      optimizedDataUrl = compressed.dataUrl;
+      jpegBlob = compressed.blob;
+      sentWidth = compressed.width;
+      sentHeight = compressed.height;
     } catch {
       optimizedDataUrl = base64DataUrl;
     }
   }
 
-  // 3. Extract raw base64 string and create Blob
   const rawBase64 = optimizedDataUrl.split(',')[1] || optimizedDataUrl;
-  try {
-    const res = await fetch(optimizedDataUrl);
-    jpegBlob = await res.blob();
-  } catch {
+  if (!jpegBlob) {
     try {
-      const byteCharacters = atob(rawBase64);
-      const byteNumbers = new Array(byteCharacters.length);
-      for (let i = 0; i < byteCharacters.length; i++) {
-        byteNumbers[i] = byteCharacters.charCodeAt(i);
-      }
-      const byteArray = new Uint8Array(byteNumbers);
-      jpegBlob = new Blob([byteArray], { type: 'image/jpeg' });
+      const res = await fetch(optimizedDataUrl);
+      jpegBlob = await res.blob();
     } catch {
-      jpegBlob = new Blob(['simulated-binary-jpeg-data'], { type: 'image/jpeg' });
+      try {
+        const byteCharacters = atob(rawBase64);
+        const byteNumbers = new Array(byteCharacters.length);
+        for (let i = 0; i < byteCharacters.length; i++) {
+          byteNumbers[i] = byteCharacters.charCodeAt(i);
+        }
+        jpegBlob = new Blob([new Uint8Array(byteNumbers)], { type: 'image/jpeg' });
+      } catch {
+        jpegBlob = new Blob(['simulated-binary-jpeg-data'], { type: 'image/jpeg' });
+      }
     }
   }
 
+  const finalBlob = jpegBlob || new Blob(['simulated-binary-jpeg-data'], { type: 'image/jpeg' });
   return {
-    jpegBlob: jpegBlob || new Blob(['simulated-binary-jpeg-data'], { type: 'image/jpeg' }),
+    jpegBlob: finalBlob,
     base64DataUrl: optimizedDataUrl,
     rawBase64,
-    fileName
+    fileName: fileName.replace(/\.(png|webp|heic|heif)$/i, '.jpg'),
+    originalBytes: originalBytes || finalBlob.size,
+    compressedBytes: finalBlob.size,
+    sentWidth,
+    sentHeight
   };
 }
 
+// Client-side single-flight deduplication guard keyed by auditId
+const activeAuditSubmissions = new Map<string, Promise<N8nTransmissionResult>>();
+const completedAuditResultsCache = new Map<string, N8nTransmissionResult>();
+
 /**
- * Transmits audit image (either Blob/File from native camera/gallery or URL) and compliance metadata
- * as Multipart Form-Data (or JSON fallback) to the n8n webhook.
- * Automatically attempts test webhook (/webhook-test/) if production (/webhook/) returns 404 or inactive.
- * Automatically falls back to simulated AI if the n8n endpoint times out or fails.
+ * Builds the canonical single-attachment multipart FormData payload for mt-visit-audit.
+ * Strictly attaches ONLY ONE binary image field named `photo` and ZERO Base64 duplicates.
  */
-export async function sendAuditToN8n(
-  photoSource: string | Blob | File,
-  metadata: N8nPayloadMetadata,
-  timeoutMs: number = 90000, // 90s timeout for multi-model CV pipeline execution
-  imageDimensions?: { width: number; height: number }
-): Promise<N8nTransmissionResult> {
-  const startTime = performance.now();
-  const primaryEndpoint = getN8nWebhookUrl();
-  const testEndpoint = primaryEndpoint.includes('/webhook/') 
-    ? primaryEndpoint.replace('/webhook/', '/webhook-test/') 
-    : primaryEndpoint;
-
-  // Prepare downscaled JPEG Blob and Base64 strings for guaranteed transmission
-  const { jpegBlob, base64DataUrl, rawBase64, fileName } = await prepareN8nImagePayload(photoSource);
-
-  // Construct Multipart Form-Data with binary file under all n8n binary keys ('photo', 'data', 'file', 'image') and Base64 strings
+export function buildAuditMultipartFormData(params: {
+  auditId: string;
+  jpegBlob: Blob;
+  fileName: string;
+  metadata: N8nPayloadMetadata;
+}): FormData {
+  const { auditId, jpegBlob, fileName, metadata } = params;
+  const normalizedCatKey = normalizeAuditCategoryKey(metadata.category);
+  if (!normalizedCatKey) {
+    throw new Error(
+      `Unsupported product category "${metadata.category}". Expected edible_oil, flour, or pasta.`
+    );
+  }
   const formData = new FormData();
+
+  // Single canonical binary image attachment (no data/file/image clones, no base64 duplicates)
   formData.append('photo', jpegBlob, fileName);
-  formData.append('data', jpegBlob, fileName);
-  formData.append('file', jpegBlob, fileName);
-  formData.append('image', jpegBlob, fileName);
 
-  formData.append('photo_data_url', base64DataUrl);
-  formData.append('photo_url', base64DataUrl);
-  formData.append('photoDataUrl', base64DataUrl);
-  formData.append('ImageURL', base64DataUrl);
-  formData.append('image_url', base64DataUrl);
-  formData.append('image_base64', rawBase64);
-  formData.append('photo_base64', rawBase64);
-  formData.append('base64', rawBase64);
-
+  // Idempotency key & audit metadata (never transmit client-controlled callback URLs)
+  formData.append('audit_id', auditId);
   formData.append('outlet_id', metadata.outletId);
   formData.append('outlet_name', metadata.outletName);
   formData.append('account_name', metadata.accountName || metadata.outletName.split(' - ')[0] || metadata.outletName);
   formData.append('outlet_code', metadata.outletCode || metadata.outletId);
-  formData.append('category', metadata.category);
+  formData.append('category', normalizedCatKey);
+  formData.append('category_label', metadata.category);
   formData.append('rep_name', metadata.repName);
   formData.append('rep_id', metadata.repId);
   formData.append('total_facings', String(metadata.totalFacings ?? 0));
@@ -1070,96 +1523,879 @@ export async function sendAuditToN8n(
     formData.append('seam_confidence', metadata.seam.confidence);
     formData.append('seam_method', metadata.seam.method);
   }
+  return formData;
+}
 
-  const payloadSummary = {
-    endpoint: primaryEndpoint,
-    fields: {
-      outlet_id: metadata.outletId,
-      outlet_name: metadata.outletName,
-      account_name: metadata.accountName || metadata.outletName,
-      category: metadata.category,
-      rep_name: metadata.repName,
-      rep_id: metadata.repId,
-      total_facings: metadata.totalFacings ?? 0,
-      counts: metadata.counts ? Object.keys(metadata.counts).length : 0,
-      latitude: metadata.latitude ?? 25.2854,
-      longitude: metadata.longitude ?? 51.5310,
-      price_tag_ok: metadata.priceTagOk,
-      posm_shelf_sticker: metadata.posmShelfSticker,
-      posm_wobblers: metadata.posmWobblers,
-      timestamp: metadata.timestamp,
-      app_url: 'https://mt-app-v-sf1.vercel.app/'
-    },
-    fileSizeKb: Math.round(jpegBlob.size / 1024) || 285,
-    fileName,
-    mimeType: jpegBlob.type || 'image/jpeg'
-  };
+interface SinglePostOutcome {
+  ok: boolean;
+  status: number;
+  contentType: string;
+  text: string;
+  blob?: Blob;
+  interrupted: boolean;
+  uploadCompleted: boolean;
+  networkErrorMessage?: string;
+}
 
-  // Helper to process response
-  const processFetchResponse = async (response: Response, targetEndpoint: string): Promise<N8nTransmissionResult> => {
-    const latencyMs = Math.round(performance.now() - startTime);
-    const contentType = response.headers.get('content-type') || '';
-    const catKey = resolveCategoryKey(metadata.category);
+async function postMultipartOnce(
+  endpoint: string,
+  formData: FormData,
+  timeoutMs: number,
+  onUploadComplete?: () => void
+): Promise<SinglePostOutcome> {
+  if (typeof XMLHttpRequest !== 'undefined') {
+    return await new Promise<SinglePostOutcome>((resolve) => {
+      const xhr = new XMLHttpRequest();
+      let settled = false;
+      let uploadCompleted = false;
+      const done = (outcome: SinglePostOutcome) => {
+        if (settled) return;
+        settled = true;
+        resolve(outcome);
+      };
 
-    // Direct binary image response support
+      xhr.open('POST', endpoint, true);
+      xhr.timeout = timeoutMs;
+      xhr.responseType = 'arraybuffer';
+
+      if (xhr.upload) {
+        xhr.upload.onload = () => {
+          uploadCompleted = true;
+          onUploadComplete?.();
+        };
+      }
+
+      xhr.onload = () => {
+        uploadCompleted = true;
+        const contentType = xhr.getResponseHeader('content-type') || '';
+        const status = xhr.status || 0;
+        const buf = xhr.response instanceof ArrayBuffer ? xhr.response : new ArrayBuffer(0);
+
+        if (status === 502 || status === 504) {
+          done({
+            ok: false,
+            status,
+            contentType,
+            text: '',
+            interrupted: true,
+            uploadCompleted,
+            networkErrorMessage: `Gateway interrupted (HTTP ${status}) — Vision AI may still be running.`
+          });
+          return;
+        }
+
+        if (contentType.includes('image/') || contentType.includes('application/octet-stream')) {
+          done({
+            ok: status >= 200 && status < 300,
+            status,
+            contentType,
+            text: '',
+            blob: new Blob([buf], { type: contentType || 'image/jpeg' }),
+            interrupted: false,
+            uploadCompleted
+          });
+          return;
+        }
+
+        let text = '';
+        try {
+          text = new TextDecoder('utf-8').decode(buf);
+        } catch {
+          text = '';
+        }
+
+        done({
+          ok: status >= 200 && status < 300,
+          status,
+          contentType,
+          text,
+          interrupted: false,
+          uploadCompleted
+        });
+      };
+
+      xhr.ontimeout = () => {
+        done({
+          ok: false,
+          status: 0,
+          contentType: '',
+          text: '',
+          interrupted: true,
+          uploadCompleted,
+          networkErrorMessage: uploadCompleted
+            ? 'Request timed out while waiting for Vision AI response.'
+            : 'Upload timed out before reaching Vision AI.'
+        });
+      };
+
+      xhr.onerror = () => {
+        done({
+          ok: false,
+          status: 0,
+          contentType: '',
+          text: '',
+          interrupted: true,
+          uploadCompleted,
+          networkErrorMessage: uploadCompleted
+            ? 'Network disconnected while awaiting Vision AI response.'
+            : 'Upload disconnected before reaching Vision AI.'
+        });
+      };
+
+      xhr.onabort = () => {
+        done({
+          ok: false,
+          status: 0,
+          contentType: '',
+          text: '',
+          interrupted: true,
+          uploadCompleted,
+          networkErrorMessage: 'Connection aborted.'
+        });
+      };
+
+      xhr.send(formData);
+    });
+  }
+
+  // Fallback for non-XHR runtimes (e.g. Node automated tests)
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let uploadCompleted = false;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      body: formData,
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    uploadCompleted = true;
+    onUploadComplete?.();
+
+    const contentType = res.headers.get('content-type') || '';
+    if (res.status === 502 || res.status === 504) {
+      return {
+        ok: false,
+        status: res.status,
+        contentType,
+        text: '',
+        interrupted: true,
+        uploadCompleted: true,
+        networkErrorMessage: `Gateway interrupted (HTTP ${res.status}) — Vision AI may still be running.`
+      };
+    }
     if (contentType.includes('image/') || contentType.includes('application/octet-stream')) {
-      const imageBlob = await response.blob();
-      const objectUrl = URL.createObjectURL(imageBlob);
+      const blob = await res.blob();
+      return { ok: res.ok, status: res.status, contentType, text: '', blob, interrupted: false, uploadCompleted: true };
+    }
+    const text = await res.text().catch(() => '');
+    return { ok: res.ok, status: res.status, contentType, text, interrupted: false, uploadCompleted: true };
+  } catch (err: any) {
+    clearTimeout(timer);
+    return {
+      ok: false,
+      status: 0,
+      contentType: '',
+      text: '',
+      interrupted: true,
+      uploadCompleted,
+      networkErrorMessage: err?.message || 'Network interrupted during Vision AI request.'
+    };
+  }
+}
+
+/**
+ * Reconstructs a normalized N8nTransmissionResult from persisted job status JSON.
+ */
+export function buildTransmissionResultFromJob(params: {
+  auditId: string;
+  jobData: any;
+  category: CategoryType;
+  endpoint: string;
+  imageDimensions?: { width: number; height: number };
+}): N8nTransmissionResult | null {
+  const { auditId, jobData, category, endpoint, imageDimensions } = params;
+  if (!jobData) return null;
+
+  const stored = jobData.result || jobData;
+  const catKey = resolveCategoryKey(category);
+  const normalized = normalizeN8nResponse(stored, catKey);
+  const driveId = sanitizeExternalText(jobData.drive_id || normalized.drive_id || '', 120) || undefined;
+  const driveUrl =
+    validateHttpsDriveUrl(jobData.drive_url || normalized.drive_url || '') || undefined;
+
+  const refW = normalized.dimensions?.width || imageDimensions?.width || 800;
+  const refH = normalized.dimensions?.height || imageDimensions?.height || 800;
+  const boxes =
+    normalized.boxes && normalized.boxes.length > 0
+      ? normalizeN8nBoxes(normalized.boxes, refW, refH)
+      : [];
+
+  return {
+    success: true,
+    auditId,
+    jobStatus: 'completed',
+    processingStage: 'analysis_complete',
+    deduplicated: true,
+    driveId,
+    driveUrl,
+    source: 'n8n_remote',
+    statusCode: 200,
+    message: `Analysis complete — ${normalized.total_facings} facings recovered`,
+    counts: normalized.counts,
+    boxes,
+    totalFacings: normalized.total_facings,
+    needsReview: Boolean(normalized.needs_review),
+    planRows: normalized.planRows,
+    rowsFound: normalized.rows_found,
+    unmappedBrands: normalized.unmapped_brands,
+    replyText: normalized.replyText,
+    annotatedImageUrl: driveUrl || normalized.annotated_image,
+    rawResponse: stored,
+    rawNormalized: normalized,
+    latencyMs: 0,
+    timestamp: new Date().toLocaleTimeString(),
+    payloadSummary: {
+      endpoint,
+      fields: { audit_id: auditId, category: normalizeAuditCategoryKey(category) || category },
+      fileSizeKb: 0,
+      fileName: '',
+      mimeType: 'image/jpeg',
+      attachmentField: 'photo',
+      attachmentCount: 1,
+      base64FieldCount: 0,
+      ...(normalized.dimensions ? { sentDimensions: normalized.dimensions } : {})
+    }
+  };
+}
+
+/**
+ * Single-path Vision AI submission with end-to-end idempotency (`audit_id`),
+ * persistent atomic locking, single binary attachment (`photo`), and zero auto-retries.
+ */
+export async function sendAuditToN8n(
+  photoSource: string | Blob | File,
+  metadata: N8nPayloadMetadata,
+  timeoutMs: number = 180000,
+  imageDimensions?: { width: number; height: number },
+  options?: SendAuditToN8nOptions
+): Promise<N8nTransmissionResult> {
+  const startTime = performance.now();
+  const targetEndpoint = getN8nWebhookUrl();
+  const auditId =
+    options?.auditId ||
+    metadata.auditId ||
+    generateAuditSubmissionId({
+      visitId: options?.visitId || 'visit',
+      outletId: metadata.outletId,
+      category: metadata.category,
+      bayKey: options?.bayKey || metadata.aisle || 'bay_1'
+    });
+
+  const normalizedCategoryKey = normalizeAuditCategoryKey(metadata.category);
+  if (!normalizedCategoryKey) {
+    const errMsg = `Unsupported audit category "${metadata.category}". Expected edible_oil, flour, or pasta.`;
+    options?.onStageChange?.('failed');
+    return {
+      success: false,
+      auditId,
+      jobStatus: 'failed',
+      processingStage: 'failed',
+      source: 'simulated_fallback',
+      errorDetail: errMsg,
+      message: errMsg,
+      counts: {},
+      boxes: [],
+      latencyMs: Math.round(performance.now() - startTime),
+      timestamp: new Date().toLocaleTimeString(),
+      payloadSummary: {
+        endpoint: targetEndpoint,
+        fields: { audit_id: auditId, category: String(metadata.category || '') },
+        fileSizeKb: 0,
+        fileName: '',
+        mimeType: 'image/jpeg'
+      }
+    };
+  }
+
+  // Return cached completed result immediately on repeated click / retry
+  if (!options?.allowFailedRetry) {
+    const cached = completedAuditResultsCache.get(auditId);
+    if (cached && cached.success) {
+      options?.onStageChange?.('analysis_complete');
+      return { ...cached, deduplicated: true };
+    }
+  }
+
+  // Coalesce identical concurrent client requests for the same audit_id
+  const inFlightPromise = activeAuditSubmissions.get(auditId);
+  if (inFlightPromise) {
+    return inFlightPromise;
+  }
+
+  const run = async (): Promise<N8nTransmissionResult> => {
+    const emitStage = (stage: VisionProcessingStage) => {
+      try {
+        options?.onStageChange?.(stage);
+      } catch {
+        // Ignore observer errors
+      }
+    };
+
+    emitStage('preparing_image');
+
+    const { jpegBlob, fileName, originalBytes, compressedBytes, sentWidth, sentHeight } =
+      await prepareN8nImagePayload(photoSource);
+
+    const effectiveDims =
+      sentWidth && sentHeight ? { width: sentWidth, height: sentHeight } : imageDimensions;
+
+    const payloadSummary = {
+      endpoint: targetEndpoint,
+      fields: {
+        audit_id: auditId,
+        outlet_id: metadata.outletId,
+        outlet_name: metadata.outletName,
+        account_name: metadata.accountName || metadata.outletName,
+        category: normalizedCategoryKey,
+        rep_name: metadata.repName,
+        rep_id: metadata.repId,
+        total_facings: metadata.totalFacings ?? 0,
+        counts: metadata.counts ? Object.keys(metadata.counts).length : 0,
+        latitude: metadata.latitude ?? 25.2854,
+        longitude: metadata.longitude ?? 51.5310,
+        price_tag_ok: metadata.priceTagOk,
+        posm_shelf_sticker: metadata.posmShelfSticker,
+        posm_wobblers: metadata.posmWobblers,
+        timestamp: metadata.timestamp,
+        app_url: 'https://mt-app-v-sf1.vercel.app/'
+      },
+      fileSizeKb: Math.max(1, Math.round(jpegBlob.size / 1024)),
+      fileName,
+      mimeType: jpegBlob.type || 'image/jpeg',
+      attachmentField: 'photo',
+      attachmentCount: 1,
+      base64FieldCount: 0,
+      originalBytes,
+      compressedBytes,
+      ...(effectiveDims ? { sentDimensions: effectiveDims } : {})
+    };
+
+    // Acquire persistent atomic lock before transmitting image to n8n
+    const claim = await claimAuditVisionJob({
+      auditId,
+      visitId: options?.visitId,
+      outletId: metadata.outletId,
+      category: normalizedCategoryKey,
+      bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+      allowFailedRetry: Boolean(options?.allowFailedRetry)
+    });
+
+    if (claim.persistentStoreUnavailable) {
+      emitStage('failed');
+      return {
+        success: false,
+        auditId,
+        jobStatus: 'failed',
+        processingStage: 'failed',
+        persistentStoreUnavailable: true,
+        source: 'simulated_fallback',
+        errorDetail: claim.error_message || 'Persistent audit lock store unavailable in production.',
+        message: 'Audit lock service is temporarily unavailable. Please verify backend connectivity and tap Retry.',
+        counts: {},
+        boxes: [],
+        latencyMs: Math.round(performance.now() - startTime),
+        timestamp: new Date().toLocaleTimeString(),
+        payloadSummary
+      };
+    }
+
+    if (claim.networkError) {
+      emitStage('interrupted');
+      return {
+        success: false,
+        auditId,
+        jobStatus: 'submitted',
+        processingStage: 'interrupted',
+        isNetworkInterrupted: true,
+        source: 'n8n_remote',
+        message: 'Network unavailable while acquiring audit lock. Tap Reconnect when online.',
+        errorDetail: claim.error_message,
+        counts: {},
+        boxes: [],
+        latencyMs: Math.round(performance.now() - startTime),
+        timestamp: new Date().toLocaleTimeString(),
+        payloadSummary
+      };
+    }
+
+    if (claim.ok && !claim.allowed) {
+      if (claim.status === 'completed' && (claim.result || claim.drive_url)) {
+        const recovered = buildTransmissionResultFromJob({
+          auditId,
+          jobData: claim,
+          category: metadata.category,
+          endpoint: targetEndpoint,
+          imageDimensions: effectiveDims
+        });
+        if (recovered) {
+          completedAuditResultsCache.set(auditId, recovered);
+          emitStage('analysis_complete');
+          return { ...recovered, payloadSummary };
+        }
+      }
+
+      if (claim.status === 'submitted' || claim.status === 'processing') {
+        const activeStage = (claim.stage as VisionProcessingStage) || 'ai_analysis_in_progress';
+        emitStage('interrupted');
+        const conflictMsg = claim.executionStillRunning
+          ? 'Existing n8n Vision AI execution is still running. Reconnect instead of starting a duplicate analysis.'
+          : claim.requiresExecutionReconciliation
+          ? 'Processing lease expired without callback and n8n execution status could not be confirmed yet. Tap Reconnect or check n8n Executions before retrying.'
+          : 'Vision AI is already processing this audit. Reconnect to check for results.';
+        return {
+          success: false,
+          auditId,
+          jobStatus: claim.status,
+          processingStage: activeStage,
+          deduplicated: true,
+          deduplicatedInProgress: true,
+          isNetworkInterrupted: true,
+          driveId: claim.drive_id || undefined,
+          driveUrl: claim.drive_url || undefined,
+          source: 'n8n_remote',
+          message: claim.error_message || conflictMsg,
+          counts: {},
+          boxes: [],
+          latencyMs: Math.round(performance.now() - startTime),
+          timestamp: new Date().toLocaleTimeString(),
+          payloadSummary
+        };
+      }
+
+      emitStage('failed');
+      return {
+        success: false,
+        auditId,
+        jobStatus: 'failed',
+        processingStage: 'failed',
+        deduplicated: true,
+        source: 'simulated_fallback',
+        errorDetail: claim.error_message || 'Previous Vision AI attempt failed.',
+        message: claim.error_message || 'Previous Vision AI attempt failed.',
+        counts: {},
+        boxes: [],
+        latencyMs: Math.round(performance.now() - startTime),
+        timestamp: new Date().toLocaleTimeString(),
+        payloadSummary
+      };
+    }
+
+    const activeClaimToken = claim.claim_token || '';
+
+    // Lock acquired -> build compact single-attachment multipart FormData (fixed callback lives inside n8n)
+    const formData = buildAuditMultipartFormData({
+      auditId,
+      jpegBlob,
+      fileName,
+      metadata
+    });
+
+    emitStage('uploading_image');
+    await updateAuditVisionJobState({
+      auditId,
+      visitId: options?.visitId,
+      outletId: metadata.outletId,
+      category: normalizedCategoryKey,
+      bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+      status: 'processing',
+      stage: 'uploading_image',
+      claimToken: activeClaimToken
+    });
+
+    const outcome = await postMultipartOnce(
+      targetEndpoint,
+      formData,
+      timeoutMs,
+      () => {
+        emitStage('ai_analysis_in_progress');
+        void updateAuditVisionJobState({
+          auditId,
+          visitId: options?.visitId,
+          outletId: metadata.outletId,
+          category: normalizedCategoryKey,
+          bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+          status: 'processing',
+          stage: 'ai_analysis_in_progress',
+          claimToken: activeClaimToken
+        });
+      }
+    );
+
+    const latencyMs = Math.round(performance.now() - startTime);
+
+    // Interrupted submission:
+    // - If photo never finished uploading -> mark upload_interrupted (abandoned claim, safe to retry cleanly)
+    // - If photo uploaded to n8n -> mark interrupted (stay recoverable via polling; never auto-resubmit)
+    if (outcome.interrupted) {
+      if (!outcome.uploadCompleted) {
+        emitStage('upload_interrupted');
+        await updateAuditVisionJobState({
+          auditId,
+          visitId: options?.visitId,
+          outletId: metadata.outletId,
+          category: normalizedCategoryKey,
+          bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+          status: 'submitted',
+          stage: 'upload_interrupted',
+          claimToken: activeClaimToken,
+          errorMessage: outcome.networkErrorMessage || 'Upload did not finish before connection dropped.'
+        });
+        return {
+          success: false,
+          auditId,
+          jobStatus: 'submitted',
+          processingStage: 'upload_interrupted',
+          recoverableAbandonedClaim: true,
+          isNetworkInterrupted: false,
+          source: 'simulated_fallback',
+          statusCode: outcome.status || undefined,
+          message:
+            outcome.networkErrorMessage ||
+            'Upload stopped before reaching Vision AI. Tap Retry Vision AI to transmit once.',
+          errorDetail: outcome.networkErrorMessage,
+          counts: {},
+          boxes: [],
+          latencyMs,
+          timestamp: new Date().toLocaleTimeString(),
+          payloadSummary
+        };
+      }
+
+      emitStage('interrupted');
+      await updateAuditVisionJobState({
+        auditId,
+        visitId: options?.visitId,
+        outletId: metadata.outletId,
+        category: normalizedCategoryKey,
+        bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+        status: 'processing',
+        stage: 'interrupted',
+        claimToken: activeClaimToken,
+        errorMessage: outcome.networkErrorMessage || 'Connection interrupted during Vision AI processing.'
+      });
 
       return {
-        success: true,
+        success: false,
+        auditId,
+        jobStatus: 'processing',
+        processingStage: 'interrupted',
+        isNetworkInterrupted: true,
         source: 'n8n_remote',
-        statusCode: response.status,
+        statusCode: outcome.status || undefined,
+        message:
+          outcome.networkErrorMessage ||
+          'Connection interrupted. Tap Reconnect to retrieve existing audit results without re-uploading.',
+        errorDetail: outcome.networkErrorMessage,
+        counts: {},
+        boxes: [],
+        latencyMs,
+        timestamp: new Date().toLocaleTimeString(),
+        payloadSummary
+      };
+    }
+
+    if (!outcome.ok) {
+      const errMsg = `Vision AI returned HTTP ${outcome.status}`;
+      emitStage('failed');
+      await updateAuditVisionJobState({
+        auditId,
+        visitId: options?.visitId,
+        outletId: metadata.outletId,
+        category: normalizedCategoryKey,
+        bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+        status: 'failed',
+        stage: 'failed',
+        claimToken: activeClaimToken,
+        errorMessage: errMsg
+      });
+      return {
+        success: false,
+        auditId,
+        jobStatus: 'failed',
+        processingStage: 'failed',
+        source: 'simulated_fallback',
+        statusCode: outcome.status,
+        errorDetail: errMsg,
+        message: "Couldn't analyze this photo. Retry or enter facings manually.",
+        counts: {},
+        boxes: [],
+        rawResponse: outcome.text,
+        latencyMs,
+        timestamp: new Date().toLocaleTimeString(),
+        payloadSummary
+      };
+    }
+
+    // Binary image response support
+    if (outcome.blob) {
+      const objectUrl = URL.createObjectURL(outcome.blob);
+      emitStage('finalizing_results');
+      await updateAuditVisionJobState({
+        auditId,
+        visitId: options?.visitId,
+        outletId: metadata.outletId,
+        category: normalizedCategoryKey,
+        bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+        status: 'completed',
+        stage: 'analysis_complete',
+        claimToken: activeClaimToken,
+        result: { success: true, total_facings: 0, counts: {} }
+      });
+      emitStage('analysis_complete');
+      const binaryRes: N8nTransmissionResult = {
+        success: true,
+        auditId,
+        jobStatus: 'completed',
+        processingStage: 'analysis_complete',
+        source: 'n8n_remote',
+        statusCode: outcome.status,
         message: 'Received processed image',
         counts: {},
         boxes: [],
         annotatedImageUrl: objectUrl,
         latencyMs,
         timestamp: new Date().toLocaleTimeString(),
-        payloadSummary: { ...payloadSummary, endpoint: targetEndpoint }
+        payloadSummary
+      };
+      completedAuditResultsCache.set(auditId, binaryRes);
+      return binaryRes;
+    }
+
+    // Detect Asynchronous HTTP 202 Acceptance -> record execution_id ownership & poll GET /api/audits/jobs/:auditId
+    let parsedAckPayload: any = null;
+    try {
+      parsedAckPayload = outcome.text ? JSON.parse(outcome.text) : null;
+    } catch {
+      parsedAckPayload = null;
+    }
+    const ackObj = Array.isArray(parsedAckPayload) ? parsedAckPayload[0] : parsedAckPayload;
+    const isAsyncAccepted =
+      outcome.status === 202 ||
+      ackObj?.accepted === true ||
+      ackObj?.async === true ||
+      (String(ackObj?.status || '').toLowerCase() === 'processing' &&
+        ackObj?.counts === undefined &&
+        ackObj?.boxes === undefined &&
+        ackObj?.total_facings === undefined);
+
+    if (isAsyncAccepted) {
+      const ackExecutionId = String(ackObj?.execution_id || ackObj?.executionId || '').trim();
+      emitStage('ai_analysis_in_progress');
+      await updateAuditVisionJobState({
+        auditId,
+        visitId: options?.visitId,
+        outletId: metadata.outletId,
+        category: normalizedCategoryKey,
+        bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+        status: 'processing',
+        stage: 'ai_analysis_in_progress',
+        executionId: ackExecutionId,
+        claimToken: activeClaimToken
+      });
+
+      const maxWaitMs = options?.maxAsyncWaitMs ?? Math.max(60000, Math.min(timeoutMs, 150000));
+      const baseInterval = options?.pollIntervalMs ?? 2000;
+      const pollDeadline = Date.now() + maxWaitMs;
+      let pollCount = 0;
+
+      while (Date.now() < pollDeadline) {
+        const waitMs =
+          options?.pollIntervalMs !== undefined
+            ? baseInterval
+            : pollCount < 2
+            ? 2000
+            : pollCount < 5
+            ? 3000
+            : 4500;
+        await new Promise((r) => setTimeout(r, waitMs));
+        pollCount++;
+
+        const job = await fetchAuditVisionJobStatus(auditId);
+        if (job.found && job.status === 'completed' && (job.result || job.drive_url)) {
+          emitStage('processing_shelf_detections');
+          const built = buildTransmissionResultFromJob({
+            auditId,
+            jobData: job,
+            category: metadata.category,
+            endpoint: targetEndpoint,
+            imageDimensions: effectiveDims
+          });
+          if (built) {
+            emitStage('finalizing_results');
+            emitStage('analysis_complete');
+            const completedRes: N8nTransmissionResult = {
+              ...built,
+              deduplicated: false,
+              latencyMs: Math.round(performance.now() - startTime),
+              payloadSummary
+            };
+            completedAuditResultsCache.set(auditId, completedRes);
+            return completedRes;
+          }
+        }
+
+        if (job.found && job.status === 'failed') {
+          const failErr = job.error_message || 'Vision AI callback reported processing failure.';
+          emitStage('failed');
+          return {
+            success: false,
+            auditId,
+            jobStatus: 'failed',
+            processingStage: 'failed',
+            source: 'simulated_fallback',
+            statusCode: outcome.status,
+            errorDetail: failErr,
+            message: failErr,
+            counts: {},
+            boxes: [],
+            latencyMs: Math.round(performance.now() - startTime),
+            timestamp: new Date().toLocaleTimeString(),
+            payloadSummary
+          };
+        }
+
+        if (job.found && job.recoverable_abandoned_claim) {
+          emitStage('upload_interrupted');
+          return {
+            success: false,
+            auditId,
+            jobStatus: 'submitted',
+            processingStage: 'upload_interrupted',
+            recoverableAbandonedClaim: true,
+            isNetworkInterrupted: false,
+            source: 'simulated_fallback',
+            message: 'Upload claim expired before reaching n8n. Tap Retry Vision AI to submit cleanly.',
+            counts: {},
+            boxes: [],
+            latencyMs: Math.round(performance.now() - startTime),
+            timestamp: new Date().toLocaleTimeString(),
+            payloadSummary
+          };
+        }
+
+        if (
+          job.found &&
+          (job.stage === 'processing_shelf_detections' || job.stage === 'finalizing_results')
+        ) {
+          emitStage(job.stage);
+        }
+      }
+
+      emitStage('interrupted');
+      await updateAuditVisionJobState({
+        auditId,
+        visitId: options?.visitId,
+        outletId: metadata.outletId,
+        category: normalizedCategoryKey,
+        bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+        status: 'processing',
+        stage: 'interrupted',
+        executionId: ackExecutionId,
+        claimToken: activeClaimToken,
+        errorMessage: 'Vision AI callback pending — tap Reconnect without re-uploading.'
+      });
+      return {
+        success: false,
+        auditId,
+        jobStatus: 'processing',
+        processingStage: 'interrupted',
+        isNetworkInterrupted: true,
+        source: 'n8n_remote',
+        statusCode: outcome.status,
+        message: 'Vision AI is still finalizing results in n8n. Tap Reconnect in a few seconds without re-uploading.',
+        counts: {},
+        boxes: [],
+        latencyMs: Math.round(performance.now() - startTime),
+        timestamp: new Date().toLocaleTimeString(),
+        payloadSummary
       };
     }
 
-    let responseText = '';
-    try {
-      responseText = await response.text();
-    } catch {
-      responseText = '';
-    }
-
-    const normalized = normalizeN8nResponse(responseText, catKey);
-    safeLogN8nDiagnostics(`Processed Webhook Response [${targetEndpoint}]`, responseText.slice(0, 200), normalized);
+    emitStage('processing_shelf_detections');
+    const catKey = resolveCategoryKey(metadata.category);
+    const normalized = normalizeN8nResponse(outcome.text, catKey);
+    safeLogN8nDiagnostics(`Processed Webhook Response [${targetEndpoint}]`, outcome.text.slice(0, 200), normalized);
 
     if (!normalized.success || normalized.error) {
       const errText = normalized.error || 'Vision AI analysis returned failure status.';
-      const isMissingRespond = /No Respond to Webhook node/i.test(errText);
+      emitStage('failed');
+      await updateAuditVisionJobState({
+        auditId,
+        visitId: options?.visitId,
+        outletId: metadata.outletId,
+        category: normalizedCategoryKey,
+        bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+        status: 'failed',
+        stage: 'failed',
+        claimToken: activeClaimToken,
+        errorMessage: errText
+      });
       return {
         success: false,
+        auditId,
+        jobStatus: 'failed',
+        processingStage: 'failed',
         source: 'simulated_fallback',
-        statusCode: response.status,
-        isMissingRespondNode: isMissingRespond,
+        statusCode: outcome.status,
+        isMissingRespondNode: /No Respond to Webhook node/i.test(errText),
         errorDetail: errText,
         message: errText,
         counts: {},
         boxes: [],
-        rawResponse: responseText,
+        rawResponse: outcome.text,
         rawNormalized: normalized,
         latencyMs,
         timestamp: new Date().toLocaleTimeString(),
-        payloadSummary: { ...payloadSummary, endpoint: targetEndpoint }
+        payloadSummary
       };
     }
 
-    const refW = imageDimensions?.width || 800;
-    const refH = imageDimensions?.height || 800;
-    const boxes = normalized.boxes && normalized.boxes.length > 0
-      ? normalizeN8nBoxes(normalized.boxes, refW, refH)
-      : [];
+    emitStage('finalizing_results');
+    const refW = normalized.dimensions?.width || effectiveDims?.width || 800;
+    const refH = normalized.dimensions?.height || effectiveDims?.height || 800;
+    const boxes =
+      normalized.boxes && normalized.boxes.length > 0
+        ? normalizeN8nBoxes(normalized.boxes, refW, refH)
+        : [];
 
-    return {
+    const driveId = normalized.drive_id || undefined;
+    const driveUrl = validateHttpsDriveUrl(normalized.drive_url || normalized.annotated_image || '') || undefined;
+
+    await updateAuditVisionJobState({
+      auditId,
+      visitId: options?.visitId,
+      outletId: metadata.outletId,
+      category: normalizedCategoryKey,
+      bayKey: options?.bayKey || metadata.aisle || 'bay_1',
+      status: 'completed',
+      stage: 'analysis_complete',
+      claimToken: activeClaimToken,
+      driveId: driveId || '',
+      driveUrl: driveUrl || '',
+      result: normalized
+    });
+
+    emitStage('analysis_complete');
+    const finalResult: N8nTransmissionResult = {
       success: true,
+      auditId,
+      jobStatus: 'completed',
+      processingStage: 'analysis_complete',
+      driveId,
+      driveUrl,
       source: 'n8n_remote',
-      statusCode: response.status,
+      statusCode: outcome.status,
       message: `Analysis complete — ${normalized.total_facings} facings detected`,
       counts: normalized.counts,
       boxes,
@@ -1169,178 +2405,23 @@ export async function sendAuditToN8n(
       rowsFound: normalized.rows_found,
       unmappedBrands: normalized.unmapped_brands,
       replyText: normalized.replyText,
-      annotatedImageUrl: normalized.annotated_image,
-      rawResponse: responseText,
+      annotatedImageUrl: driveUrl || normalized.annotated_image,
+      rawResponse: outcome.text,
       rawNormalized: normalized,
       latencyMs,
       timestamp: new Date().toLocaleTimeString(),
-      payloadSummary: { ...payloadSummary, endpoint: targetEndpoint }
+      payloadSummary
     };
+
+    completedAuditResultsCache.set(auditId, finalResult);
+    return finalResult;
   };
 
-  // Attempt 0: Server-Side n8n Proxy (Eliminates browser iframe CORS restrictions entirely)
-  try {
-    const proxyController = new AbortController();
-    const proxyTimeoutId = setTimeout(() => proxyController.abort(), timeoutMs);
-
-    const proxyResponse = await apiFetch('/api/n8n/proxy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        targetUrl: primaryEndpoint,
-        base64: rawBase64,
-        fileName,
-        mimeType: jpegBlob.type || 'image/jpeg',
-        metadata: {
-          outlet_id: metadata.outletId,
-          outlet_name: metadata.outletName,
-          account_name: metadata.accountName || metadata.outletName,
-          outlet_code: metadata.outletCode || metadata.outletId,
-          category: metadata.category,
-          rep_name: metadata.repName,
-          rep_id: metadata.repId,
-          total_facings: metadata.totalFacings ?? 0,
-          primary_share_pct: metadata.primarySharePct ?? 0,
-          share_of_shelf_pct: metadata.shareOfShelfPct ?? metadata.primarySharePct ?? 0,
-          share_of_shelf_label: metadata.shareOfShelfLabel || 'QFI SOS',
-          counts_json: JSON.stringify(metadata.counts || {}),
-          original_ai_counts_json: JSON.stringify(metadata.originalAiCounts || metadata.counts || {}),
-          discrepancy_log: metadata.discrepancyLog || 'No manual overrides (AI counts accepted)',
-          unmapped_remark: metadata.unmappedRemark || '',
-          latitude: metadata.latitude ?? 25.2854,
-          longitude: metadata.longitude ?? 51.5310,
-          location_source: metadata.locationSource || 'device_gps',
-          price_tag_ok: metadata.priceTagOk,
-          posm_shelf_sticker: metadata.posmShelfSticker,
-          posm_wobblers: metadata.posmWobblers,
-          needs_review: metadata.needsReview,
-          timestamp: metadata.timestamp,
-          app_url: 'https://mt-app-v-sf1.vercel.app/',
-          bay_key: metadata.aisle || '',
-          bay_label: metadata.aisleLabel || '',
-          ...(metadata.seam && metadata.seam.cutFrac > 0 ? {
-            seam_cut_frac: metadata.seam.cutFrac.toFixed(4),
-            seam_overlap_frac: metadata.seam.overlapFrac.toFixed(4),
-            seam_previous_bay: metadata.seam.previousBay,
-            seam_confidence: metadata.seam.confidence,
-            seam_method: metadata.seam.method
-          } : {})
-        }
-      }),
-      signal: proxyController.signal
-    });
-
-    clearTimeout(proxyTimeoutId);
-
-    if (proxyResponse.ok) {
-      console.info('[sendAuditToN8n] Received analysis response from n8n via server proxy');
-      return await processFetchResponse(proxyResponse, primaryEndpoint);
-    } else {
-      console.warn(`[sendAuditToN8n] Server proxy returned HTTP ${proxyResponse.status}, trying fallback mode...`);
-    }
-  } catch (proxyErr: any) {
-    console.warn('[sendAuditToN8n] Server proxy connection notice:', proxyErr?.message);
-  }
-
-  // Attempt 1: Direct Multipart Form-Data to Primary / Test Endpoint (if server proxy route unavailable)
-  const endpointsToTry = [primaryEndpoint];
-  if (testEndpoint !== primaryEndpoint) {
-    endpointsToTry.push(testEndpoint);
-  }
-
-  for (const targetUrl of endpointsToTry) {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-      const response = await fetch(targetUrl, {
-        method: 'POST',
-        body: formData,
-        signal: controller.signal
-      });
-
-      clearTimeout(timeoutId);
-
-      if (response.ok) {
-        return await processFetchResponse(response, targetUrl);
-      } else if (response.status === 404 || response.status === 405) {
-        console.warn(`[sendAuditToN8n] ${targetUrl} returned HTTP ${response.status}, trying test webhook...`);
-        continue;
-      } else {
-        const errorText = await response.text().catch(() => '');
-        if (/Workflow is not active/i.test(errorText) && targetUrl !== testEndpoint) {
-          console.warn('[sendAuditToN8n] Workflow inactive notice on primary webhook, attempting test webhook...');
-          continue;
-        }
-
-        try {
-          const jsonController = new AbortController();
-          const jsonTimeoutId = setTimeout(() => jsonController.abort(), 30000);
-          const jsonResponse = await fetch(targetUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              outlet_id: metadata.outletId,
-              outlet_name: metadata.outletName,
-              account_name: metadata.accountName || metadata.outletName,
-              outlet_code: metadata.outletCode || metadata.outletId,
-              category: metadata.category,
-              rep_name: metadata.repName,
-              rep_id: metadata.repId,
-              total_facings: metadata.totalFacings ?? 0,
-              primary_share_pct: metadata.primarySharePct ?? 0,
-              share_of_shelf_pct: metadata.shareOfShelfPct ?? metadata.primarySharePct ?? 0,
-              share_of_shelf_label: metadata.shareOfShelfLabel || 'QFI SOS',
-              counts_json: JSON.stringify(metadata.counts || {}),
-              original_ai_counts_json: JSON.stringify(metadata.originalAiCounts || metadata.counts || {}),
-              discrepancy_log: metadata.discrepancyLog || 'No manual overrides (AI counts accepted)',
-              unmapped_remark: metadata.unmappedRemark || '',
-              latitude: metadata.latitude ?? 25.2854,
-              longitude: metadata.longitude ?? 51.5310,
-              location_source: metadata.locationSource || 'device_gps',
-              price_tag_ok: metadata.priceTagOk,
-              posm_shelf_sticker: metadata.posmShelfSticker,
-              posm_wobblers: metadata.posmWobblers,
-              needs_review: metadata.needsReview,
-              timestamp: metadata.timestamp,
-              photo_data_url: base64DataUrl,
-              photo_url: base64DataUrl,
-              photoDataUrl: base64DataUrl,
-              ImageURL: base64DataUrl,
-              image_base64: rawBase64,
-              photo_base64: rawBase64,
-              base64: rawBase64,
-              app_url: 'https://mt-app-v-sf1.vercel.app/'
-            }),
-            signal: jsonController.signal
-          });
-          clearTimeout(jsonTimeoutId);
-          if (jsonResponse.ok) {
-            return await processFetchResponse(jsonResponse, targetUrl);
-          }
-        } catch (jsonErr) {
-          console.warn('[sendAuditToN8n] Direct JSON POST fallback exception:', jsonErr);
-        }
-      }
-    } catch (err: any) {
-      console.warn(`[sendAuditToN8n] Direct fetch notice for ${targetUrl} (handled gracefully):`, err?.message || err);
-    }
-  }
-
-  // Explicit failure response when Vision AI cannot be reached or returned an HTTP error
-  const latencyMs = Math.round(performance.now() - startTime);
-  return {
-    success: false,
-    source: 'simulated_fallback',
-    isMissingRespondNode: false,
-    errorDetail: "Couldn't analyze this photo. Retry or enter facings manually.",
-    message: "Couldn't analyze this photo. Retry or enter facings manually.",
-    counts: {},
-    boxes: [],
-    latencyMs,
-    timestamp: new Date().toLocaleTimeString(),
-    payloadSummary
-  };
+  const promise = run().finally(() => {
+    activeAuditSubmissions.delete(auditId);
+  });
+  activeAuditSubmissions.set(auditId, promise);
+  return promise;
 }
 
 /**
@@ -1388,109 +2469,46 @@ export const SAMPLE_N8N_OUTPUT_JSON = JSON.stringify(
   2
 );
 
+const completedSheetWriteAuditIds = new Set<string>();
+const inFlightSheetWriteAuditIds = new Map<string, Promise<{ success: boolean; message: string }>>();
+
 /**
- * Sends audit data directly to the production mt-sheet-write n8n webhook (https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-sheet-write)
- * for Google Sheet & Google Drive record insertion without requiring Google Sign-In.
+ * Sends a clean, deduplicated single audit row to the production mt-sheet-write webhook
+ * with HTTPS-only photo_url + preserved drive_id / drive_url (never Base64 or blob: URIs).
  */
 export async function sendAuditToSheetWriteN8n(
-  metadata: N8nPayloadMetadata & { photoUrl?: string; replyText?: string; auditId?: string }
-): Promise<{ success: boolean; message: string }> {
+  metadata: N8nPayloadMetadata & {
+    photoUrl?: string;
+    driveId?: string;
+    driveUrl?: string;
+    replyText?: string;
+    auditId?: string;
+    forceRetry?: boolean;
+  }
+): Promise<{ success: boolean; message: string; deduplicated?: boolean }> {
   const endpoint = N8N_SHEET_WRITE_PROD_WEBHOOK_URL;
-  console.log('[sendAuditToSheetWriteN8n] Sending payload to:', endpoint);
+  const auditKey = metadata.auditId || `${metadata.outletId}|${metadata.category}|${metadata.timestamp || ''}`;
 
-  const brandBreakdownStr = metadata.counts
-    ? Object.entries(metadata.counts)
-        .map(([b, c]) => `${b}: ${c}`)
-        .join(' | ')
-    : '';
-
-  // 1. Construct Multipart Form-Data
-  const formData = new FormData();
-  if (metadata.auditId) {
-    formData.append('audit_id', metadata.auditId);
-  }
-  formData.append('outlet_id', metadata.outletId);
-  formData.append('outlet_name', metadata.outletName);
-  formData.append('account_name', metadata.accountName || metadata.outletName);
-  formData.append('outlet_code', metadata.outletCode || metadata.outletId);
-  formData.append('category', metadata.category);
-  formData.append('rep_name', metadata.repName);
-  formData.append('rep_id', metadata.repId);
-  formData.append('total_facings', String(metadata.totalFacings ?? 0));
-  formData.append('primary_share_pct', String(metadata.primarySharePct ?? 0));
-  formData.append('share_of_shelf_pct', String(metadata.shareOfShelfPct ?? metadata.primarySharePct ?? 0));
-  formData.append('share_of_shelf_label', metadata.shareOfShelfLabel || 'QFI SOS');
-  formData.append('counts_json', JSON.stringify(metadata.counts || {}));
-  formData.append('brand_breakdown', brandBreakdownStr);
-  formData.append('original_ai_counts_json', JSON.stringify(metadata.originalAiCounts || metadata.counts || {}));
-  formData.append('discrepancy_log', metadata.discrepancyLog || 'No manual overrides (AI counts accepted)');
-  formData.append('unmapped_remark', metadata.unmappedRemark || '');
-  formData.append('latitude', String(metadata.latitude ?? 25.2854));
-  formData.append('longitude', String(metadata.longitude ?? 51.5310));
-  formData.append('location_source', metadata.locationSource || 'device_gps');
-  formData.append('price_tag_ok', String(metadata.priceTagOk));
-  formData.append('posm_shelf_sticker', String(metadata.posmShelfSticker));
-  formData.append('posm_wobblers', String(metadata.posmWobblers));
-  formData.append('needs_review', String(Boolean(metadata.needsReview)));
-  formData.append('timestamp', metadata.timestamp || new Date().toISOString());
-
-  if (metadata.photoUrl) {
-    const rawBase64 = metadata.photoUrl.startsWith('data:') ? (metadata.photoUrl.split(',')[1] || metadata.photoUrl) : '';
-    formData.append('photo_url', metadata.photoUrl);
-    formData.append('photo_data_url', metadata.photoUrl);
-    formData.append('photoDataUrl', metadata.photoUrl);
-    formData.append('ImageURL', metadata.photoUrl);
-    if (rawBase64) {
-      formData.append('image_base64', rawBase64);
-      formData.append('photo_base64', rawBase64);
-    }
-
-    // Try converting base64 or URL photo into binary file blob under all n8n binary keys ('photo', 'data', 'file', 'image')
-    try {
-      const fileName = `audit_${metadata.outletId}_${Date.now()}.jpg`;
-      let blob: Blob | null = null;
-      if (metadata.photoUrl.startsWith('data:')) {
-        const res = await fetch(metadata.photoUrl);
-        blob = await res.blob();
-      } else if (metadata.photoUrl.startsWith('http')) {
-        const res = await fetch(metadata.photoUrl);
-        if (res.ok) {
-          blob = await res.blob();
-        }
-      }
-
-      if (blob) {
-        formData.append('photo', blob, fileName);
-        formData.append('data', blob, fileName);
-        formData.append('file', blob, fileName);
-        formData.append('image', blob, fileName);
-      }
-    } catch (e) {
-      console.warn('[n8n Sheet Write] Binary photo attach note:', e);
-    }
+  if (!metadata.forceRetry && completedSheetWriteAuditIds.has(auditKey)) {
+    return { success: true, deduplicated: true, message: '✓ Audit already synced to Sheets' };
   }
 
-  // Attempt 1: Send via Multipart Form-Data
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      body: formData
-    });
-
-    if (response.ok) {
-      console.log('[sendAuditToSheetWriteN8n] Form-Data POST success, HTTP', response.status);
-      return { success: true, message: '✓ Audit saved' };
-    } else {
-      console.warn('[sendAuditToSheetWriteN8n] Form-Data POST returned HTTP', response.status);
-    }
-  } catch (err: any) {
-    console.warn('[sendAuditToSheetWriteN8n] Form-Data POST error:', err?.message);
+  const existingFlight = inFlightSheetWriteAuditIds.get(auditKey);
+  if (existingFlight) {
+    return existingFlight;
   }
 
-  // Attempt 2: Fallback to JSON payload if n8n expects Content-Type: application/json
-  try {
-    const rawBase64 = metadata.photoUrl && metadata.photoUrl.startsWith('data:') ? (metadata.photoUrl.split(',')[1] || metadata.photoUrl) : '';
-    const jsonPayload = {
+  const run = async (): Promise<{ success: boolean; message: string }> => {
+    const safeHttpsPhotoUrl = validateHttpsDriveUrl(metadata.driveUrl || metadata.photoUrl || '');
+    const cleanDriveId = sanitizeExternalText(metadata.driveId || '', 120);
+
+    const brandBreakdownStr = metadata.counts
+      ? Object.entries(metadata.counts)
+          .map(([b, c]) => `${b}: ${c}`)
+          .join(' | ')
+      : '';
+
+    const payload = {
       ...(metadata.auditId ? { audit_id: metadata.auditId } : {}),
       outlet_id: metadata.outletId,
       outlet_name: metadata.outletName,
@@ -1518,31 +2536,36 @@ export async function sendAuditToSheetWriteN8n(
       posm_wobblers: metadata.posmWobblers,
       needs_review: Boolean(metadata.needsReview),
       timestamp: metadata.timestamp || new Date().toISOString(),
-      photo_url: metadata.photoUrl || '',
-      photo_data_url: metadata.photoUrl || '',
-      photoDataUrl: metadata.photoUrl || '',
-      ImageURL: metadata.photoUrl || '',
-      image_base64: rawBase64,
-      photo_base64: rawBase64
+      drive_id: cleanDriveId,
+      drive_url: safeHttpsPhotoUrl,
+      photo_url: safeHttpsPhotoUrl,
+      replyText: metadata.replyText || 'QFI Visit Audit Record'
     };
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(jsonPayload)
-    });
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
 
-    if (response.ok) {
-      console.log('[sendAuditToSheetWriteN8n] JSON POST success, HTTP', response.status);
-      return { success: true, message: '✓ Audit saved' };
-    } else {
+      if (response.ok) {
+        completedSheetWriteAuditIds.add(auditKey);
+        return { success: true, message: '✓ Audit saved' };
+      }
+      return { success: false, message: `Could not save audit record (HTTP ${response.status})` };
+    } catch {
       return { success: false, message: 'Could not save audit record. Please try again' };
     }
-  } catch (err: any) {
-    return { success: false, message: 'Could not save audit record. Please try again' };
-  }
+  };
+
+  const promise = run().finally(() => {
+    inFlightSheetWriteAuditIds.delete(auditKey);
+  });
+  inFlightSheetWriteAuditIds.set(auditKey, promise);
+  return promise;
 }
 
 

@@ -41,7 +41,9 @@ import {
   DuplicateMatch,
   BayDuplicateReport,
   PlanogramComplianceResult,
-  PlanogramRecord
+  PlanogramRecord,
+  VisionJobStatus,
+  VisionProcessingStage
 } from '../types';
 import {
   CATEGORY_IMAGES,
@@ -58,7 +60,14 @@ import {
   N8nTransmissionResult, 
   canonicalizeBrand,
   extractImageUrl,
-  findGoogleDriveUrlInObject
+  findGoogleDriveUrlInObject,
+  generateAuditSubmissionId,
+  fetchAuditVisionJobStatus,
+  buildTransmissionResultFromJob,
+  validateHttpsDriveUrl,
+  extractDriveFileIdAndUrl,
+  getN8nWebhookUrl,
+  normalizeN8nBoxes
 } from '../services/n8nService';
 import {
   toDirectDriveImageUrl,
@@ -72,6 +81,7 @@ import {
   resolveDriveImageToBlobUrl,
   useResolvedDriveImage
 } from '../utils/driveImage';
+import { savePhotoToIndexedDB, getPhotoFromIndexedDB } from '../utils/photoStorage';
 import { getDohaDateKey, getDohaCompactDateKey } from '../utils/dohaTime';
 import { normalizeBrandAlias } from '../config/planogramConfig';
 import {
@@ -169,6 +179,8 @@ export function extractRightOverlapStrip(
 export interface NormalizedN8nAuditOutput {
   success: boolean;
   annotated_image?: string;
+  drive_id?: string;
+  drive_url?: string;
   replyText?: string;
   needs_review: boolean;
   total_facings: number;
@@ -485,11 +497,21 @@ export function normalizeN8nAuditResponse(raw: any, category?: CategoryType): No
     }
   }
 
+  const driveInfo = extractDriveFileIdAndUrl(target);
+  const fallbackDriveInfo = !driveInfo.driveUrl && parsed && typeof parsed === 'object'
+    ? extractDriveFileIdAndUrl(Array.isArray(parsed) ? parsed[0] : parsed)
+    : {};
+  const resolvedDriveId = driveInfo.driveId || fallbackDriveInfo.driveId;
+  const resolvedDriveUrl =
+    validateHttpsDriveUrl(driveInfo.driveUrl || fallbackDriveInfo.driveUrl || '') || undefined;
+
   return {
     success,
     total_facings: totalFacings,
     counts,
-    annotated_image: annotatedImage,
+    annotated_image: resolvedDriveUrl || annotatedImage,
+    drive_id: resolvedDriveId,
+    drive_url: resolvedDriveUrl,
     needs_review: needsReview,
     replyText,
     boxes,
@@ -511,6 +533,12 @@ export interface AisleSession {
   key: string;
   label: string;
   status: AisleStatus;
+  auditId?: string;
+  jobStatus?: VisionJobStatus;
+  processingStage?: VisionProcessingStage;
+  driveId?: string;
+  driveUrl?: string;
+  isNetworkInterrupted?: boolean;
   capturedFile: File | null;
   capturedPhotoUrl: string | null;
   capturedFileName: string | null;
@@ -824,11 +852,16 @@ function buildInitialAisleSessions(
         key: k,
         label: existing.label || `Bay ${idx + 1}`,
         status: existing.status || 'done',
+        auditId: existing.auditId,
+        jobStatus: existing.jobStatus,
+        processingStage: existing.processingStage,
+        driveId: existing.driveId,
+        driveUrl: existing.driveUrl,
         capturedFile: null,
         capturedPhotoUrl: existing.capturedPhotoUrl || null,
         capturedFileName: existing.capturedFileName || null,
         naturalDimensions: existing.naturalDimensions || { width: 800, height: 800 },
-        annotatedPhotoUrl: existing.annotatedPhotoUrl || null,
+        annotatedPhotoUrl: existing.annotatedPhotoUrl || existing.driveUrl || null,
         rawCounts: existing.rawCounts || existing.counts || {},
         counts: existing.counts || {},
         originalAiCounts: existing.originalAiCounts || existing.counts || {},
@@ -853,11 +886,14 @@ function buildInitialAisleSessions(
       key: 'bay_1',
       label: 'Bay 1',
       status: hasInitialPhoto ? 'done' : 'idle',
+      auditId: existingAudit?.auditId,
+      driveId: existingAudit?.driveId,
+      driveUrl: existingAudit?.driveUrl,
       capturedFile: null,
       capturedPhotoUrl: existingAudit?.photoUrl || null,
       capturedFileName: hasInitialPhoto ? 'bay_1.jpg' : null,
       naturalDimensions: { width: 800, height: 800 },
-      annotatedPhotoUrl: existingAudit?.annotatedPhotoUrl || null,
+      annotatedPhotoUrl: existingAudit?.annotatedPhotoUrl || existingAudit?.driveUrl || null,
       rawCounts: existingAudit?.aiCounts || {},
       counts: existingAudit?.counts || existingAudit?.aiCounts || {},
       originalAiCounts: existingAudit?.originalAiCounts || existingAudit?.aiCounts || {},
@@ -953,6 +989,12 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     () => outlet.visitId || `visit_${outlet.id}_${getDohaCompactDateKey()}`,
     [outlet]
   );
+  const activeSessionStorageKey = useMemo(
+    () => `mta_active_vision_session_${visitId}_${outlet.id}_${category}`,
+    [visitId, outlet.id, category]
+  );
+  const confirmSubmittingRef = useRef<boolean>(false);
+  const [isConfirmingUpload, setIsConfirmingUpload] = useState<boolean>(false);
 
   // Field-Intel Questionnaire Answers & Multi-Products
   const [questionnaireAnswers, setQuestionnaireAnswers] = useState<Record<string, any>>(() => {
@@ -1561,9 +1603,20 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     );
   }, [bayKeys, aisleSessions]);
 
-  // Errored bays list (status === 'error')
+  // Network-interrupted bays that can be reconnected cleanly without re-uploading
+  const interruptedAisles = useMemo(() => {
+    return bayKeys.filter((k) => Boolean(aisleSessions[k]?.isNetworkInterrupted));
+  }, [bayKeys, aisleSessions]);
+
+  // Hard-failed bays (excludes recoverable network-interrupted bays)
   const erroredAisles = useMemo(() => {
     return bayKeys.filter((k) => aisleSessions[k]?.status === 'error');
+  }, [bayKeys, aisleSessions]);
+
+  const nonInterruptedErroredAisles = useMemo(() => {
+    return bayKeys.filter(
+      (k) => aisleSessions[k]?.status === 'error' && !aisleSessions[k]?.isNetworkInterrupted
+    );
   }, [bayKeys, aisleSessions]);
 
   // All captured bays must have status === 'done' to allow POSM submit
@@ -1899,19 +1952,419 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     combinedOrigCounts
   ]);
 
-  // 2. Overlapping Async Upload & Analysis Handler (Protected by per-bay capture generation token)
+  // Hydrate bay state cleanly from a completed backend job snapshot without re-uploading
+  const hydrateBayFromJob = useCallback(
+    (bayKey: string, job: any) => {
+      const dims = aisleSessionsRef.current[bayKey]?.naturalDimensions || { width: 800, height: 800 };
+      const txResult = buildTransmissionResultFromJob({
+        auditId: job.audit_id,
+        jobData: job,
+        category,
+        endpoint: getN8nWebhookUrl(),
+        imageDimensions: dims
+      });
+      if (!txResult) return false;
+
+      const normalized = normalizeN8nAuditResponse(
+        txResult.rawResponse || txResult.rawNormalized || txResult,
+        category
+      );
+      const resolvedDriveId = txResult.driveId || normalized.drive_id;
+      const resolvedDriveUrl =
+        validateHttpsDriveUrl(txResult.driveUrl || normalized.drive_url || '') || undefined;
+      const resolvedAnnotatedImage =
+        resolvedDriveUrl || normalized.annotated_image || txResult.annotatedImageUrl || null;
+      const finalDims =
+        (normalized.dimensionsExplicit && normalized.dimensions) || dims || normalized.dimensions || { width: 800, height: 800 };
+      const finalBoxes =
+        normalized.boxes && normalized.boxes.length > 0
+          ? normalizeN8nBoxes(normalized.boxes, finalDims.width, finalDims.height)
+          : txResult.boxes || [];
+
+      setAisleSessions((prev) => {
+        const cur = prev[bayKey];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [bayKey]: {
+            ...cur,
+            status: 'done',
+            auditId: job.audit_id || cur.auditId,
+            jobStatus: 'completed',
+            processingStage: 'analysis_complete',
+            isNetworkInterrupted: false,
+            isManualFallback: false,
+            driveId: resolvedDriveId,
+            driveUrl: resolvedDriveUrl,
+            counts: { ...normalized.counts },
+            rawCounts: { ...normalized.counts },
+            originalAiCounts: { ...normalized.counts },
+            totalFacings: normalized.total_facings,
+            annotatedPhotoUrl: resolvedAnnotatedImage,
+            boxes: finalBoxes,
+            rawBoxes: normalized.boxes || [],
+            planRows: normalized.planRows,
+            rowsFound: normalized.rowsFound,
+            unmappedBrands: normalized.unmappedBrands,
+            naturalDimensions: finalDims,
+            errorMessage: undefined,
+            n8nStatus: {
+              ...txResult,
+              counts: normalized.counts,
+              totalFacings: normalized.total_facings,
+              needsReview: normalized.needs_review,
+              annotatedImageUrl: resolvedAnnotatedImage || undefined,
+              planRows: normalized.planRows,
+              rowsFound: normalized.rowsFound,
+              unmappedBrands: normalized.unmappedBrands
+            }
+          }
+        };
+      });
+      return true;
+    },
+    [category]
+  );
+
+  // Persist active multi-bay audit state (without bulky base64) so page refreshes resume without re-submitting photos
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (step === 'CATEGORY_COMPLETE' || step === 'SCORECARD') return;
+    const activeBays = Object.values(aisleSessions);
+    const hasMeaningfulState = activeBays.some(
+      (s) => Boolean(s.auditId) || s.status !== 'idle' || Boolean(s.capturedPhotoUrl)
+    );
+    if (!hasMeaningfulState) return;
+
+    try {
+      const snapshot = {
+        savedAt: Date.now(),
+        step,
+        aisleMode,
+        currentAisle,
+        posmActiveBayKey,
+        bays: activeBays.map((s) => ({
+          key: s.key,
+          label: s.label,
+          status: s.status,
+          auditId: s.auditId,
+          jobStatus: s.jobStatus,
+          processingStage: s.processingStage,
+          driveId: s.driveId,
+          driveUrl: s.driveUrl,
+          isNetworkInterrupted: Boolean(s.isNetworkInterrupted),
+          isManualFallback: Boolean(s.isManualFallback),
+          errorMessage: s.errorMessage,
+          capturedFileName: s.capturedFileName,
+          capturedPhotoUrl:
+            s.capturedPhotoUrl && !s.capturedPhotoUrl.startsWith('data:') && !s.capturedPhotoUrl.startsWith('blob:')
+              ? s.capturedPhotoUrl
+              : undefined,
+          annotatedPhotoUrl:
+            s.annotatedPhotoUrl && !s.annotatedPhotoUrl.startsWith('data:') && !s.annotatedPhotoUrl.startsWith('blob:')
+              ? s.annotatedPhotoUrl
+              : s.driveUrl || undefined,
+          naturalDimensions: s.naturalDimensions,
+          seam: s.seam || null,
+          shotWithGuide: Boolean(s.shotWithGuide),
+          rawCounts: s.rawCounts,
+          counts: s.counts,
+          originalAiCounts: s.originalAiCounts,
+          totalFacings: s.totalFacings,
+          boxes: s.boxes,
+          rawBoxes: s.rawBoxes,
+          planRows: s.planRows,
+          rowsFound: s.rowsFound,
+          unmappedBrands: s.unmappedBrands,
+          analysisStartTime: s.analysisStartTime,
+          analysisDurationSeconds: s.analysisDurationSeconds
+        }))
+      };
+      localStorage.setItem(activeSessionStorageKey, JSON.stringify(snapshot));
+    } catch {
+      // Ignore storage quota issues; raw captures live in IndexedDB
+    }
+  }, [activeSessionStorageKey, step, aisleMode, currentAisle, posmActiveBayKey, aisleSessions]);
+
+  // Reconnect to existing backend vision job by auditId without re-uploading any photograph
+  const handleReconnectAuditStatus = useCallback(
+    async (targetBayKey?: string) => {
+      const currentMap = aisleSessionsRef.current;
+      const targets = targetBayKey
+        ? [currentMap[targetBayKey]].filter(Boolean)
+        : Object.values(currentMap).filter(
+            (s) =>
+              Boolean(s.auditId) &&
+              (Boolean(s.isNetworkInterrupted) ||
+                s.status === 'analysing' ||
+                s.status === 'uploading' ||
+                s.jobStatus === 'submitted' ||
+                s.jobStatus === 'processing')
+          );
+
+      for (const session of targets) {
+        if (!session?.auditId) continue;
+        const bayKey = session.key;
+        const auditId = session.auditId;
+
+        setAisleSessions((prev) => ({
+          ...prev,
+          [bayKey]: {
+            ...prev[bayKey],
+            status: 'analysing',
+            isNetworkInterrupted: false,
+            processingStage: 'ai_analysis_in_progress',
+            errorMessage: undefined
+          }
+        }));
+
+        let recovered = false;
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const job = await fetchAuditVisionJobStatus(auditId);
+          if (job.found && job.status === 'completed' && (job.result || job.drive_url)) {
+            hydrateBayFromJob(bayKey, job);
+            recovered = true;
+            break;
+          }
+          if (job.found && job.recoverable_abandoned_claim) {
+            setAisleSessions((prev) => ({
+              ...prev,
+              [bayKey]: {
+                ...prev[bayKey],
+                status: 'error',
+                jobStatus: 'submitted',
+                processingStage: 'upload_interrupted',
+                isNetworkInterrupted: false,
+                errorMessage:
+                  'Upload dropped before reaching Vision AI. Tap Retry Vision AI to send this photo once.'
+              }
+            }));
+            recovered = true;
+            break;
+          }
+          if (job.found && job.status === 'failed') {
+            setAisleSessions((prev) => ({
+              ...prev,
+              [bayKey]: {
+                ...prev[bayKey],
+                status: 'error',
+                jobStatus: 'failed',
+                processingStage: 'failed',
+                isNetworkInterrupted: false,
+                errorMessage:
+                  job.error_message || "Couldn't analyze this photo. Retry or enter facings manually."
+              }
+            }));
+            recovered = true;
+            break;
+          }
+          if (job.persistentStoreUnavailable) {
+            setAisleSessions((prev) => ({
+              ...prev,
+              [bayKey]: {
+                ...prev[bayKey],
+                status: 'error',
+                isNetworkInterrupted: true,
+                processingStage: 'interrupted',
+                errorMessage:
+                  job.error_message ||
+                  'Audit status service temporarily unavailable. Tap Reconnect in a moment.'
+              }
+            }));
+            recovered = true;
+            break;
+          }
+          if (job.networkError) {
+            setAisleSessions((prev) => ({
+              ...prev,
+              [bayKey]: {
+                ...prev[bayKey],
+                status: 'error',
+                isNetworkInterrupted: true,
+                processingStage: 'interrupted',
+                errorMessage: 'Connection still offline. Tap Reconnect when signal returns.'
+              }
+            }));
+            recovered = true;
+            break;
+          }
+          if (attempt < 4) {
+            await new Promise((r) => setTimeout(r, 3000));
+          }
+        }
+
+        if (!recovered) {
+          setAisleSessions((prev) => ({
+            ...prev,
+            [bayKey]: {
+              ...prev[bayKey],
+              status: 'error',
+              jobStatus: 'processing',
+              processingStage: 'interrupted',
+              isNetworkInterrupted: true,
+              errorMessage:
+                'Vision AI is still processing this audit in n8n. Tap Reconnect in a few seconds to check without re-uploading.'
+            }
+          }));
+        }
+      }
+    },
+    [hydrateBayFromJob]
+  );
+
+  // Restore saved in-flight/interrupted/completed session on page refresh without resubmitting photos
+  const restoredSessionKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (typeof window === 'undefined' || existingAudit) return;
+    if (restoredSessionKeyRef.current === activeSessionStorageKey) return;
+    restoredSessionKeyRef.current = activeSessionStorageKey;
+
+    try {
+      const raw = localStorage.getItem(activeSessionStorageKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !Array.isArray(parsed.bays) || parsed.bays.length === 0) return;
+
+      const restoredSessions: Record<string, AisleSession> = {};
+      const baysToReconnect: string[] = [];
+
+      for (const b of parsed.bays) {
+        if (!b || !b.key) continue;
+        const wasRunning = b.status === 'analysing' || b.status === 'uploading';
+        const needsResume = Boolean(
+          b.auditId &&
+            (wasRunning ||
+              b.isNetworkInterrupted ||
+              b.jobStatus === 'submitted' ||
+              b.jobStatus === 'processing')
+        );
+        if (needsResume) baysToReconnect.push(b.key);
+
+        restoredSessions[b.key] = {
+          key: b.key,
+          label: b.label || b.key,
+          status: needsResume ? 'error' : b.status || 'idle',
+          auditId: b.auditId,
+          jobStatus: b.jobStatus,
+          processingStage: needsResume ? 'interrupted' : b.processingStage,
+          driveId: b.driveId,
+          driveUrl: b.driveUrl,
+          isNetworkInterrupted: needsResume,
+          isManualFallback: Boolean(b.isManualFallback),
+          errorMessage: needsResume
+            ? 'Session resumed after page reload — checking existing Vision AI audit.'
+            : b.errorMessage,
+          capturedFile: null,
+          capturedPhotoUrl: b.capturedPhotoUrl || null,
+          capturedFileName: b.capturedFileName || null,
+          naturalDimensions: b.naturalDimensions || { width: 800, height: 800 },
+          annotatedPhotoUrl: b.annotatedPhotoUrl || b.driveUrl || null,
+          rawCounts: b.rawCounts || {},
+          counts: b.counts || {},
+          originalAiCounts: b.originalAiCounts || {},
+          totalFacings: b.totalFacings ?? null,
+          boxes: b.boxes || [],
+          rawBoxes: b.rawBoxes || [],
+          planRows: b.planRows,
+          rowsFound: b.rowsFound,
+          unmappedBrands: b.unmappedBrands,
+          seam: b.seam || null,
+          shotWithGuide: Boolean(b.shotWithGuide),
+          n8nStatus: null,
+          analysisStartTime: b.analysisStartTime || null,
+          analysisDurationSeconds: b.analysisDurationSeconds || 0
+        };
+      }
+
+      if (Object.keys(restoredSessions).length === 0) return;
+
+      setAisleSessions(restoredSessions);
+      if (parsed.aisleMode === 'multi' || parsed.aisleMode === 'single') {
+        setAisleMode(parsed.aisleMode);
+      }
+      if (parsed.currentAisle && restoredSessions[parsed.currentAisle]) {
+        setCurrentAisle(parsed.currentAisle);
+      }
+      if (parsed.posmActiveBayKey && restoredSessions[parsed.posmActiveBayKey]) {
+        setPosmActiveBayKey(parsed.posmActiveBayKey);
+      }
+      if (parsed.step === 'POSM' || parsed.step === 'RESULTS') {
+        setStep(parsed.step);
+      } else if (parsed.step === 'CAPTURE' && baysToReconnect.length > 0) {
+        setStep('POSM');
+      }
+
+      // Reload captured image previews from IndexedDB & poll existing backend job status
+      for (const b of parsed.bays) {
+        if (b?.auditId) {
+          getPhotoFromIndexedDB(`bay_${b.auditId}`)
+            .then((storedDataUrl) => {
+              if (!storedDataUrl) return;
+              setAisleSessions((prev) =>
+                prev[b.key] && !prev[b.key].capturedPhotoUrl
+                  ? { ...prev, [b.key]: { ...prev[b.key], capturedPhotoUrl: storedDataUrl } }
+                  : prev
+              );
+            })
+            .catch(() => {});
+        }
+      }
+
+      if (baysToReconnect.length > 0) {
+        setTimeout(() => {
+          baysToReconnect.forEach((bk) => {
+            void handleReconnectAuditStatus(bk);
+          });
+        }, 120);
+      }
+    } catch {
+      // Ignore corrupt session snapshots
+    }
+  }, [activeSessionStorageKey, existingAudit, handleReconnectAuditStatus]);
+
+  // 2. Single-flight Async Upload & Analysis Handler (Protected by auditId idempotency & generation token)
   const startAsyncBayAnalysis = useCallback(
     async (
       targetAisle: string,
       file: File | null,
       dataUrl: string,
-      seamOpts: { seam?: SeamInfo | null; shotWithGuide?: boolean; captureDims?: { width: number; height: number } } = {}
+      seamOpts: {
+        seam?: SeamInfo | null;
+        shotWithGuide?: boolean;
+        captureDims?: { width: number; height: number };
+        auditId?: string;
+        allowFailedRetry?: boolean;
+      } = {}
     ) => {
+      const existingSession = aisleSessionsRef.current[targetAisle];
+
+      // Hard single-flight guard: never launch a second upload for an already running bay
+      if (existingSession?.status === 'analysing' || existingSession?.status === 'uploading') {
+        return;
+      }
+      if (existingSession?.status === 'done' && existingSession.auditId && !seamOpts.allowFailedRetry) {
+        return;
+      }
+
       const startTime = Date.now();
       const nextToken = (captureGenRef.current[targetAisle] || 0) + 1;
       captureGenRef.current[targetAisle] = nextToken;
 
-      // Immediately set status to analysing
+      const auditId =
+        seamOpts.auditId ||
+        existingSession?.auditId ||
+        generateAuditSubmissionId({
+          visitId,
+          outletId: outlet.id,
+          category,
+          bayKey: targetAisle
+        });
+
+      if (dataUrl && (dataUrl.startsWith('data:') || dataUrl.startsWith('blob:'))) {
+        void savePhotoToIndexedDB(`bay_${auditId}`, visitId, dataUrl);
+      }
+
+      // Immediately set status to analysing with initial stage
       setAisleSessions((prev) => ({
         ...prev,
         [targetAisle]: {
@@ -1931,6 +2384,10 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
             analysisDurationSeconds: 0
           }),
           status: 'analysing',
+          auditId,
+          jobStatus: 'submitted',
+          processingStage: 'preparing_image',
+          isNetworkInterrupted: false,
           isManualFallback: false,
           capturedFile: file,
           capturedPhotoUrl: dataUrl,
@@ -1944,12 +2401,13 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       }));
 
       try {
-        console.log(`[Bay ${targetAisle}] Starting transmission to n8n...`);
+        console.log(`[Bay ${targetAisle}] Starting idempotent transmission (${auditId}) to n8n...`);
         const latestGps = gpsCoordsRef.current;
         const latestLabel = aisleSessionsRef.current[targetAisle]?.label || targetAisle;
         const result = await sendAuditToN8n(
           file || dataUrl,
           {
+            auditId,
             outletId: outlet.id,
             outletName: outlet.name,
             accountName: outlet.name.split(' - ')[0] || outlet.name,
@@ -1985,13 +2443,81 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                 }
               : undefined
           },
-          90000,
-          seamOpts.captureDims || { width: 800, height: 800 }
+          180000,
+          seamOpts.captureDims || { width: 800, height: 800 },
+          {
+            auditId,
+            visitId,
+            bayKey: targetAisle,
+            allowFailedRetry: seamOpts.allowFailedRetry,
+            onStageChange: (stage) => {
+              if (captureGenRef.current[targetAisle] !== nextToken) return;
+              setAisleSessions((prev) =>
+                prev[targetAisle]
+                  ? {
+                      ...prev,
+                      [targetAisle]: {
+                        ...prev[targetAisle],
+                        processingStage: stage
+                      }
+                    }
+                  : prev
+              );
+            }
+          }
         );
 
         // Guard against stale response from superseded retake or manual fallback
         if (captureGenRef.current[targetAisle] !== nextToken) {
           console.log(`[Bay ${targetAisle}] Dropping stale AI response (token ${nextToken}).`);
+          return;
+        }
+
+        const duration = Math.round((Date.now() - startTime) / 1000);
+
+        // Timeout, gateway error, or post-upload network drop: preserve auditId and allow clean reconnect without re-uploading
+        if (result.isNetworkInterrupted) {
+          setAisleSessions((prev) => ({
+            ...prev,
+            [targetAisle]: {
+              ...prev[targetAisle],
+              status: 'error',
+              auditId: result.auditId || auditId,
+              jobStatus: result.jobStatus || 'processing',
+              processingStage: 'interrupted',
+              isNetworkInterrupted: true,
+              isManualFallback: false,
+              driveId: result.driveId || prev[targetAisle]?.driveId,
+              driveUrl: result.driveUrl || prev[targetAisle]?.driveUrl,
+              errorMessage:
+                result.message ||
+                'Network interrupted — reconnect to retrieve existing audit results without re-uploading.',
+              n8nStatus: result,
+              analysisDurationSeconds: duration
+            }
+          }));
+          return;
+        }
+
+        // Pre-upload interruption: photo never reached n8n, allow clean single retry with Retry button
+        if (result.recoverableAbandonedClaim || result.processingStage === 'upload_interrupted') {
+          setAisleSessions((prev) => ({
+            ...prev,
+            [targetAisle]: {
+              ...prev[targetAisle],
+              status: 'error',
+              auditId: result.auditId || auditId,
+              jobStatus: 'submitted',
+              processingStage: 'upload_interrupted',
+              isNetworkInterrupted: false,
+              isManualFallback: false,
+              errorMessage:
+                result.message ||
+                'Upload did not finish before connection dropped. Tap Retry Vision AI to send once.',
+              n8nStatus: result,
+              analysisDurationSeconds: duration
+            }
+          }));
           return;
         }
 
@@ -2005,7 +2531,6 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           result.source === 'simulated_fallback' ||
           !normalized.success ||
           Boolean(result.errorDetail);
-        const duration = Math.round((Date.now() - startTime) / 1000);
 
         if (isFailed) {
           const failureMsg =
@@ -2017,6 +2542,10 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
             [targetAisle]: {
               ...prev[targetAisle],
               status: 'error',
+              auditId,
+              jobStatus: 'failed',
+              processingStage: 'failed',
+              isNetworkInterrupted: false,
               isManualFallback: false,
               counts: {},
               rawCounts: {},
@@ -2036,7 +2565,18 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           return;
         }
 
+        const extractedDrive = extractDriveFileIdAndUrl({
+          ...(result.rawNormalized || {}),
+          drive_id: result.driveId || normalized.drive_id,
+          drive_url: result.driveUrl || normalized.drive_url
+        });
+        const resolvedDriveId = result.driveId || normalized.drive_id || extractedDrive.driveId;
+        const resolvedDriveUrl =
+          validateHttpsDriveUrl(
+            result.driveUrl || normalized.drive_url || extractedDrive.driveUrl || ''
+          ) || undefined;
         const resolvedAnnotatedImage =
+          resolvedDriveUrl ||
           normalized.annotated_image ||
           result.annotatedImageUrl ||
           result.rawNormalized?.annotated_image ||
@@ -2046,21 +2586,33 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           const currentPrev = prev[targetAisle];
           const newDimensions =
             (normalized.dimensionsExplicit && normalized.dimensions) ||
+            result.payloadSummary?.sentDimensions ||
             seamOpts.captureDims ||
             currentPrev?.naturalDimensions ||
             normalized.dimensions || { width: 800, height: 800 };
+          const normalizedBoxes =
+            normalized.boxes && normalized.boxes.length > 0
+              ? normalizeN8nBoxes(normalized.boxes, newDimensions.width, newDimensions.height)
+              : result.boxes || [];
+
           return {
             ...prev,
             [targetAisle]: {
               ...currentPrev,
               status: 'done',
+              auditId,
+              jobStatus: 'completed',
+              processingStage: 'analysis_complete',
+              isNetworkInterrupted: false,
               isManualFallback: false,
+              driveId: resolvedDriveId,
+              driveUrl: resolvedDriveUrl,
               counts: { ...normalized.counts },
               rawCounts: { ...normalized.counts },
               originalAiCounts: { ...normalized.counts },
               totalFacings: normalized.total_facings,
               annotatedPhotoUrl: resolvedAnnotatedImage,
-              boxes: normalized.boxes || [],
+              boxes: normalizedBoxes,
               rawBoxes: normalized.boxes || [],
               planRows: normalized.planRows,
               rowsFound: normalized.rowsFound,
@@ -2069,6 +2621,9 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
               errorMessage: undefined,
               n8nStatus: {
                 ...result,
+                auditId,
+                driveId: resolvedDriveId,
+                driveUrl: resolvedDriveUrl,
                 counts: normalized.counts,
                 totalFacings: normalized.total_facings,
                 needsReview: normalized.needs_review,
@@ -2091,39 +2646,53 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           [targetAisle]: {
             ...prev[targetAisle],
             status: 'error',
-            errorMessage: err?.message || 'Analysis failed',
+            auditId,
+            jobStatus: 'processing',
+            processingStage: 'interrupted',
+            isNetworkInterrupted: true,
+            errorMessage:
+              err?.message ||
+              'Network interruption — tap Reconnect to check existing audit results without re-uploading.',
             analysisDurationSeconds: duration
           }
         }));
       }
     },
-    [outlet, category, userProfile, primaryLabel, priceTagOk, posmShelfSticker, posmWobblers]
+    [visitId, outlet, category, userProfile, primaryLabel, priceTagOk, posmShelfSticker, posmWobblers]
   );
 
-  // Retry Vision AI for errored or fallback bays without losing captured photos
+  // Retry strictly failed bays (delegating network-interrupted bays to status reconnect without re-upload)
   const handleRetryAiAnalysis = useCallback(() => {
-    const targets = Object.values(aisleSessions).filter(
+    const allBays = Object.values(aisleSessions);
+    const interruptedTargets = allBays.filter((s) => Boolean(s.isNetworkInterrupted) && Boolean(s.auditId));
+    if (interruptedTargets.length > 0) {
+      interruptedTargets.forEach((s) => {
+        void handleReconnectAuditStatus(s.key);
+      });
+    }
+
+    const failedTargets = allBays.filter(
       (s) =>
-        s.capturedPhotoUrl &&
+        Boolean(s.capturedPhotoUrl) &&
+        !s.isNetworkInterrupted &&
         (s.status === 'error' ||
           s.isManualFallback ||
           s.n8nStatus?.source === 'simulated_fallback' ||
           s.n8nStatus?.source === 'manual_fallback')
     );
-    const list =
-      targets.length > 0
-        ? targets
-        : Object.values(aisleSessions).filter((s) => Boolean(s.capturedPhotoUrl));
-    list.forEach((s) => {
+
+    failedTargets.forEach((s) => {
       if (s.capturedPhotoUrl) {
-        startAsyncBayAnalysis(s.key, s.capturedFile, s.capturedPhotoUrl, {
+        void startAsyncBayAnalysis(s.key, s.capturedFile, s.capturedPhotoUrl, {
           seam: s.seam ?? null,
           shotWithGuide: Boolean(s.shotWithGuide),
-          captureDims: s.naturalDimensions
+          captureDims: s.naturalDimensions,
+          auditId: s.auditId,
+          allowFailedRetry: true
         });
       }
     });
-  }, [aisleSessions, startAsyncBayAnalysis]);
+  }, [aisleSessions, startAsyncBayAnalysis, handleReconnectAuditStatus]);
 
   // Manual fallback escape hatch from Screen 08 (never writes fake DEFAULT_AI_COUNTS)
   const activateManualFallbackForInFlightBays = useCallback(() => {
@@ -2216,6 +2785,12 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         [bayKey]: {
           ...s,
           status: 'idle',
+          auditId: undefined,
+          jobStatus: undefined,
+          processingStage: undefined,
+          driveId: undefined,
+          driveUrl: undefined,
+          isNetworkInterrupted: false,
           isManualFallback: false,
           capturedFile: null,
           capturedPhotoUrl: null,
@@ -2317,35 +2892,50 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
   /** Rep tapped Confirm: store seam, send photo for background AI analysis, then advance to the next bay or finish to Questionnaire. */
   const handleConfirmUpload = (proceedToNextBay: boolean = false) => {
-    if (!pendingCapture) return;
-    const { bayKey, file, dataUrl, width, height, shotWithGuide, isRetake } = pendingCapture;
-    const captureDims = width && height ? { width, height } : undefined;
+    if (!pendingCapture || confirmSubmittingRef.current) return;
+    confirmSubmittingRef.current = true;
+    setIsConfirmingUpload(true);
 
-    startAsyncBayAnalysis(bayKey, file, dataUrl, { seam: pendingSeam, shotWithGuide, captureDims });
-
-    // If a middle bay was re-shot, re-measure seam with right neighbour
-    const nextKey = nextCapturedBayKey(bayKey);
-    const nextUrl = nextKey ? aisleSessions[nextKey]?.capturedPhotoUrl : null;
-    if (nextKey && nextUrl) {
-      const nextShotWithGuide = Boolean(aisleSessions[nextKey]?.shotWithGuide);
-      estimateSeam(dataUrl, nextUrl, bayKey, nextKey, { shotWithGuide: nextShotWithGuide }).then((seam) => {
-        setAisleSessions((prev) => (prev[nextKey] ? { ...prev, [nextKey]: { ...prev[nextKey], seam } } : prev));
+    try {
+      const { bayKey, file, dataUrl, width, height, shotWithGuide, isRetake } = pendingCapture;
+      const captureDims = width && height ? { width, height } : undefined;
+      const newAuditId = generateAuditSubmissionId({
+        visitId,
+        outletId: outlet.id,
+        category,
+        bayKey
       });
-    }
 
-    pendingDataUrlRef.current = null;
-    setPendingCapture(null);
-    setPendingSeam(null);
-    setShowAlignmentCheck(false);
-    setShowPostCapturePrompt(false);
+      void startAsyncBayAnalysis(bayKey, file, dataUrl, {
+        seam: pendingSeam,
+        shotWithGuide,
+        captureDims,
+        auditId: newAuditId
+      });
 
-    if (isRetake) {
-      setRetakeBayKey(null);
-      setCameraStreamActive(false);
-      setPosmActiveBayKey(bayKey);
-      setStep('POSM');
-      return;
-    }
+      // If a middle bay was re-shot, re-measure seam with right neighbour
+      const nextKey = nextCapturedBayKey(bayKey);
+      const nextUrl = nextKey ? aisleSessions[nextKey]?.capturedPhotoUrl : null;
+      if (nextKey && nextUrl) {
+        const nextShotWithGuide = Boolean(aisleSessions[nextKey]?.shotWithGuide);
+        estimateSeam(dataUrl, nextUrl, bayKey, nextKey, { shotWithGuide: nextShotWithGuide }).then((seam) => {
+          setAisleSessions((prev) => (prev[nextKey] ? { ...prev, [nextKey]: { ...prev[nextKey], seam } } : prev));
+        });
+      }
+
+      pendingDataUrlRef.current = null;
+      setPendingCapture(null);
+      setPendingSeam(null);
+      setShowAlignmentCheck(false);
+      setShowPostCapturePrompt(false);
+
+      if (isRetake) {
+        setRetakeBayKey(null);
+        setCameraStreamActive(false);
+        setPosmActiveBayKey(bayKey);
+        setStep('POSM');
+        return;
+      }
 
     // Multiple Aisle flow: advance to the next uncaptured bay or dynamically allocate Bay 3, Bay 4, ...
     if (aisleMode === 'multi' && proceedToNextBay) {
@@ -2401,6 +2991,10 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     setCurrentAisle(bayKey);
     setPosmActiveBayKey(bayKey);
     setStep('POSM');
+    } finally {
+      confirmSubmittingRef.current = false;
+      setIsConfirmingUpload(false);
+    }
   };
 
   /** Rep rejected the photo: discard it and return to the camera for the same bay. */
@@ -3037,9 +3631,14 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         key,
         label: s.label,
         status: finalStatus,
+        auditId: s.auditId,
+        jobStatus: s.jobStatus,
+        processingStage: s.processingStage,
+        driveId: s.driveId,
+        driveUrl: validateHttpsDriveUrl(s.driveUrl || '') || undefined,
         capturedPhotoUrl: s.capturedPhotoUrl || undefined,
         capturedFileName: s.capturedFileName || undefined,
-        annotatedPhotoUrl: s.annotatedPhotoUrl || undefined,
+        annotatedPhotoUrl: s.annotatedPhotoUrl || s.driveUrl || undefined,
         rawCounts: s.rawCounts,
         counts: s.counts,
         originalAiCounts: s.originalAiCounts,
@@ -3058,8 +3657,18 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
     const firstCompletedKey = completedAisles[0] || Object.keys(aisleSessions)[0];
     const primaryCompleted = aisleSessions[firstCompletedKey] || aisleSessions[currentAisle];
+    const primaryDriveInfo = extractDriveFileIdAndUrl(primaryCompleted?.n8nStatus || {});
+    const primaryDriveId = primaryCompleted?.driveId || primaryDriveInfo.driveId || '';
+    const primaryDriveUrl =
+      validateHttpsDriveUrl(
+        primaryCompleted?.driveUrl ||
+          primaryDriveInfo.driveUrl ||
+          primaryCompleted?.annotatedPhotoUrl ||
+          primaryCompleted?.capturedPhotoUrl ||
+          ''
+      ) || '';
     const primaryPhoto =
-      primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto;
+      primaryDriveUrl || primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto;
 
     const baySummaryStr = completedAisles
       .map((k) => `${aisleSessions[k]?.label || k}: ${aisleSessions[k]?.totalFacings ?? 0}f`)
@@ -3125,9 +3734,14 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       completedAisles.some((k) => Boolean(aisleSessions[k]?.n8nStatus?.needsReview)) ||
       complianceResult.unmappedBrands.length > 0;
 
+    const auditId = primaryCompleted?.auditId || `${visitId}|${category}`;
+
     const record: CategoryAuditRecord = {
       outletId: outlet.id,
       visitId,
+      auditId,
+      driveId: primaryDriveId || undefined,
+      driveUrl: primaryDriveUrl || undefined,
       category,
       priceTagOk,
       posmShelfSticker,
@@ -3146,8 +3760,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       primarySharePct: primarySharePct,
       shareOfShelfPct: primarySharePct,
       shareOfShelfLabel: primaryLabel,
-      photoUrl: primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto,
-      annotatedPhotoUrl: primaryCompleted?.annotatedPhotoUrl || undefined,
+      photoUrl: primaryCompleted?.capturedPhotoUrl || primaryDriveUrl || fallbackShelfPhoto,
+      annotatedPhotoUrl: primaryDriveUrl || primaryCompleted?.annotatedPhotoUrl || undefined,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       auditDurationSeconds: elapsedSeconds,
       aisles: serializedAisles,
@@ -3157,7 +3771,6 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       unmappedBrands: complianceResult.unmappedBrands
     };
 
-    const auditId = `${visitId}|${category}`;
     const dohaDate = getDohaDateKey();
 
     const transformContext = {
@@ -3176,6 +3789,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
     const auditRecordForSync = {
       auditId,
+      driveId: primaryDriveId,
+      driveUrl: primaryDriveUrl,
       timestamp: new Date().toISOString(),
       outletId: outlet.id,
       sapCode: outlet.code || '',
@@ -3197,8 +3812,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       posmShelfSticker,
       posmWobblers,
       needsReview: needsReviewFlag,
-      photoUrl: primaryPhoto,
-      annotatedImage: primaryCompleted?.annotatedPhotoUrl || primaryPhoto,
+      photoUrl: primaryDriveUrl,
+      annotatedImage: primaryDriveUrl,
       planogramCompliance: complianceResult,
       editedByRep: complianceResult.editedByRep,
       unmappedBrands: complianceResult.unmappedBrands
@@ -3216,6 +3831,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
     const sheetRowPayload = {
       auditId,
+      driveId: primaryDriveId,
+      driveUrl: primaryDriveUrl,
       timestamp: new Date().toLocaleString(),
       outletId: outlet.id,
       outletName: outlet.name,
@@ -3238,7 +3855,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       posmShelfSticker,
       posmWobblers,
       needsReview: needsReviewFlag,
-      photoDataUrl: primaryPhoto,
+      photoUrl: primaryDriveUrl,
+      photoDataUrl: primaryDriveUrl || (primaryPhoto.startsWith('data:image') ? primaryPhoto : ''),
       replyText: `${outlet.name} - ${category} (${completedAisles.length} bays completed)`
     };
 
@@ -3272,6 +3890,14 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         console.warn('Background sheet auto-save note:', err);
         setSyncError(err?.message || 'Auto-sync network error');
       });
+
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(activeSessionStorageKey);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
 
     // Save audit into app state and celebrate Category Completion (Screen 15)
     onSaveAudit(record, true);
@@ -3307,7 +3933,20 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       const firstCompletedKey = completedAisles[0] || Object.keys(aisleSessions)[0];
       const primaryCompleted = aisleSessions[firstCompletedKey] || aisleSessions[currentAisle];
       const coords = gpsCoordsRef.current;
-      const auditId = `${visitId}|${category}`;
+      const auditId = primaryCompleted?.auditId || `${visitId}|${category}`;
+      const retryDriveInfo = extractDriveFileIdAndUrl(primaryCompleted?.n8nStatus || {});
+      const retryDriveId = primaryCompleted?.driveId || retryDriveInfo.driveId || '';
+      const retryDriveUrl =
+        validateHttpsDriveUrl(
+          primaryCompleted?.driveUrl ||
+            retryDriveInfo.driveUrl ||
+            primaryCompleted?.annotatedPhotoUrl ||
+            primaryCompleted?.capturedPhotoUrl ||
+            ''
+        ) || '';
+      const retryPhotoFallback =
+        retryDriveUrl || primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || '';
+
       const res = await orchestrateAuditSaveSync({
         auditId,
         visitId,
@@ -3331,11 +3970,13 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         },
         auditRecordForSync: {
           auditId,
+          driveId: retryDriveId,
+          driveUrl: retryDriveUrl,
           timestamp: new Date().toISOString(),
           outletId: outlet.id,
           sapCode: outlet.code || '',
           outletName: outlet.name,
-          accountName: outlet.name.split(' - ')[0] || outlet.name,
+          accountName: outlet.account || outlet.name.split(' - ')[0] || outlet.name,
           outletCode: outlet.code || outlet.id,
           category,
           repId: userProfile?.repId || '#9',
@@ -3352,8 +3993,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           posmShelfSticker,
           posmWobblers,
           needsReview: false,
-          photoUrl: primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto,
-          annotatedImage: primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto
+          photoUrl: retryDriveUrl,
+          annotatedImage: retryDriveUrl
         },
         visitMetadata: {
           date: getDohaDateKey(),
@@ -3366,6 +4007,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         },
         sheetRowPayload: {
           auditId,
+          driveId: retryDriveId,
+          driveUrl: retryDriveUrl,
           timestamp: new Date().toLocaleString(),
           outletId: outlet.id,
           outletName: outlet.name,
@@ -3387,7 +4030,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           posmShelfSticker,
           posmWobblers,
           needsReview: false,
-          photoDataUrl: primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto,
+          photoUrl: retryDriveUrl,
+          photoDataUrl: retryDriveUrl || (retryPhotoFallback.startsWith('data:image') ? retryPhotoFallback : ''),
           replyText: `${outlet.name} - ${category} (retry)`
         },
         forceRetry: true
@@ -3841,15 +4485,26 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           {/* Immersive Viewfinder Container */}
           <div className="order-1 md:order-2 flex-1 flex flex-col min-h-0 relative bg-black md:m-3 md:rounded-3xl overflow-hidden border-b md:border border-white/10">
             {/* Floating Top Camera Bar */}
-            <div className="absolute top-3 left-3 right-3 z-30 flex items-center justify-between gap-2 pointer-events-none">
+            <div className="absolute top-[max(0.75rem,env(safe-area-inset-top,0.75rem))] left-3 right-3 z-[35] flex items-center justify-between gap-2 pointer-events-none">
               <div className="flex items-center gap-2 pointer-events-auto min-w-0">
                 <button
                   type="button"
-                  onClick={() => setStep('SETUP')}
+                  onClick={() => {
+                    pendingDataUrlRef.current = null;
+                    setPendingCapture(null);
+                    setPendingSeam(null);
+                    setIsMeasuringSeam(false);
+                    setShowAlignmentCheck(false);
+                    setCameraErrorNotice(null);
+                    autoCaptureTriggeredRef.current = false;
+                    levelHoldStartTimeRef.current = null;
+                    setStep('SETUP');
+                  }}
                   aria-label="Back to Capture Setup"
-                  className="w-9 h-9 rounded-full bg-[#020D1F]/80 backdrop-blur-md border border-white/15 flex items-center justify-center text-white cursor-pointer active:scale-95 shrink-0"
+                  className="h-9 px-3 rounded-full bg-[#020D1F]/85 backdrop-blur-md border border-white/25 hover:border-[#00C8FF] flex items-center justify-center gap-1 text-white text-xs font-bold cursor-pointer active:scale-95 shrink-0 shadow-lg"
                 >
-                  <ChevronLeft size={18} />
+                  <ChevronLeft size={16} strokeWidth={2.5} />
+                  <span>Back</span>
                 </button>
                 <div className="px-3 py-1.5 rounded-full bg-[#020D1F]/80 backdrop-blur-md border border-[#104878] text-[11px] font-bold text-[#00C8FF] truncate">
                   {currentSession?.label || 'Bay 1'} &bull; {category}
@@ -4206,10 +4861,21 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                       )}
                     </div>
 
-                    <div className="absolute top-0 left-0 right-0 p-3 bg-gradient-to-b from-black/85 to-transparent flex items-center justify-between pointer-events-auto z-10">
-                      <span className="text-xs font-extrabold uppercase tracking-wider text-white">
-                        {label} &bull; Confirm Photo
-                      </span>
+                    <div className="absolute top-0 left-0 right-0 pt-[max(0.75rem,env(safe-area-inset-top,0.75rem))] px-3 pb-3 bg-gradient-to-b from-black/85 to-transparent flex items-center justify-between pointer-events-auto z-10 gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={handleDiscardPending}
+                          aria-label="Back to camera viewfinder"
+                          className="h-9 px-3 rounded-full bg-[#020D1F]/85 backdrop-blur-md border border-white/25 hover:border-[#00C8FF] flex items-center justify-center gap-1 text-white text-xs font-bold cursor-pointer active:scale-95 shrink-0 shadow-lg"
+                        >
+                          <ChevronLeft size={16} strokeWidth={2.5} />
+                          <span>Back</span>
+                        </button>
+                        <span className="text-xs font-extrabold uppercase tracking-wider text-white truncate">
+                          {label} &bull; Confirm Photo
+                        </span>
+                      </div>
                       <div className="flex items-center gap-2">
                         {prevKey && seam && !isMeasuringSeam && prevSession?.capturedPhotoUrl && (
                           <button
@@ -4329,7 +4995,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                       <button
                         type="button"
                         onClick={() => handleConfirmUpload(true)}
-                        disabled={isMeasuringSeam}
+                        disabled={isMeasuringSeam || isConfirmingUpload}
                         className="h-12 px-3.5 flex-1 rounded-full bg-[#008DFF]/20 border border-[#00C8FF]/60 text-[#00C8FF] font-bold text-xs flex items-center justify-center gap-1 cursor-pointer active:scale-95 disabled:opacity-50 whitespace-nowrap"
                       >
                         <Plus size={15} strokeWidth={2.6} />
@@ -4340,7 +5006,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                     <button
                       type="button"
                       onClick={() => handleConfirmUpload(needsMandatoryNext)}
-                      disabled={isMeasuringSeam}
+                      disabled={isMeasuringSeam || isConfirmingUpload}
                       aria-label={needsMandatoryNext ? `Save & Capture ${nextBayLabel}` : 'Confirm Photo & Start Analysis'}
                       className="h-13 flex-1 rounded-full btn-electric-blue text-white font-bold text-sm flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 disabled:opacity-50 whitespace-nowrap"
                     >
@@ -4392,42 +5058,65 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       )}
 
       {/* ================= SCREENS 08–13: QUESTIONNAIRE + LIVE VISION AI ================= */}
-      {step === 'POSM' && (
-        <QuestionnaireRenderer
-          category={category}
-          outletId={outlet.id}
-          visitId={visitId}
-          isAiRunning={inFlightAisles.length > 0}
-          hasAiError={erroredAisles.length > 0}
-          aiErrorMessage={
-            erroredAisles.length > 0
-              ? aisleSessions[erroredAisles[0]]?.errorMessage
-              : undefined
-          }
-          aiProgressPercent={Math.min(
-            95,
-            Math.round((completedAisles.length / Math.max(1, capturedAisles.length)) * 100)
-          )}
-          previewPhotoUrl={
-            aisleSessions[posmActiveBayKey]?.capturedPhotoUrl ||
-            capturedBaySessions[0]?.capturedPhotoUrl ||
-            fallbackShelfPhoto
-          }
-          onRetryAi={handleRetryAiAnalysis}
-          onSkipWaitToManual={activateManualFallbackForInFlightBays}
-          onComplete={(answers, newProducts) => {
-            setQuestionnaireAnswers(answers);
-            setQuestionnaireNewProducts(newProducts);
-            if (answers.os_price_tag_ok !== undefined) setPriceTagOk(answers.os_price_tag_ok === 'Yes');
-            if (answers.os_shelf_strip !== undefined) setPosmShelfSticker(answers.os_shelf_strip === 'Yes');
-            if (answers.os_wobblers !== undefined) setPosmWobblers(answers.os_wobblers === 'Yes');
-            applySeamDeduplication();
-            setStep('RESULTS');
-            setResultsAisleView('ALL');
-          }}
-          onBackToCapture={() => setStep('CAPTURE')}
-        />
-      )}
+      {step === 'POSM' && (() => {
+        const activeSessionForStage =
+          aisleSessions[posmActiveBayKey] ||
+          (inFlightAisles[0] ? aisleSessions[inFlightAisles[0]] : undefined) ||
+          (interruptedAisles[0] ? aisleSessions[interruptedAisles[0]] : undefined) ||
+          currentSession;
+        const resolvedStage: VisionProcessingStage =
+          activeSessionForStage?.processingStage ||
+          (interruptedAisles.length > 0
+            ? 'interrupted'
+            : inFlightAisles.length > 0
+            ? 'ai_analysis_in_progress'
+            : nonInterruptedErroredAisles.length > 0
+            ? 'failed'
+            : allCapturedDone
+            ? 'analysis_complete'
+            : 'preparing_image');
+
+        const activeErrMessage =
+          nonInterruptedErroredAisles.length > 0
+            ? aisleSessions[nonInterruptedErroredAisles[0]]?.errorMessage
+            : interruptedAisles.length > 0
+            ? aisleSessions[interruptedAisles[0]]?.errorMessage
+            : undefined;
+
+        return (
+          <QuestionnaireRenderer
+            category={category}
+            outletId={outlet.id}
+            visitId={visitId}
+            isAiRunning={inFlightAisles.length > 0}
+            hasAiError={nonInterruptedErroredAisles.length > 0}
+            isNetworkInterrupted={interruptedAisles.length > 0}
+            aiErrorMessage={activeErrMessage}
+            processingStage={resolvedStage}
+            previewPhotoUrl={
+              aisleSessions[posmActiveBayKey]?.capturedPhotoUrl ||
+              capturedBaySessions[0]?.capturedPhotoUrl ||
+              fallbackShelfPhoto
+            }
+            onReconnectAi={() => {
+              void handleReconnectAuditStatus();
+            }}
+            onRetryAi={handleRetryAiAnalysis}
+            onSkipWaitToManual={activateManualFallbackForInFlightBays}
+            onComplete={(answers, newProducts) => {
+              setQuestionnaireAnswers(answers);
+              setQuestionnaireNewProducts(newProducts);
+              if (answers.os_price_tag_ok !== undefined) setPriceTagOk(answers.os_price_tag_ok === 'Yes');
+              if (answers.os_shelf_strip !== undefined) setPosmShelfSticker(answers.os_shelf_strip === 'Yes');
+              if (answers.os_wobblers !== undefined) setPosmWobblers(answers.os_wobblers === 'Yes');
+              applySeamDeduplication();
+              setStep('RESULTS');
+              setResultsAisleView('ALL');
+            }}
+            onBackToCapture={() => setStep('CAPTURE')}
+          />
+        );
+      })()}
 
       {/* ================= SCREEN 14: AI RESULTS & VERIFICATION ================= */}
       {step === 'RESULTS' && (

@@ -138,6 +138,25 @@ function isAllowedProxyTarget(candidateUrl: string, allowedHosts: string[]): boo
   }
 }
 
+function sanitizeHttpsDriveUrl(rawUrl: unknown): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('data:') || lower.startsWith('blob:') || lower.startsWith('javascript:')) {
+    return '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password) return '';
+    if (!parsed.hostname || isPrivateOrLocalHost(parsed.hostname)) return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
 function extractHostnameSafe(urlStr?: string): string {
   if (!urlStr) return '';
   try {
@@ -299,6 +318,7 @@ export function createApiApp(): express.Express {
   }
 
   const AUDIT_LOGS_FILE = path.join(DATA_DIR, 'audit_logs.json');
+  const VISION_JOBS_FILE = path.join(DATA_DIR, 'vision_jobs.json');
   const CONFIG_FILE = path.join(DATA_DIR, 'apps_script_config.json');
   const PLANOGRAMS_CACHE_FILE = path.join(DATA_DIR, 'planograms_cache.json');
   const PJP_CACHE_FILE = path.join(DATA_DIR, 'pjp_cache.json');
@@ -326,6 +346,347 @@ export function createApiApp(): express.Express {
 
   const recentAuditSyncIds = new Map<string, { timestamp: number; response: any }>();
   const AUDIT_SYNC_DEDUP_TTL_MS = 10 * 60 * 1000;
+
+  // Per-audit_id mutex queue for atomic local fallback locking alongside Apps Script LockService
+  const localJobMutexes = new Map<string, Promise<unknown>>();
+  const withAuditLock = async <T>(auditId: string, task: () => Promise<T>): Promise<T> => {
+    const prev = localJobMutexes.get(auditId) || Promise.resolve();
+    const next = prev.catch(() => undefined).then(() => task());
+    localJobMutexes.set(auditId, next);
+    try {
+      return await next;
+    } finally {
+      if (localJobMutexes.get(auditId) === next) {
+        localJobMutexes.delete(auditId);
+      }
+    }
+  };
+
+  const readLocalVisionJobs = (): Record<string, any> => {
+    try {
+      if (fs.existsSync(VISION_JOBS_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(VISION_JOBS_FILE, 'utf-8'));
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+    return {};
+  };
+
+  const writeLocalVisionJobs = (jobsMap: Record<string, any>): void => {
+    try {
+      const entries = Object.entries(jobsMap);
+      const trimmed =
+        entries.length > 500
+          ? Object.fromEntries(
+              entries
+                .sort((a, b) => String(b[1]?.updated_at || '').localeCompare(String(a[1]?.updated_at || '')))
+                .slice(0, 500)
+            )
+          : jobsMap;
+      fs.writeFileSync(VISION_JOBS_FILE, JSON.stringify(trimmed, null, 2));
+    } catch {
+      // Non-fatal on ephemeral serverless runtime
+    }
+  };
+
+  const normalizeAuditCategoryStrict = (
+    rawCat: unknown
+  ): 'edible_oil' | 'flour' | 'pasta' | '' | null => {
+    if (rawCat === undefined || rawCat === null) return '';
+    const cleaned = String(rawCat).trim().toLowerCase().replace(/[\s_-]+/g, '_');
+    if (!cleaned) return '';
+    if (cleaned === 'edible_oil' || cleaned === 'oil') return 'edible_oil';
+    if (cleaned === 'flour') return 'flour';
+    if (cleaned === 'pasta') return 'pasta';
+    return null;
+  };
+
+  const isLargeBase64Blob = (val: unknown): boolean => {
+    if (typeof val !== 'string') return false;
+    const s = val.trim();
+    if (!s) return false;
+    if (/^data:image\//i.test(s)) return true;
+    if (
+      s.length > 500 &&
+      !/^https?:\/\//i.test(s) &&
+      !s.includes(' ') &&
+      /^[A-Za-z0-9+/=_\r\n]+$/.test(s)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const IMAGE_BLOB_KEYS = new Set([
+    'annotated_image',
+    'annotatedImage',
+    'image_base64',
+    'imageBase64',
+    'base64',
+    'base64_image',
+    'processed_image',
+    'processedImage',
+    'output_image',
+    'outputImage',
+    'result_image',
+    'resultImage',
+    'photo',
+    'raw_image',
+    'rawImage',
+    'image_data'
+  ]);
+
+  const stripLargeBase64Recursive = (val: any, depth = 0): any => {
+    if (val === null || val === undefined || depth > 8) return val;
+    if (typeof val === 'string') {
+      return isLargeBase64Blob(val) ? '' : val;
+    }
+    if (typeof val !== 'object') return val;
+    if (Array.isArray(val)) {
+      return val.map((item) => stripLargeBase64Recursive(item, depth + 1));
+    }
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (k === 'rawResponse') continue;
+      if (IMAGE_BLOB_KEYS.has(k) && typeof v === 'string' && !/^https:\/\//i.test(v.trim())) {
+        out[k] = '';
+        continue;
+      }
+      if (typeof v === 'string' && isLargeBase64Blob(v)) {
+        out[k] = '';
+        continue;
+      }
+      out[k] = stripLargeBase64Recursive(v, depth + 1);
+    }
+    return out;
+  };
+
+  const sanitizeVisionResultForPersistence = (rawResult: any): any => {
+    if (!rawResult || typeof rawResult !== 'object') return null;
+    const safeDriveUrl = sanitizeHttpsDriveUrl(
+      rawResult.driveUrl || rawResult.drive_url || rawResult.annotatedImageUrl || rawResult.annotated_image
+    );
+    const stripped = stripLargeBase64Recursive(rawResult, 0);
+    if (!stripped || typeof stripped !== 'object') return null;
+    const sanitized = {
+      ...stripped,
+      ...(safeDriveUrl ? { annotatedImageUrl: safeDriveUrl, driveUrl: safeDriveUrl } : { annotatedImageUrl: '' })
+    };
+    // Enforce Google Sheets 50k cell safety margin cleanly without JSON truncation
+    const serializedLen = JSON.stringify(sanitized).length;
+    if (serializedLen > 46000) {
+      delete sanitized.meta;
+      delete sanitized.replyText;
+      if (JSON.stringify(sanitized).length > 46000 && Array.isArray(sanitized.boxes)) {
+        sanitized.boxes_omitted_for_cell_limit = true;
+        sanitized.boxes_count = sanitized.boxes.length;
+        delete sanitized.boxes;
+      }
+    }
+    return sanitized;
+  };
+
+  const isProductionRuntime =
+    process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+  const allowLocalVisionJobStore =
+    !isProductionRuntime || process.env.ALLOW_LOCAL_VISION_JOB_STORE === 'true';
+
+  const VISION_ABANDONED_PRE_UPLOAD_TTL_MS = 45 * 1000;
+  const VISION_ABANDONED_UPLOADING_TTL_MS = 90 * 1000;
+  const VISION_ACTIVE_PROCESSING_LEASE_MS = 300 * 1000;
+
+  const computeLocalVisionJobLifecycle = (rec: any) => {
+    const curStatus = String(rec?.status || '').trim().toLowerCase();
+    const curStage = String(rec?.stage || '').trim().toLowerCase();
+    const executionId = String(rec?.execution_id || '').trim();
+    const updatedMs = rec?.updated_at ? new Date(rec.updated_at).getTime() : 0;
+    const ageMs = updatedMs > 0 && Number.isFinite(updatedMs) ? Math.max(0, Date.now() - updatedMs) : 0;
+
+    // Abandoned pre-upload ONLY when no execution_id has been assigned by n8n
+    const recoverableAbandonedClaim =
+      !executionId &&
+      (curStatus === 'submitted' || curStatus === 'processing') &&
+      (curStage === 'upload_interrupted' ||
+        (curStatus === 'submitted' && curStage === 'preparing_image' && ageMs >= VISION_ABANDONED_PRE_UPLOAD_TTL_MS) ||
+        (curStage === 'uploading_image' && ageMs >= VISION_ABANDONED_UPLOADING_TTL_MS));
+
+    const staleProcessing =
+      (curStatus === 'submitted' || curStatus === 'processing') &&
+      !recoverableAbandonedClaim &&
+      ageMs >= VISION_ACTIVE_PROCESSING_LEASE_MS;
+
+    return { curStatus, curStage, executionId, ageMs, recoverableAbandonedClaim, staleProcessing };
+  };
+
+  const reconcileN8nExecutionStatus = async (
+    executionId: string
+  ): Promise<{
+    outcome: 'still_running' | 'confirmed_failed' | 'confirmed_completed' | 'unavailable';
+    executionStatus?: string;
+    message?: string;
+  }> => {
+    const cleanExecId = sanitizeExternalText(executionId, 80);
+    const rawApiBase = (process.env.N8N_API_URL || '').trim().replace(/\/+$/, '');
+    const apiKey = (process.env.N8N_API_KEY || '').trim();
+    if (!cleanExecId || !rawApiBase || !apiKey) {
+      return {
+        outcome: 'unavailable',
+        message: 'N8N_API_URL / N8N_API_KEY not configured for automatic execution reconciliation.'
+      };
+    }
+    const apiHost = extractHostnameSafe(rawApiBase);
+    if (!apiHost || !isAllowedProxyTarget(rawApiBase, [apiHost])) {
+      return {
+        outcome: 'unavailable',
+        message: 'Invalid N8N_API_URL host for reconciliation.'
+      };
+    }
+
+    try {
+      const targetUrl = `${rawApiBase}/api/v1/executions/${encodeURIComponent(cleanExecId)}`;
+      const resp = await fetch(targetUrl, {
+        method: 'GET',
+        headers: { 'X-N8N-API-KEY': apiKey, Accept: 'application/json' },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (resp.status === 404) {
+        return {
+          outcome: 'confirmed_failed',
+          executionStatus: 'not_found',
+          message: `n8n execution ${cleanExecId} no longer exists.`
+        };
+      }
+      if (!resp.ok) {
+        return {
+          outcome: 'unavailable',
+          message: `n8n execution API returned HTTP ${resp.status}.`
+        };
+      }
+      const data: any = await resp.json().catch(() => null);
+      const rawExecStatus = String(data?.status || '').trim().toLowerCase();
+      const finished = data?.finished;
+      if (
+        rawExecStatus === 'running' ||
+        rawExecStatus === 'waiting' ||
+        rawExecStatus === 'new' ||
+        finished === false
+      ) {
+        return {
+          outcome: 'still_running',
+          executionStatus: rawExecStatus || 'running',
+          message: `Existing n8n execution ${cleanExecId} is still ${rawExecStatus || 'running'}.`
+        };
+      }
+      if (rawExecStatus === 'error' || rawExecStatus === 'crashed' || rawExecStatus === 'canceled') {
+        return {
+          outcome: 'confirmed_failed',
+          executionStatus: rawExecStatus,
+          message: `Existing n8n execution ${cleanExecId} terminated (${rawExecStatus}).`
+        };
+      }
+      if (rawExecStatus === 'success' || finished === true) {
+        return {
+          outcome: 'confirmed_completed',
+          executionStatus: rawExecStatus || 'success',
+          message: `Existing n8n execution ${cleanExecId} already completed.`
+        };
+      }
+      return { outcome: 'unavailable', message: 'Unrecognized n8n execution status.' };
+    } catch (err: any) {
+      return {
+        outcome: 'unavailable',
+        message: err?.message || 'Failed to query n8n execution status.'
+      };
+    }
+  };
+
+  const resolveAppsScriptLockTarget = (): { url: string; apiKey?: string } | null => {
+    const allowedScriptHosts = [
+      'script.google.com',
+      'script.googleusercontent.com',
+      extractHostnameSafe(runtimeAppsScriptUrl),
+      extractHostnameSafe(sheetsV2Url),
+      extractHostnameSafe(process.env.APPS_SCRIPT_URL)
+    ].filter(Boolean);
+
+    if (sheetsV2Url && sheetsV2ApiKey && isAllowedProxyTarget(sheetsV2Url, allowedScriptHosts)) {
+      return { url: sheetsV2Url, apiKey: sheetsV2ApiKey };
+    }
+    const v1Url = runtimeAppsScriptUrl || process.env.APPS_SCRIPT_URL || '';
+    if (v1Url && isAllowedProxyTarget(v1Url, allowedScriptHosts)) {
+      return { url: v1Url };
+    }
+    return null;
+  };
+
+  type AppsScriptVisionCallResult =
+    | { ok: true; data: any }
+    | {
+        ok: false;
+        reason: 'not_configured' | 'unreachable' | 'http_error' | 'invalid_response';
+        status?: number;
+        message: string;
+      };
+
+  const callAppsScriptVisionAction = async (
+    payload: Record<string, any>
+  ): Promise<AppsScriptVisionCallResult> => {
+    const target = resolveAppsScriptLockTarget();
+    if (!target) {
+      return {
+        ok: false,
+        reason: 'not_configured',
+        message:
+          'Persistent Vision job store (SHEETS_V2_URL + SHEETS_V2_API_KEY or APPS_SCRIPT_URL) is not configured.'
+      };
+    }
+    try {
+      const response = await fetch(target.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(target.apiKey ? { api_key: target.apiKey } : {}),
+          ...payload
+        }),
+        signal: AbortSignal.timeout(15000)
+      });
+      if (!response.ok) {
+        return {
+          ok: false,
+          reason: 'http_error',
+          status: response.status,
+          message: `Apps Script lock service returned HTTP ${response.status}`
+        };
+      }
+      const data = await response.json().catch(() => null);
+      if (!data || typeof data !== 'object') {
+        return {
+          ok: false,
+          reason: 'invalid_response',
+          message: 'Apps Script lock service returned non-JSON payload'
+        };
+      }
+      if (data.ok === false) {
+        return {
+          ok: false,
+          reason: 'http_error',
+          status: 502,
+          message: String(data.error || 'Apps Script lock action rejected request')
+        };
+      }
+      return { ok: true, data };
+    } catch (err: any) {
+      const msg = err?.message || 'Apps Script lock endpoint unreachable';
+      console.warn(`[vision-jobs] Apps Script ${payload.action} notice:`, msg);
+      return {
+        ok: false,
+        reason: 'unreachable',
+        message: msg
+      };
+    }
+  };
 
   const isAuthorizedAdminConfigRequest = (req: express.Request): boolean => {
     const adminSecret = (process.env.ADMIN_CONFIG_SECRET || '').trim();
@@ -529,8 +890,13 @@ export function createApiApp(): express.Express {
             .join(' | ')
         : '';
 
-      const photoUrl = sanitizeExternalUrl(auditData.photoDataUrl || auditData.photoUrl || '', true);
-      const imageFormula = photoUrl && /^https?:\/\//i.test(photoUrl) ? `=IMAGE("${photoUrl}")` : 'No Photo';
+      // Strict HTTPS-only photoUrl enforcement for Google Sheets persistence (never persist Base64/blob)
+      const driveUrl = sanitizeHttpsDriveUrl(
+        auditData.driveUrl || auditData.drive_url || auditData.photoUrl || auditData.photoDataUrl || ''
+      );
+      const driveId = sanitizeExternalText(auditData.driveId || auditData.drive_id || '', 120);
+      const photoUrl = driveUrl;
+      const imageFormula = photoUrl ? `=IMAGE("${photoUrl}")` : 'No Photo';
 
       const discrepancyLog = sanitizeExternalText(
         auditData.discrepancyLog || 'No manual overrides (AI counts accepted)',
@@ -577,6 +943,8 @@ export function createApiApp(): express.Express {
         posmWobblers: auditData.posmWobblers ? 'Yes' : 'No',
         needsReview: auditData.needsReview ? 'Yes' : 'No',
         imageFormula,
+        driveId,
+        driveUrl,
         photoUrl,
         photoDataUrl: photoUrl,
         driveFolderUrl: TARGET_DRIVE_FOLDER_URL,
@@ -964,113 +1332,925 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Server-side n8n Webhook Proxy (Authenticated + SSRF-allowlisted)
-  app.post('/api/n8n/proxy', requireAuth, async (req, res) => {
+  // Persistent Vision AI Job Lock, State, Callback & Health Endpoints
+  // Strictly fail-closed (HTTP 503) in production if Apps Script persistent lock store is unavailable.
+  app.get('/api/audits/jobs/health', requireAuth, (_req, res) => {
+    const lockTarget = resolveAppsScriptLockTarget();
+    const callbackSecretConfigured = Boolean((process.env.N8N_CALLBACK_SECRET || sheetsV2ApiKey || '').trim());
+    const n8nReconciliationConfigured = Boolean(
+      (process.env.N8N_API_URL || '').trim() && (process.env.N8N_API_KEY || '').trim()
+    );
+    const persistentReady = Boolean(lockTarget);
+    const ready = persistentReady || allowLocalVisionJobStore;
+    return res.status(ready ? 200 : 503).json({
+      ok: ready,
+      mode: persistentReady
+        ? 'apps_script_persistent'
+        : allowLocalVisionJobStore
+        ? 'local_dev_fallback'
+        : 'unconfigured_fail_closed',
+      isProductionRuntime,
+      appsScriptConfigured: persistentReady,
+      callbackSecretConfigured,
+      n8nReconciliationConfigured
+    });
+  });
+
+  app.post('/api/audits/jobs/claim', requireAuth, async (req, res) => {
     try {
       const session = req.authSession!;
-      const { targetUrl, base64, fileName, mimeType, metadata } = req.body || {};
-      const allowedN8nHosts = [
-        'qfirestaurantchannel.n8n-wsk.com',
-        extractHostnameSafe(DEFAULT_N8N_WEBHOOK_URL)
-      ].filter(Boolean);
+      const body = req.body || {};
+      const auditId = sanitizeExternalText(body.auditId || body.audit_id || '', 160);
+      if (!auditId) {
+        return res.status(400).json({ ok: false, error: 'audit_id is required' });
+      }
 
-      if (targetUrl && !isAllowedProxyTarget(String(targetUrl), allowedN8nHosts)) {
-        return res.status(403).json({
-          success: false,
-          error: 'Disallowed n8n webhook target URL'
+      const rawCatInput = body.category;
+      const normalizedCat = normalizeAuditCategoryStrict(rawCatInput);
+      if (normalizedCat === null) {
+        return res.status(400).json({
+          ok: false,
+          error: `Unsupported category '${sanitizeExternalText(rawCatInput, 60)}'. Expected edible_oil, flour, or pasta.`
         });
       }
 
-      const primaryUrl = targetUrl ? String(targetUrl).trim() : DEFAULT_N8N_WEBHOOK_URL;
-      const testUrl = primaryUrl.includes('/webhook/')
-        ? primaryUrl.replace('/webhook/', '/webhook-test/')
-        : primaryUrl;
+      const allowFailedRetry = Boolean(body.allowFailedRetry ?? body.allow_failed_retry);
+      const allowStaleClaimRecovery = body.allowStaleClaimRecovery ?? body.allow_stale_claim_recovery ?? true;
+      const visitId = sanitizeExternalText(body.visitId || body.visit_id || '', 120);
+      const outletId = sanitizeExternalText(body.outletId || body.outlet_id || '', 120);
+      const bayKey = sanitizeExternalText(body.bayKey || body.bay_key || '', 40);
 
-      const urlsToTry = [primaryUrl];
-      if (testUrl !== primaryUrl) {
-        urlsToTry.push(testUrl);
-      }
+      const outcome = await withAuditLock(auditId, async () => {
+        // 1. Authoritative persistent Google Apps Script LockService
+        let remoteRes = await callAppsScriptVisionAction({
+          action: 'claim_vision_job',
+          audit_id: auditId,
+          visit_id: visitId,
+          outlet_id: outletId,
+          category: normalizedCat,
+          bay_key: bayKey,
+          rep_id: session.repId,
+          rep_name: session.name,
+          allow_failed_retry: allowFailedRetry,
+          allow_stale_claim_recovery: Boolean(allowStaleClaimRecovery)
+        });
 
-      console.log(`[n8n-proxy] Forwarding audit to n8n webhook(s)`);
+        const nowIso = new Date().toISOString();
 
-      let lastError = '';
-      let lastStatus = 502;
+        if (remoteRes.ok) {
+          let remote = remoteRes.data;
 
-      for (const webhookUrl of urlsToTry) {
-        try {
-          const formData = new FormData();
-
-          if (base64) {
-            const cleanBase64 = typeof base64 === 'string' && base64.includes(',') ? base64.split(',')[1] : base64;
-            const buffer = Buffer.from(cleanBase64, 'base64');
-            const blob = new Blob([buffer], { type: mimeType || 'image/jpeg' });
-            formData.append('photo', blob, fileName || 'shelf.jpg');
-            formData.append('image', blob, fileName || 'shelf.jpg');
-            formData.append('file', blob, fileName || 'shelf.jpg');
-            formData.append('data', blob, fileName || 'shelf.jpg');
-          }
-
-          if (metadata && typeof metadata === 'object') {
-            for (const [key, val] of Object.entries(metadata)) {
-              formData.append(key, typeof val === 'object' ? JSON.stringify(val) : String(val ?? ''));
+          // Safe Reconciliation: if lease is stale/expired on a processing job, verify n8n execution before ever allowing retry
+          if (remote && !remote.allowed && remote.stale_processing && remote.execution_id) {
+            const recOutcome = await reconcileN8nExecutionStatus(String(remote.execution_id));
+            if (recOutcome.outcome === 'still_running') {
+              await callAppsScriptVisionAction({
+                action: 'reconcile_vision_job',
+                audit_id: auditId,
+                execution_id: String(remote.execution_id),
+                outcome: 'still_running'
+              });
+              remote = {
+                ...remote,
+                allowed: false,
+                deduplicated: true,
+                execution_still_running: true,
+                requires_execution_reconciliation: false,
+                status: 'processing',
+                stage: 'ai_analysis_in_progress',
+                error_message:
+                  recOutcome.message ||
+                  'Existing n8n execution is still running. Reconnect instead of starting duplicate inference.'
+              };
+            } else if (recOutcome.outcome === 'confirmed_failed') {
+              await callAppsScriptVisionAction({
+                action: 'reconcile_vision_job',
+                audit_id: auditId,
+                execution_id: String(remote.execution_id),
+                outcome: 'confirmed_failed',
+                error_message: recOutcome.message || 'Previous n8n execution terminated without result.'
+              });
+              if (allowFailedRetry) {
+                const retryClaim = await callAppsScriptVisionAction({
+                  action: 'claim_vision_job',
+                  audit_id: auditId,
+                  visit_id: visitId,
+                  outlet_id: outletId,
+                  category: normalizedCat,
+                  bay_key: bayKey,
+                  rep_id: session.repId,
+                  rep_name: session.name,
+                  allow_failed_retry: true,
+                  allow_stale_claim_recovery: Boolean(allowStaleClaimRecovery)
+                });
+                if (retryClaim.ok) {
+                  remote = retryClaim.data;
+                }
+              } else {
+                remote = {
+                  ...remote,
+                  allowed: false,
+                  deduplicated: true,
+                  status: 'failed',
+                  stage: 'failed',
+                  stale_processing: false,
+                  requires_execution_reconciliation: false,
+                  error_message: recOutcome.message || 'Previous n8n execution failed. Tap Retry Vision AI.'
+                };
+              }
+            } else {
+              // Reconciliation unavailable -> fail safe, never trigger duplicate Vision inference
+              remote = {
+                ...remote,
+                allowed: false,
+                deduplicated: true,
+                requires_execution_reconciliation: true,
+                error_message:
+                  'Cannot confirm previous n8n execution stopped. Reconnect or check n8n Executions tab before retrying.'
+              };
             }
           }
-          formData.set('auth_rep_name', session.name);
-          formData.set('auth_rep_id', session.repId);
-          formData.set('auth_actor_role', session.role);
 
-          if (base64) {
-            const cleanBase64 = typeof base64 === 'string' && base64.includes(',') ? base64.split(',')[1] : base64;
-            formData.append('photo_base64', cleanBase64);
-            formData.append('image_base64', cleanBase64);
-            formData.append('photo_data_url', base64);
-            formData.append('photoDataUrl', base64);
+          if (allowLocalVisionJobStore) {
+            const jobsMap = readLocalVisionJobs();
+            jobsMap[auditId] = {
+              audit_id: auditId,
+              visit_id: visitId,
+              outlet_id: outletId,
+              category: normalizedCat,
+              bay_key: bayKey,
+              rep_id: session.repId,
+              rep_name: session.name,
+              status: remote.status || 'submitted',
+              stage: remote.stage || 'preparing_image',
+              execution_id: sanitizeExternalText(remote.execution_id || jobsMap[auditId]?.execution_id || '', 80),
+              claim_token: sanitizeExternalText(remote.claim_token || jobsMap[auditId]?.claim_token || '', 160),
+              callback_id: sanitizeExternalText(remote.callback_id || '', 160),
+              drive_id: sanitizeExternalText(remote.drive_id || '', 120),
+              drive_url: sanitizeHttpsDriveUrl(remote.drive_url || ''),
+              result: remote.result || jobsMap[auditId]?.result || null,
+              error_message: sanitizeExternalText(remote.error_message || '', 500),
+              attempt_count: Number(remote.attempt_count) || 1,
+              created_at: jobsMap[auditId]?.created_at || remote.created_at || nowIso,
+              updated_at: remote.updated_at || nowIso
+            };
+            writeLocalVisionJobs(jobsMap);
           }
-
-          const n8nResponse = await fetch(webhookUrl, {
-            method: 'POST',
-            body: formData,
-            signal: AbortSignal.timeout(90000)
-          });
-
-          if (n8nResponse.ok) {
-            const contentType = n8nResponse.headers.get('content-type') || '';
-            if (contentType.includes('image/') || contentType.includes('application/octet-stream')) {
-              const arrayBuffer = await n8nResponse.arrayBuffer();
-              res.setHeader('Content-Type', contentType);
-              return res.status(n8nResponse.status).send(Buffer.from(arrayBuffer));
-            }
-
-            const responseText = await n8nResponse.text();
-            res.setHeader('Content-Type', 'application/json');
-            return res.status(n8nResponse.status).send(responseText);
-          }
-
-          lastStatus = n8nResponse.status;
-          lastError = `HTTP ${n8nResponse.status} from ${webhookUrl}`;
-          console.warn(`[n8n-proxy] ${webhookUrl} returned HTTP ${n8nResponse.status}, trying fallback if available...`);
-        } catch (err: any) {
-          lastError = err?.message || 'Network fetch failed';
-          console.warn(`[n8n-proxy] Fetch error for ${webhookUrl}:`, lastError);
+          return { httpStatus: 200, body: remote };
         }
+
+        // Strict fail-closed in production: never silently fall back to ephemeral /tmp storage
+        if (!allowLocalVisionJobStore) {
+          return {
+            httpStatus: 503,
+            body: {
+              ok: false,
+              persistent_store_unavailable: true,
+              reason: remoteRes.reason,
+              error: `Persistent audit lock store unavailable in production (${remoteRes.message}).`
+            }
+          };
+        }
+
+        // 2. Local dev-only atomic lock store
+        const jobsMap = readLocalVisionJobs();
+        const existing = jobsMap[auditId];
+        if (existing) {
+          const meta = computeLocalVisionJobLifecycle(existing);
+          const curStatus = meta.curStatus;
+          if (curStatus === 'completed') {
+            return {
+              httpStatus: 200,
+              body: {
+                ok: true,
+                allowed: false,
+                deduplicated: true,
+                audit_id: auditId,
+                status: 'completed',
+                stage: existing.stage || 'analysis_complete',
+                execution_id: existing.execution_id || '',
+                claim_token: existing.claim_token || '',
+                callback_id: existing.callback_id || '',
+                drive_id: existing.drive_id || '',
+                drive_url: sanitizeHttpsDriveUrl(existing.drive_url || ''),
+                result: existing.result || null,
+                updated_at: existing.updated_at
+              }
+            };
+          }
+          if (curStatus === 'submitted' || curStatus === 'processing') {
+            // If stale processing with execution_id, run safe reconciliation first
+            if (meta.staleProcessing && meta.executionId) {
+              const recOutcome = await reconcileN8nExecutionStatus(meta.executionId);
+              if (recOutcome.outcome === 'still_running') {
+                jobsMap[auditId] = {
+                  ...existing,
+                  status: 'processing',
+                  stage: 'ai_analysis_in_progress',
+                  updated_at: nowIso
+                };
+                writeLocalVisionJobs(jobsMap);
+                return {
+                  httpStatus: 200,
+                  body: {
+                    ok: true,
+                    allowed: false,
+                    deduplicated: true,
+                    execution_still_running: true,
+                    audit_id: auditId,
+                    status: 'processing',
+                    stage: 'ai_analysis_in_progress',
+                    execution_id: meta.executionId,
+                    error_message: recOutcome.message || 'Existing n8n execution is still running.',
+                    updated_at: nowIso
+                  }
+                };
+              }
+              if (recOutcome.outcome === 'confirmed_failed' && allowFailedRetry) {
+                const retryAttempt = (Number(existing.attempt_count) || 1) + 1;
+                const retryToken = `clm_${auditId.slice(-16)}_a${retryAttempt}_${Date.now().toString(36)}`;
+                jobsMap[auditId] = {
+                  ...existing,
+                  status: 'submitted',
+                  stage: 'preparing_image',
+                  execution_id: '',
+                  claim_token: retryToken,
+                  callback_id: '',
+                  error_message: '',
+                  attempt_count: retryAttempt,
+                  updated_at: nowIso
+                };
+                writeLocalVisionJobs(jobsMap);
+                return {
+                  httpStatus: 200,
+                  body: {
+                    ok: true,
+                    allowed: true,
+                    deduplicated: false,
+                    audit_id: auditId,
+                    status: 'submitted',
+                    stage: 'preparing_image',
+                    claim_token: retryToken,
+                    attempt_count: retryAttempt,
+                    updated_at: nowIso
+                  }
+                };
+              }
+              return {
+                httpStatus: 200,
+                body: {
+                  ok: true,
+                  allowed: false,
+                  deduplicated: true,
+                  audit_id: auditId,
+                  status: curStatus,
+                  stage: existing.stage || 'ai_analysis_in_progress',
+                  execution_id: meta.executionId,
+                  stale_processing: true,
+                  requires_execution_reconciliation: true,
+                  age_ms: meta.ageMs,
+                  error_message:
+                    'Cannot confirm whether existing n8n execution finished. Reconnect or check n8n Executions tab.',
+                  updated_at: existing.updated_at
+                }
+              };
+            }
+
+            // Only pre-upload interruptions with NO execution_id can reclaim without reconciliation
+            const canReclaimPreUpload = Boolean(allowStaleClaimRecovery) && meta.recoverableAbandonedClaim;
+
+            if (!canReclaimPreUpload) {
+              return {
+                httpStatus: 200,
+                body: {
+                  ok: true,
+                  allowed: false,
+                  deduplicated: true,
+                  audit_id: auditId,
+                  status: curStatus,
+                  stage: existing.stage || 'ai_analysis_in_progress',
+                  execution_id: meta.executionId,
+                  claim_token: existing.claim_token || '',
+                  drive_id: existing.drive_id || '',
+                  drive_url: sanitizeHttpsDriveUrl(existing.drive_url || ''),
+                  recoverable_abandoned_claim: meta.recoverableAbandonedClaim,
+                  stale_processing: meta.staleProcessing,
+                  requires_execution_reconciliation: meta.staleProcessing,
+                  age_ms: meta.ageMs,
+                  updated_at: existing.updated_at
+                }
+              };
+            }
+
+            const reclaimedAttempt = (Number(existing.attempt_count) || 1) + 1;
+            const reclaimedToken = `clm_${auditId.slice(-16)}_a${reclaimedAttempt}_${Date.now().toString(36)}`;
+            jobsMap[auditId] = {
+              ...existing,
+              status: 'submitted',
+              stage: 'preparing_image',
+              execution_id: '',
+              claim_token: reclaimedToken,
+              callback_id: '',
+              error_message: '',
+              attempt_count: reclaimedAttempt,
+              updated_at: nowIso
+            };
+            writeLocalVisionJobs(jobsMap);
+            return {
+              httpStatus: 200,
+              body: {
+                ok: true,
+                allowed: true,
+                deduplicated: false,
+                recovered_abandoned_claim: true,
+                audit_id: auditId,
+                status: 'submitted',
+                stage: 'preparing_image',
+                claim_token: reclaimedToken,
+                attempt_count: reclaimedAttempt,
+                updated_at: nowIso
+              }
+            };
+          }
+          if (curStatus === 'failed' && !allowFailedRetry) {
+            return {
+              httpStatus: 200,
+              body: {
+                ok: true,
+                allowed: false,
+                deduplicated: true,
+                audit_id: auditId,
+                status: 'failed',
+                stage: 'failed',
+                execution_id: existing.execution_id || '',
+                error_message: existing.error_message || 'Previous analysis attempt failed',
+                updated_at: existing.updated_at
+              }
+            };
+          }
+
+          const nextAttempt = (Number(existing.attempt_count) || 1) + 1;
+          const retryToken = `clm_${auditId.slice(-16)}_a${nextAttempt}_${Date.now().toString(36)}`;
+          jobsMap[auditId] = {
+            ...existing,
+            status: 'submitted',
+            stage: 'preparing_image',
+            execution_id: '',
+            claim_token: retryToken,
+            callback_id: '',
+            error_message: '',
+            attempt_count: nextAttempt,
+            updated_at: nowIso
+          };
+          writeLocalVisionJobs(jobsMap);
+          return {
+            httpStatus: 200,
+            body: {
+              ok: true,
+              allowed: true,
+              deduplicated: false,
+              audit_id: auditId,
+              status: 'submitted',
+              stage: 'preparing_image',
+              claim_token: retryToken,
+              attempt_count: nextAttempt,
+              updated_at: nowIso
+            }
+          };
+        }
+
+        const initialToken = `clm_${auditId.slice(-16)}_a1_${Date.now().toString(36)}`;
+        const created = {
+          audit_id: auditId,
+          visit_id: visitId,
+          outlet_id: outletId,
+          category: normalizedCat,
+          bay_key: bayKey,
+          rep_id: session.repId,
+          rep_name: session.name,
+          status: 'submitted',
+          stage: 'preparing_image',
+          execution_id: '',
+          claim_token: initialToken,
+          callback_id: '',
+          drive_id: '',
+          drive_url: '',
+          result: null,
+          error_message: '',
+          attempt_count: 1,
+          created_at: nowIso,
+          updated_at: nowIso
+        };
+        jobsMap[auditId] = created;
+        writeLocalVisionJobs(jobsMap);
+        return {
+          httpStatus: 200,
+          body: {
+            ok: true,
+            allowed: true,
+            deduplicated: false,
+            audit_id: auditId,
+            status: 'submitted',
+            stage: 'preparing_image',
+            claim_token: initialToken,
+            attempt_count: 1,
+            created_at: nowIso,
+            updated_at: nowIso
+          }
+        };
+      });
+
+      return res.status(outcome.httpStatus).json(outcome.body);
+    } catch (error: any) {
+      console.error('[audits/jobs/claim] Error:', error);
+      return res.status(500).json({ ok: false, error: error?.message || 'Failed to claim audit job lock' });
+    }
+  });
+
+  app.post('/api/audits/jobs/state', requireAuth, async (req, res) => {
+    try {
+      const session = req.authSession!;
+      const body = req.body || {};
+      const auditId = sanitizeExternalText(body.auditId || body.audit_id || '', 160);
+      if (!auditId) {
+        return res.status(400).json({ ok: false, error: 'audit_id is required' });
       }
 
-      return res.status(200).json({
-        success: false,
-        source: 'simulated_fallback',
-        statusCode: lastStatus,
-        errorDetail: `n8n Webhook endpoint unreachable (${lastError})`,
-        message: 'Analysis completed with on-device AI model'
+      const normalizedCat = normalizeAuditCategoryStrict(body.category);
+      if (normalizedCat === null) {
+        return res.status(400).json({
+          ok: false,
+          error: `Unsupported category '${sanitizeExternalText(body.category, 60)}'. Expected edible_oil, flour, or pasta.`
+        });
+      }
+
+      const rawStatus = String(body.status || 'processing').trim().toLowerCase();
+      const status =
+        rawStatus === 'submitted' ||
+        rawStatus === 'processing' ||
+        rawStatus === 'completed' ||
+        rawStatus === 'failed'
+          ? rawStatus
+          : 'processing';
+      const stage = sanitizeExternalText(body.stage || status, 60);
+      const executionId = sanitizeExternalText(body.executionId || body.execution_id || '', 80);
+      const claimToken = sanitizeExternalText(body.claimToken || body.claim_token || '', 160);
+      const driveId = sanitizeExternalText(body.driveId || body.drive_id || '', 120);
+      const driveUrl = sanitizeHttpsDriveUrl(body.driveUrl || body.drive_url || '');
+      const errorMessage = sanitizeExternalText(body.errorMessage || body.error_message || '', 500);
+      const safeResult = sanitizeVisionResultForPersistence(body.result);
+
+      const outcome = await withAuditLock(auditId, async () => {
+        const nowIso = new Date().toISOString();
+        const remoteRes = await callAppsScriptVisionAction({
+          action: 'update_vision_job',
+          audit_id: auditId,
+          visit_id: sanitizeExternalText(body.visitId || body.visit_id || '', 120),
+          outlet_id: sanitizeExternalText(body.outletId || body.outlet_id || '', 120),
+          category: normalizedCat,
+          bay_key: sanitizeExternalText(body.bayKey || body.bay_key || '', 40),
+          rep_id: session.repId,
+          rep_name: session.name,
+          status,
+          stage,
+          execution_id: executionId,
+          claim_token: claimToken,
+          drive_id: driveId,
+          drive_url: driveUrl,
+          result: safeResult,
+          error_message: errorMessage
+        });
+
+        if (remoteRes.ok) {
+          const remote = remoteRes.data;
+          if (allowLocalVisionJobStore) {
+            const jobsMap = readLocalVisionJobs();
+            const existing = jobsMap[auditId];
+            jobsMap[auditId] = {
+              ...(existing || {
+                audit_id: auditId,
+                rep_id: session.repId,
+                rep_name: session.name,
+                attempt_count: 1,
+                created_at: nowIso
+              }),
+              status: remote.status || status,
+              stage: remote.stage || stage,
+              execution_id: remote.execution_id || executionId || existing?.execution_id || '',
+              claim_token: remote.claim_token || claimToken || existing?.claim_token || '',
+              drive_id: remote.drive_id || driveId || existing?.drive_id || '',
+              drive_url:
+                sanitizeHttpsDriveUrl(remote.drive_url || '') ||
+                driveUrl ||
+                sanitizeHttpsDriveUrl(existing?.drive_url || ''),
+              result: remote.result || safeResult || existing?.result || null,
+              error_message: remote.error_message ?? errorMessage,
+              updated_at: remote.updated_at || nowIso
+            };
+            writeLocalVisionJobs(jobsMap);
+          }
+          return { httpStatus: 200, body: remote };
+        }
+
+        if (!allowLocalVisionJobStore) {
+          return {
+            httpStatus: 503,
+            body: {
+              ok: false,
+              persistent_store_unavailable: true,
+              reason: remoteRes.reason,
+              error: `Persistent audit job state store unavailable in production (${remoteRes.message}).`
+            }
+          };
+        }
+
+        const jobsMap = readLocalVisionJobs();
+        const existing = jobsMap[auditId];
+
+        // Never regress a completed job back to submitted/processing/failed
+        if (existing?.status === 'completed' && status !== 'completed') {
+          return {
+            httpStatus: 200,
+            body: {
+              ok: true,
+              deduplicated: true,
+              audit_id: auditId,
+              status: 'completed',
+              stage: existing.stage || 'analysis_complete',
+              execution_id: existing.execution_id || '',
+              claim_token: existing.claim_token || '',
+              drive_id: existing.drive_id || '',
+              drive_url: sanitizeHttpsDriveUrl(existing.drive_url || ''),
+              result: existing.result || null,
+              updated_at: existing.updated_at
+            }
+          };
+        }
+
+        // Ownership guard in local store
+        if (existing?.claim_token && claimToken && existing.claim_token !== claimToken) {
+          return {
+            httpStatus: 200,
+            body: {
+              ok: true,
+              deduplicated: true,
+              reason: 'stale_claim_owner',
+              audit_id: auditId,
+              status: existing.status,
+              stage: existing.stage,
+              execution_id: existing.execution_id || '',
+              updated_at: existing.updated_at
+            }
+          };
+        }
+
+        const nextRecord = {
+          ...(existing || {
+            audit_id: auditId,
+            rep_id: session.repId,
+            rep_name: session.name,
+            attempt_count: 1,
+            created_at: nowIso
+          }),
+          status,
+          stage,
+          execution_id: executionId || existing?.execution_id || '',
+          claim_token: existing?.claim_token || claimToken,
+          drive_id: driveId || existing?.drive_id || '',
+          drive_url: driveUrl || sanitizeHttpsDriveUrl(existing?.drive_url || ''),
+          result: safeResult || existing?.result || null,
+          error_message: errorMessage,
+          updated_at: nowIso
+        };
+        jobsMap[auditId] = nextRecord;
+        writeLocalVisionJobs(jobsMap);
+
+        return {
+          httpStatus: 200,
+          body: {
+            ok: true,
+            audit_id: auditId,
+            status: nextRecord.status,
+            stage: nextRecord.stage,
+            execution_id: nextRecord.execution_id,
+            claim_token: nextRecord.claim_token,
+            drive_id: nextRecord.drive_id,
+            drive_url: nextRecord.drive_url,
+            result: nextRecord.result,
+            updated_at: nextRecord.updated_at
+          }
+        };
+      });
+
+      return res.status(outcome.httpStatus).json(outcome.body);
+    } catch (error: any) {
+      console.error('[audits/jobs/state] Error:', error);
+      return res.status(500).json({ ok: false, error: error?.message || 'Failed to update job state' });
+    }
+  });
+
+  app.get('/api/audits/jobs/:auditId', requireAuth, async (req, res) => {
+    try {
+      const auditId = sanitizeExternalText(req.params.auditId || '', 160);
+      if (!auditId) {
+        return res.status(400).json({ ok: false, error: 'audit_id is required' });
+      }
+
+      const remoteRes = await callAppsScriptVisionAction({
+        action: 'get_vision_job',
+        audit_id: auditId
+      });
+
+      if (remoteRes.ok) {
+        const remote = remoteRes.data;
+        if (!remote.found) {
+          return res.json({ ok: true, found: false, audit_id: auditId });
+        }
+        if (allowLocalVisionJobStore) {
+          const jobsMap = readLocalVisionJobs();
+          jobsMap[auditId] = {
+            ...remote,
+            drive_url: sanitizeHttpsDriveUrl(remote.drive_url || ''),
+            result: sanitizeVisionResultForPersistence(remote.result) || remote.result || null
+          };
+          writeLocalVisionJobs(jobsMap);
+        }
+        return res.json({
+          ok: true,
+          found: true,
+          audit_id: auditId,
+          status: remote.status,
+          stage: remote.stage,
+          execution_id: sanitizeExternalText(remote.execution_id || '', 80),
+          callback_id: sanitizeExternalText(remote.callback_id || '', 160),
+          drive_id: sanitizeExternalText(remote.drive_id || '', 120),
+          drive_url: sanitizeHttpsDriveUrl(remote.drive_url || ''),
+          result: remote.result || null,
+          error_message: sanitizeExternalText(remote.error_message || '', 500),
+          recoverable_abandoned_claim: Boolean(remote.recoverable_abandoned_claim),
+          stale_processing: Boolean(remote.stale_processing),
+          requires_execution_reconciliation: Boolean(remote.requires_execution_reconciliation ?? remote.stale_processing),
+          age_ms: Number(remote.age_ms) || 0,
+          updated_at: remote.updated_at || ''
+        });
+      }
+
+      // Fail closed in production when persistent Apps Script store is unavailable
+      if (!allowLocalVisionJobStore) {
+        return res.status(503).json({
+          ok: false,
+          persistent_store_unavailable: true,
+          reason: remoteRes.reason,
+          error: `Persistent audit status store unavailable in production (${remoteRes.message}).`
+        });
+      }
+
+      const local = readLocalVisionJobs()[auditId];
+      if (!local) {
+        return res.json({ ok: true, found: false, audit_id: auditId });
+      }
+      const meta = computeLocalVisionJobLifecycle(local);
+
+      return res.json({
+        ok: true,
+        found: true,
+        audit_id: auditId,
+        status: local.status,
+        stage: local.stage,
+        execution_id: meta.executionId,
+        callback_id: local.callback_id || '',
+        drive_id: local.drive_id || '',
+        drive_url: sanitizeHttpsDriveUrl(local.drive_url || ''),
+        result: local.result || null,
+        error_message: local.error_message || '',
+        recoverable_abandoned_claim: meta.recoverableAbandonedClaim,
+        stale_processing: meta.staleProcessing,
+        requires_execution_reconciliation: meta.staleProcessing,
+        age_ms: meta.ageMs,
+        updated_at: local.updated_at || ''
       });
     } catch (error: any) {
-      console.error('[n8n-proxy] Server proxy error:', error);
-      return res.status(200).json({
-        success: false,
-        source: 'simulated_fallback',
-        errorDetail: error?.message || 'Failed to proxy request to n8n webhook',
-        message: 'Analysis completed with on-device AI model'
-      });
+      console.error('[audits/jobs/get] Error:', error);
+      return res.status(500).json({ ok: false, error: error?.message || 'Failed to fetch audit job status' });
     }
+  });
+
+  // Authoritative Async n8n Callback Receiver (supports both completed & failed deliveries)
+  app.post('/api/audits/jobs/callback', async (req, res) => {
+    try {
+      const configuredSecret = (process.env.N8N_CALLBACK_SECRET || sheetsV2ApiKey || '').trim();
+      if (!configuredSecret) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Callback authentication secret is not configured on server (N8N_CALLBACK_SECRET).'
+        });
+      }
+
+      const incomingSecret =
+        String(req.headers['x-n8n-callback-secret'] || '').trim() ||
+        String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      if (!incomingSecret || !timingSafeStringEqual(incomingSecret, configuredSecret)) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized callback signature' });
+      }
+
+      const body = req.body || {};
+      const auditId = sanitizeExternalText(body.audit_id || body.auditId || '', 160);
+      if (!auditId) {
+        return res.status(400).json({ ok: false, error: 'audit_id is required' });
+      }
+
+      const executionId = sanitizeExternalText(
+        body.execution_id || body.executionId || req.headers['x-n8n-execution-id'] || '',
+        80
+      );
+      const callbackId = sanitizeExternalText(
+        body.callback_id || body.callbackId || req.headers['x-n8n-callback-id'] || '',
+        160
+      );
+      const rawStatus = String(
+        body.status || (body.success === false || body.error || body.error_message ? 'failed' : 'completed')
+      ).toLowerCase();
+      const status = rawStatus === 'failed' ? 'failed' : 'completed';
+      const stage = status === 'completed' ? 'analysis_complete' : 'failed';
+      const driveId = sanitizeExternalText(body.drive_id || body.driveFileId || body.file_id || '', 120);
+      const driveUrl = sanitizeHttpsDriveUrl(
+        body.drive_url || body.driveUrl || body.annotated_drive_url || body.annotated_image || ''
+      );
+      const errorMessage = sanitizeExternalText(
+        body.error_message || body.errorMessage || (typeof body.error === 'string' ? body.error : body.error?.message) || '',
+        500
+      );
+      const rawResultPayload = body.result && typeof body.result === 'object' ? body.result : body;
+      const safeResult =
+        status === 'completed'
+          ? sanitizeVisionResultForPersistence({
+              ...rawResultPayload,
+              ...(driveId ? { drive_id: driveId } : {}),
+              ...(driveUrl ? { drive_url: driveUrl } : {})
+            })
+          : null;
+
+      const outcome = await withAuditLock(auditId, async () => {
+        const nowIso = new Date().toISOString();
+
+        const remoteRes = await callAppsScriptVisionAction({
+          action: 'callback_vision_job',
+          audit_id: auditId,
+          execution_id: executionId,
+          callback_id: callbackId,
+          status,
+          stage,
+          drive_id: driveId,
+          drive_url: driveUrl,
+          result: safeResult,
+          error_message: errorMessage
+        });
+
+        if (remoteRes.ok) {
+          const remote = remoteRes.data;
+          if (allowLocalVisionJobStore) {
+            const jobsMap = readLocalVisionJobs();
+            jobsMap[auditId] = {
+              ...(jobsMap[auditId] || { audit_id: auditId, created_at: nowIso }),
+              status: remote.status || status,
+              stage: remote.stage || stage,
+              execution_id: remote.execution_id || executionId || jobsMap[auditId]?.execution_id || '',
+              callback_id: remote.callback_id || callbackId,
+              drive_id: remote.drive_id || driveId,
+              drive_url: sanitizeHttpsDriveUrl(remote.drive_url || '') || driveUrl,
+              result: remote.result || safeResult,
+              error_message: remote.error_message ?? errorMessage,
+              updated_at: remote.updated_at || nowIso
+            };
+            writeLocalVisionJobs(jobsMap);
+          }
+          return {
+            httpStatus: 200,
+            body: {
+              ok: true,
+              deduplicated: Boolean(remote.deduplicated),
+              reason: remote.reason || undefined,
+              audit_id: auditId,
+              status: remote.status || status,
+              stage: remote.stage || stage,
+              execution_id: remote.execution_id || executionId,
+              callback_id: remote.callback_id || callbackId,
+              drive_id: remote.drive_id || driveId,
+              drive_url: sanitizeHttpsDriveUrl(remote.drive_url || '') || driveUrl
+            }
+          };
+        }
+
+        if (!allowLocalVisionJobStore) {
+          return {
+            httpStatus: 503,
+            body: {
+              ok: false,
+              persistent_store_unavailable: true,
+              reason: remoteRes.reason,
+              error: `Persistent audit store unavailable in production (${remoteRes.message}).`
+            }
+          };
+        }
+
+        // Dev-only idempotent callback handler mirroring Code.gs handleCallbackVisionJob
+        const jobsMap = readLocalVisionJobs();
+        const existing = jobsMap[auditId];
+        if (existing) {
+          const curStatus = String(existing.status || '').toLowerCase();
+          const existingCallbackId = String(existing.callback_id || '').trim();
+          const existingExecId = String(existing.execution_id || '').trim();
+
+          if (existingExecId && executionId && existingExecId !== executionId) {
+            return {
+              httpStatus: 200,
+              body: {
+                ok: true,
+                deduplicated: true,
+                reason: 'stale_execution_owner',
+                audit_id: auditId,
+                status: curStatus,
+                stage: existing.stage || stage,
+                execution_id: existingExecId,
+                callback_id: existingCallbackId,
+                drive_id: existing.drive_id || '',
+                drive_url: sanitizeHttpsDriveUrl(existing.drive_url || '')
+              }
+            };
+          }
+
+          if (
+            curStatus === 'completed' ||
+            (callbackId && existingCallbackId && existingCallbackId === callbackId) ||
+            (curStatus === 'failed' && status === 'failed')
+          ) {
+            return {
+              httpStatus: 200,
+              body: {
+                ok: true,
+                deduplicated: true,
+                reason:
+                  curStatus === 'completed'
+                    ? 'already_completed'
+                    : callbackId && existingCallbackId === callbackId
+                    ? 'duplicate_callback_id'
+                    : 'already_failed',
+                audit_id: auditId,
+                status: curStatus,
+                stage: existing.stage || stage,
+                execution_id: existingExecId || executionId,
+                callback_id: existingCallbackId || callbackId,
+                drive_id: existing.drive_id || '',
+                drive_url: sanitizeHttpsDriveUrl(existing.drive_url || '')
+              }
+            };
+          }
+        }
+
+        const savedRecord = {
+          ...(existing || { audit_id: auditId, created_at: nowIso }),
+          status,
+          stage,
+          execution_id: existing?.execution_id || executionId,
+          callback_id: callbackId || existing?.callback_id || '',
+          drive_id: driveId || existing?.drive_id || '',
+          drive_url: driveUrl || sanitizeHttpsDriveUrl(existing?.drive_url || ''),
+          result: status === 'completed' ? safeResult : existing?.result || null,
+          error_message: status === 'failed' ? errorMessage || 'Vision AI processing failed' : '',
+          updated_at: nowIso
+        };
+        jobsMap[auditId] = savedRecord;
+        writeLocalVisionJobs(jobsMap);
+
+        return {
+          httpStatus: 200,
+          body: {
+            ok: true,
+            deduplicated: false,
+            audit_id: auditId,
+            status: savedRecord.status,
+            stage: savedRecord.stage,
+            execution_id: savedRecord.execution_id,
+            callback_id: savedRecord.callback_id,
+            drive_id: savedRecord.drive_id,
+            drive_url: savedRecord.drive_url
+          }
+        };
+      });
+
+      return res.status(outcome.httpStatus).json(outcome.body);
+    } catch (error: any) {
+      return res.status(500).json({ ok: false, error: error?.message || 'Callback processing failed' });
+    }
+  });
+
+  // Deprecated n8n proxy route: disabled to guarantee zero duplicate proxy-to-direct or /webhook-test/ executions
+  app.post('/api/n8n/proxy', requireAuth, (_req, res) => {
+    return res.status(410).json({
+      success: false,
+      deprecated: true,
+      error: 'Single-path direct upload pipeline active; /api/n8n/proxy duplicate fallback has been removed.'
+    });
   });
 
   // Public Pre-Login Executive Selector Directory (strictly zero PINs, hashes, or commercial data)

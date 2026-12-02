@@ -1,7 +1,7 @@
 import React from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { Calendar, CheckCircle2, Loader2, AlertTriangle, RefreshCw, Sparkles } from 'lucide-react';
-import { CategoryType } from '../../types';
+import { Calendar, CheckCircle2, Loader2, AlertTriangle, RefreshCw, Sparkles, WifiOff } from 'lucide-react';
+import { CategoryType, VisionProcessingStage } from '../../types';
 import { useTheme } from '../../ThemeContext';
 
 interface HeroProgressRingProps {
@@ -288,19 +288,58 @@ export const CategoryMonogramBadge: React.FC<CategoryMonogramBadgeProps> = ({
   );
 };
 
+export const VISION_STAGE_LABELS: Record<VisionProcessingStage, string> = {
+  preparing_image: 'Preparing image',
+  uploading_image: 'Uploading image',
+  ai_analysis_in_progress: 'AI analysis in progress',
+  processing_shelf_detections: 'Processing shelf detections',
+  finalizing_results: 'Finalizing results',
+  analysis_complete: 'Analysis complete',
+  upload_interrupted: 'Upload interrupted — safe to retry',
+  interrupted: 'Connection interrupted',
+  failed: 'Analysis failed'
+};
+
 interface VisionAiStatusCapsuleProps {
   isAiRunning: boolean;
   hasError?: boolean;
-  progressPercent: number;
+  isNetworkInterrupted?: boolean;
+  processingStage?: VisionProcessingStage;
+  onReconnectAi?: () => void;
   onRetryAi?: () => void;
 }
 
 export const VisionAiStatusCapsule: React.FC<VisionAiStatusCapsuleProps> = ({
   isAiRunning,
   hasError = false,
-  progressPercent,
+  isNetworkInterrupted = false,
+  processingStage,
+  onReconnectAi,
   onRetryAi
 }) => {
+  if (isNetworkInterrupted && !isAiRunning) {
+    return (
+      <div className="w-full rounded-2xl px-3.5 py-2 border border-amber-500/45 bg-amber-500/12 flex items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-2 min-w-0">
+          <WifiOff size={14} className="text-amber-500 dark:text-amber-400 shrink-0" />
+          <span className="font-bold text-amber-700 dark:text-amber-200 truncate">
+            Connection lost — Resume Existing Audit
+          </span>
+        </div>
+        {onReconnectAi && (
+          <button
+            type="button"
+            onClick={onReconnectAi}
+            className="px-2.5 py-1 rounded-full btn-electric-blue text-white text-[11px] font-extrabold flex items-center gap-1 shrink-0 cursor-pointer active:scale-95"
+          >
+            <RefreshCw size={11} />
+            <span>Reconnect</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
   if (hasError) {
     return (
       <div className="w-full rounded-2xl px-3.5 py-2 border border-amber-500/45 bg-amber-500/12 flex items-center justify-between gap-2 text-xs">
@@ -325,6 +364,8 @@ export const VisionAiStatusCapsule: React.FC<VisionAiStatusCapsuleProps> = ({
   }
 
   if (isAiRunning) {
+    const stageLabel =
+      (processingStage && VISION_STAGE_LABELS[processingStage]) || 'AI analysis in progress';
     return (
       <div className="w-full rounded-2xl px-3.5 py-2 border border-[#008DFF]/50 bg-[#0066FF]/16 flex items-center justify-between gap-2 text-xs shadow-[0_0_20px_-6px_rgba(0,141,255,0.45)]">
         <div className="flex items-center gap-2 min-w-0">
@@ -332,13 +373,10 @@ export const VisionAiStatusCapsule: React.FC<VisionAiStatusCapsuleProps> = ({
             <Sparkles size={11} className="text-[#00C8FF]" />
           </span>
           <span className="font-bold text-[var(--text-primary)] truncate">
-            Vision AI <span className="text-[#008DFF] dark:text-[#00C8FF]">— Analysing Shelf</span>
+            Vision AI <span className="text-[#008DFF] dark:text-[#00C8FF]">— {stageLabel}</span>
           </span>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          <span className="text-[11px] font-mono tabular-nums font-bold text-[#0066FF] dark:text-[#00C8FF]">
-            {Math.max(12, progressPercent)}%
-          </span>
           <Loader2 size={14} className="animate-spin text-[#008DFF] dark:text-[#00C8FF]" />
         </div>
       </div>
@@ -350,7 +388,7 @@ export const VisionAiStatusCapsule: React.FC<VisionAiStatusCapsuleProps> = ({
       <div className="flex items-center gap-2 min-w-0">
         <CheckCircle2 size={15} className="text-[#22C55E] shrink-0" />
         <span className="font-bold text-[#15803D] dark:text-[#4ADE80] truncate">
-          Vision AI — Ready for Review
+          Vision AI — Analysis complete
         </span>
       </div>
       <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#15803D] dark:text-[#4ADE80] shrink-0">

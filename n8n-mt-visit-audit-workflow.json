@@ -1,10 +1,10 @@
 {
-  "name": "MT Visit Audit - 3 Category CV Shelf Analysis",
+  "name": "MT Visit Audit - Async Callback (Preserved Base64 JSON Roboflow + PlanRows + Drive)",
   "nodes": [
     {
       "parameters": {
         "httpMethod": "POST",
-        "path": "webhook/mt-visit-audit",
+        "path": "mt-visit-audit",
         "responseMode": "responseNode",
         "options": {
           "binaryData": true
@@ -13,152 +13,15 @@
       "name": "Webhook Trigger (Multipart)",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [240, 360],
+      "position": [180, 380],
       "id": "node-webhook-1"
     },
     {
       "parameters": {
-        "dataType": "string",
-        "value1": "={{ $json.body?.category || $json.category || 'Edible Oil' }}",
-        "rules": {
-          "rules": [
-            {
-              "value2": "Edible Oil",
-              "output": 0
-            },
-            {
-              "value2": "Flour",
-              "output": 1
-            },
-            {
-              "value2": "Pasta",
-              "output": 2
-            }
-          ]
-        },
-        "fallbackOutput": 0
-      },
-      "name": "Route by Category",
-      "type": "n8n-nodes-base.switch",
-      "typeVersion": 3,
-      "position": [480, 360],
-      "id": "node-switch-category"
-    },
-    {
-      "parameters": {
-        "method": "POST",
-        "url": "https://detect.roboflow.com/edible-oil-shelf-audit/1",
-        "sendQuery": true,
-        "queryParameters": {
-          "parameters": [
-            {
-              "name": "api_key",
-              "value": "={{ $env.ROBOFLOW_API_KEY || 'YOUR_ROBOFLOW_API_KEY' }}"
-            },
-            {
-              "name": "confidence",
-              "value": "40"
-            },
-            {
-              "name": "overlap",
-              "value": "30"
-            }
-          ]
-        },
-        "sendBinaryData": true,
-        "binaryPropertyName": "photo",
-        "options": {
-          "timeout": 15000
-        }
-      },
-      "name": "Edible Oil CV Model",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [760, 200],
-      "id": "node-cv-edible-oil"
-    },
-    {
-      "parameters": {
-        "method": "POST",
-        "url": "https://detect.roboflow.com/flour-shelf-audit/1",
-        "sendQuery": true,
-        "queryParameters": {
-          "parameters": [
-            {
-              "name": "api_key",
-              "value": "={{ $env.ROBOFLOW_API_KEY || 'YOUR_ROBOFLOW_API_KEY' }}"
-            },
-            {
-              "name": "confidence",
-              "value": "40"
-            },
-            {
-              "name": "overlap",
-              "value": "30"
-            }
-          ]
-        },
-        "sendBinaryData": true,
-        "binaryPropertyName": "photo",
-        "options": {
-          "timeout": 15000
-        }
-      },
-      "name": "Flour CV Model",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [760, 360],
-      "id": "node-cv-flour"
-    },
-    {
-      "parameters": {
-        "method": "POST",
-        "url": "https://detect.roboflow.com/pasta-shelf-audit/1",
-        "sendQuery": true,
-        "queryParameters": {
-          "parameters": [
-            {
-              "name": "api_key",
-              "value": "={{ $env.ROBOFLOW_API_KEY || 'YOUR_ROBOFLOW_API_KEY' }}"
-            },
-            {
-              "name": "confidence",
-              "value": "40"
-            },
-            {
-              "name": "overlap",
-              "value": "30"
-            }
-          ]
-        },
-        "sendBinaryData": true,
-        "binaryPropertyName": "photo",
-        "options": {
-          "timeout": 15000
-        }
-      },
-      "name": "Pasta CV Model",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [760, 520],
-      "id": "node-cv-pasta"
-    },
-    {
-      "parameters": {
-        "jsCode": "// Extract CV model predictions and original request payload\nconst webhookData = $('Webhook Trigger (Multipart)').first().json.body || $('Webhook Trigger (Multipart)').first().json;\nconst cvResponse = $input.first().json;\n\n// Image geometry (defaulting to 1920x1080 if not returned by inference model)\nconst imgWidth = cvResponse.image?.width || 1920;\nconst imgHeight = cvResponse.image?.height || 1080;\n\n// Brand color mapping matching QFI corporate visual identity\nconst BRAND_COLORS = {\n  'YARA': '#4B0082',\n  'ADEERA': '#16A34A',\n  'OTHER': '#DC2626',\n  'ZAIN': '#2563EB',\n  'AL RAI': '#059669',\n  'DAWI': '#9333EA'\n};\n\n// Initialize counts\nconst counts = {\n  'YARA': 0,\n  'ZAIN': 0,\n  'AL RAI': 0,\n  'ADEERA': 0,\n  'DAWI': 0,\n  'OTHER': 0\n};\n\nconst predictions = cvResponse.predictions || [];\nconst boxes = [];\n\n// Bay overlap (sent by the app for Bay 2+): the left part of this photo up to the count line\n// was already counted in the previous bay. Boxes whose centre is left of the line are returned\n// flagged and are NOT counted. seam_cut_frac is a fraction of the image width.\nconst seamCutFrac = Number(webhookData.seam_cut_frac);\nconst seamActive = Number.isFinite(seamCutFrac) && seamCutFrac > 0 && seamCutFrac < 1;\nconst seamCutX = seamActive ? seamCutFrac * imgWidth : 0;\nconst countsBeforeSeam = { ...counts };\nlet excludedBySeam = 0;\n\n// Process each bounding box detected by the Computer Vision model\npredictions.forEach((pred, index) => {\n  const rawClass = (pred.class || 'OTHER').toUpperCase();\n  const matchedBrand = Object.keys(counts).includes(rawClass) ? rawClass : 'OTHER';\n  \n  countsBeforeSeam[matchedBrand] = (countsBeforeSeam[matchedBrand] || 0) + 1;\n  const excluded = seamActive && pred.x < seamCutX; // pred.x is the box centre\n  if (excluded) excludedBySeam++;\n  else counts[matchedBrand] = (counts[matchedBrand] || 0) + 1;\n\n  const left = Math.round(pred.x - pred.width / 2);\n  const top = Math.round(pred.y - pred.height / 2);\n  const width = Math.round(pred.width);\n  const height = Math.round(pred.height);\n\n  boxes.push({\n    id: `box-${index + 1}`,\n    brand: matchedBrand,\n    confidence: Number((pred.confidence || 0.99).toFixed(2)),\n    x: left,\n    y: top,\n    width: width,\n    height: height,\n    color: BRAND_COLORS[matchedBrand] || '#DC2626',\n    thickness: 5,\n    fontSize: 18,\n    labelBackground: BRAND_COLORS[matchedBrand] || '#DC2626',\n    label: matchedBrand,\n    excluded_by_seam: excluded\n  });\n});\n\nconst totalFacings = Object.values(counts).reduce((a, b) => a + b, 0);\nconst needsReview = predictions.some(p => (p.confidence || 1) < 0.65);\nconst seamLine = seamActive ? `\\nOverlap with ${webhookData.seam_previous_bay || 'previous bay'}: ${excludedBySeam} counted there` : '';\n\nconst replyText = `QFI Shelf Audit\\nTotal facings: ${totalFacings}\\nYARA: ${counts['YARA']}\\nZAIN: ${counts['ZAIN']}\\nAL RAI: ${counts['AL RAI']}\\nADEERA: ${counts['ADEERA']}\\nDAWI: ${counts['DAWI']}\\nOTHER: ${counts['OTHER']}\\nNeeds review: ${needsReview ? 'Yes' : 'No'}${seamLine}`;\n\nreturn [{\n  json: {\n    success: true,\n    chatId: 8223336613,\n    replyText,\n    total_facings: totalFacings,\n    counts,\n    boxes,\n    needs_review: needsReview,\n    bay_key: webhookData.bay_key || null,\n    seam_applied: seamActive,\n    seam_cut_frac: seamActive ? seamCutFrac : null,\n    counts_before_seam: countsBeforeSeam,\n    excluded_by_seam: excludedBySeam,\n    // Only report the size when the model returned it (the app trusts this for box placement)\n    ...(cvResponse.image?.width && cvResponse.image?.height ? { image: { width: cvResponse.image.width, height: cvResponse.image.height } } : {}),\n    annotation_style: {\n      thickness: 5,\n      fontSize: 18,\n      solidLabelBackground: true,\n      labelContent: 'brand only'\n    }\n  }\n}];"
-      },
-      "name": "Parse CV Output & Facing Counts",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [1040, 360],
-      "id": "node-code-parse"
-    },
-    {
-      "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ JSON.stringify($json) }}",
+        "responseBody": "={{ JSON.stringify({ accepted: true, async: true, status: 'processing', stage: 'ai_analysis_in_progress', audit_id: $json.body?.audit_id || $json.audit_id || '', execution_id: $execution.id }) }}",
         "options": {
-          "responseCode": 200,
+          "responseCode": 202,
           "responseHeaders": {
             "entries": [
               {
@@ -173,93 +36,414 @@
           }
         }
       },
-      "name": "Respond to MT Audit App",
+      "name": "Acknowledge Async Job (HTTP 202)",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [1280, 360],
-      "id": "node-respond-webhook"
+      "position": [400, 380],
+      "id": "node-respond-ack-202"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Strict Category Normalization -> edible_oil | flour | pasta (never default unknown to Edible Oil)\nconst item = $input.first();\nconst body = item.json.body || item.json || {};\nconst rawCat = String(body.category || '').trim();\nconst cleaned = rawCat.toLowerCase().replace(/[\\s_-]+/g, '_');\n\nlet categoryKey = '';\nif (cleaned === 'edible_oil' || cleaned === 'oil') {\n  categoryKey = 'edible_oil';\n} else if (cleaned === 'flour') {\n  categoryKey = 'flour';\n} else if (cleaned === 'pasta') {\n  categoryKey = 'pasta';\n} else {\n  throw new Error(`Unsupported audit category \"${rawCat || 'empty'}\". Expected edible_oil, flour, or pasta.`);\n}\n\nreturn [{\n  json: {\n    ...item.json,\n    audit_id: String(body.audit_id || '').trim(),\n    execution_id: $execution.id,\n    category_key: categoryKey,\n    seam_cut_frac: body.seam_cut_frac ?? null,\n    seam_previous_bay: body.seam_previous_bay ?? null,\n    bay_key: body.bay_key ?? null\n  },\n  binary: item.binary\n}];"
+      },
+      "name": "Normalize & Validate Category",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [620, 380],
+      "id": "node-normalize-category",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "binaryToPropery",
+        "binaryPropertyName": "photo",
+        "destinationKey": "image_base64",
+        "options": {
+          "keepSource": true
+        }
+      },
+      "name": "Extract from File",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [840, 380],
+      "id": "node-extract-from-file",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Preserve existing Base64 JSON Roboflow request contract + carry binary photo for Drive upload\nconst item = $input.first();\nconst json = item.json || {};\nconst meta = $('Normalize & Validate Category').first().json;\nconst base64Image = String(json.image_base64 || json.data || '').trim();\n\nif (!base64Image) {\n  throw new Error('Extract from File produced empty Base64 image data for Roboflow JSON inference.');\n}\n\nreturn [{\n  json: {\n    audit_id: meta.audit_id,\n    execution_id: $execution.id,\n    category_key: meta.category_key,\n    seam_cut_frac: meta.seam_cut_frac,\n    seam_previous_bay: meta.seam_previous_bay,\n    bay_key: meta.bay_key,\n    roboflow_json_body: {\n      image: base64Image\n    },\n    image_base64: base64Image\n  },\n  binary: item.binary\n}];"
+      },
+      "name": "Prepare RF Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1060, 380],
+      "id": "node-prepare-rf-request",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.category_key }}",
+                    "rightValue": "edible_oil",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "edible_oil"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.category_key }}",
+                    "rightValue": "flour",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "flour"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.category_key }}",
+                    "rightValue": "pasta",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "pasta"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "name": "Route by Category",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [1280, 380],
+      "id": "node-switch-category"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://detect.roboflow.com/edible-oil-shelf-audit/1",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "confidence", "value": "40" },
+            { "name": "overlap", "value": "30" }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.roboflow_json_body) }}",
+        "options": { "timeout": 45000 }
+      },
+      "name": "Edible Oil Roboflow (JSON Base64)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1520, 180],
+      "id": "node-rf-edible-oil",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://detect.roboflow.com/flour-shelf-audit/1",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "confidence", "value": "40" },
+            { "name": "overlap", "value": "30" }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.roboflow_json_body) }}",
+        "options": { "timeout": 45000 }
+      },
+      "name": "Flour Roboflow (JSON Base64)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1520, 380],
+      "id": "node-rf-flour",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://detect.roboflow.com/pasta-shelf-audit/1",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "confidence", "value": "40" },
+            { "name": "overlap", "value": "30" }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.roboflow_json_body) }}",
+        "options": { "timeout": 45000 }
+      },
+      "name": "Pasta Roboflow (JSON Base64)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1520, 580],
+      "id": "node-rf-pasta",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Edible Oil parser + planRows clustering + seam exclusion (keeps existing parser contract intact, strips Base64 before Sheets storage)\nconst rf = $input.first().json || {};\nconst ctx = $('Prepare RF Request').first().json;\nif (rf.error) throw new Error(typeof rf.error === 'string' ? rf.error : (rf.error.message || 'Edible Oil CV error'));\nconst imgWidth = Number(rf.image?.width || 1920);\nconst imgHeight = Number(rf.image?.height || 1080);\nconst counts = { YARA: 0, ZAIN: 0, 'AL RAI': 0, ADEERA: 0, DAWI: 0, OTHER: 0 };\nconst preds = Array.isArray(rf.predictions) ? rf.predictions : [];\nconst seamCutFrac = Number(ctx.seam_cut_frac);\nconst seamActive = Number.isFinite(seamCutFrac) && seamCutFrac > 0 && seamCutFrac < 1;\nconst seamCutX = seamActive ? seamCutFrac * imgWidth : 0;\nconst boxes = [];\nconst rowBuckets = [];\npreds.forEach((p, idx) => {\n  const rawBrand = String(p.class || 'OTHER').toUpperCase().trim();\n  const brand = Object.prototype.hasOwnProperty.call(counts, rawBrand) ? rawBrand : (rawBrand || 'OTHER');\n  const excluded = seamActive && Number(p.x) < seamCutX;\n  if (!excluded) counts[brand] = (counts[brand] || 0) + 1;\n  const box = {\n    id: `box-${idx + 1}`, brand, confidence: Number(Number(p.confidence || 0.99).toFixed(2)),\n    x: Math.round(Number(p.x || 0) - Number(p.width || 0) / 2), y: Math.round(Number(p.y || 0) - Number(p.height || 0) / 2),\n    width: Math.round(Number(p.width || 0)), height: Math.round(Number(p.height || 0)),\n    label: brand, excluded_by_seam: excluded\n  };\n  boxes.push(box);\n  if (!excluded) rowBuckets.push({ y: Number(p.y || 0), brand });\n});\nrowBuckets.sort((a, b) => a.y - b.y);\nconst rows = [];\nrowBuckets.forEach((it) => {\n  const last = rows[rows.length - 1];\n  if (!last || Math.abs(it.y - last.centerY) > imgHeight * 0.14) {\n    rows.push({ centerY: it.y, faces: { [it.brand]: 1 } });\n  } else {\n    last.faces[it.brand] = (last.faces[it.brand] || 0) + 1;\n  }\n});\nconst planRows = rows.map((r, i) => ({ row: i + 1, faces: r.faces }));\nconst totalFacings = Object.values(counts).reduce((a, b) => a + (Number(b) || 0), 0);\nconst needsReview = preds.some((p) => Number(p.confidence || 1) < 0.65);\nreturn [{ json: { success: true, audit_id: ctx.audit_id, execution_id: $execution.id, category: 'Edible Oil', category_key: 'edible_oil', total_facings: totalFacings, counts, boxes, planRows, rows_found: planRows.length, needs_review: needsReview, image: { width: imgWidth, height: imgHeight }, replyText: `QFI Shelf Audit (Edible Oil)\\nTotal facings: ${totalFacings}` }, binary: $('Prepare RF Request').first().binary }];"
+      },
+      "name": "Parse Edible Oil + PlanRows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 180],
+      "id": "node-parse-oil",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Flour parser + planRows clustering + seam exclusion\nconst rf = $input.first().json || {};\nconst ctx = $('Prepare RF Request').first().json;\nif (rf.error) throw new Error(typeof rf.error === 'string' ? rf.error : (rf.error.message || 'Flour CV error'));\nconst imgWidth = Number(rf.image?.width || 1920);\nconst imgHeight = Number(rf.image?.height || 1080);\nconst counts = { F1: 0, F2: 0, F3: 0, PREM: 0, SR: 0, KFM: 0, OTHER: 0 };\nconst preds = Array.isArray(rf.predictions) ? rf.predictions : [];\nconst seamCutFrac = Number(ctx.seam_cut_frac);\nconst seamActive = Number.isFinite(seamCutFrac) && seamCutFrac > 0 && seamCutFrac < 1;\nconst seamCutX = seamActive ? seamCutFrac * imgWidth : 0;\nconst boxes = [];\nconst rowBuckets = [];\npreds.forEach((p, idx) => {\n  const rawBrand = String(p.class || 'OTHER').toUpperCase().trim();\n  const brand = Object.prototype.hasOwnProperty.call(counts, rawBrand) ? rawBrand : (rawBrand || 'OTHER');\n  const excluded = seamActive && Number(p.x) < seamCutX;\n  if (!excluded) counts[brand] = (counts[brand] || 0) + 1;\n  boxes.push({\n    id: `box-${idx + 1}`, brand, confidence: Number(Number(p.confidence || 0.99).toFixed(2)),\n    x: Math.round(Number(p.x || 0) - Number(p.width || 0) / 2), y: Math.round(Number(p.y || 0) - Number(p.height || 0) / 2),\n    width: Math.round(Number(p.width || 0)), height: Math.round(Number(p.height || 0)),\n    label: brand, excluded_by_seam: excluded\n  });\n  if (!excluded) rowBuckets.push({ y: Number(p.y || 0), brand });\n});\nrowBuckets.sort((a, b) => a.y - b.y);\nconst rows = [];\nrowBuckets.forEach((it) => {\n  const last = rows[rows.length - 1];\n  if (!last || Math.abs(it.y - last.centerY) > imgHeight * 0.14) {\n    rows.push({ centerY: it.y, faces: { [it.brand]: 1 } });\n  } else {\n    last.faces[it.brand] = (last.faces[it.brand] || 0) + 1;\n  }\n});\nconst planRows = rows.map((r, i) => ({ row: i + 1, faces: r.faces }));\nconst totalFacings = Object.values(counts).reduce((a, b) => a + (Number(b) || 0), 0);\nconst needsReview = preds.some((p) => Number(p.confidence || 1) < 0.65);\nreturn [{ json: { success: true, audit_id: ctx.audit_id, execution_id: $execution.id, category: 'Flour', category_key: 'flour', total_facings: totalFacings, counts, boxes, planRows, rows_found: planRows.length, needs_review: needsReview, image: { width: imgWidth, height: imgHeight }, replyText: `QFI Shelf Audit (Flour)\\nTotal facings: ${totalFacings}` }, binary: $('Prepare RF Request').first().binary }];"
+      },
+      "name": "Parse Flour + PlanRows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 380],
+      "id": "node-parse-flour",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pasta parser + planRows clustering + seam exclusion\nconst rf = $input.first().json || {};\nconst ctx = $('Prepare RF Request').first().json;\nif (rf.error) throw new Error(typeof rf.error === 'string' ? rf.error : (rf.error.message || 'Pasta CV error'));\nconst imgWidth = Number(rf.image?.width || 1920);\nconst imgHeight = Number(rf.image?.height || 1080);\nconst counts = { QFM: 0, 'QFM PREM': 0, ZAIN: 0, OTHER: 0 };\nconst preds = Array.isArray(rf.predictions) ? rf.predictions : [];\nconst seamCutFrac = Number(ctx.seam_cut_frac);\nconst seamActive = Number.isFinite(seamCutFrac) && seamCutFrac > 0 && seamCutFrac < 1;\nconst seamCutX = seamActive ? seamCutFrac * imgWidth : 0;\nconst boxes = [];\nconst rowBuckets = [];\npreds.forEach((p, idx) => {\n  const rawBrand = String(p.class || 'OTHER').toUpperCase().trim();\n  const brand = Object.prototype.hasOwnProperty.call(counts, rawBrand) ? rawBrand : (rawBrand || 'OTHER');\n  const excluded = seamActive && Number(p.x) < seamCutX;\n  if (!excluded) counts[brand] = (counts[brand] || 0) + 1;\n  boxes.push({\n    id: `box-${idx + 1}`, brand, confidence: Number(Number(p.confidence || 0.99).toFixed(2)),\n    x: Math.round(Number(p.x || 0) - Number(p.width || 0) / 2), y: Math.round(Number(p.y || 0) - Number(p.height || 0) / 2),\n    width: Math.round(Number(p.width || 0)), height: Math.round(Number(p.height || 0)),\n    label: brand, excluded_by_seam: excluded\n  });\n  if (!excluded) rowBuckets.push({ y: Number(p.y || 0), brand });\n});\nrowBuckets.sort((a, b) => a.y - b.y);\nconst rows = [];\nrowBuckets.forEach((it) => {\n  const last = rows[rows.length - 1];\n  if (!last || Math.abs(it.y - last.centerY) > imgHeight * 0.14) {\n    rows.push({ centerY: it.y, faces: { [it.brand]: 1 } });\n  } else {\n    last.faces[it.brand] = (last.faces[it.brand] || 0) + 1;\n  }\n});\nconst planRows = rows.map((r, i) => ({ row: i + 1, faces: r.faces }));\nconst totalFacings = Object.values(counts).reduce((a, b) => a + (Number(b) || 0), 0);\nconst needsReview = preds.some((p) => Number(p.confidence || 1) < 0.65);\nreturn [{ json: { success: true, audit_id: ctx.audit_id, execution_id: $execution.id, category: 'Pasta', category_key: 'pasta', total_facings: totalFacings, counts, boxes, planRows, rows_found: planRows.length, needs_review: needsReview, image: { width: imgWidth, height: imgHeight }, replyText: `QFI Shelf Audit (Pasta)\\nTotal facings: ${totalFacings}` }, binary: $('Prepare RF Request').first().binary }];"
+      },
+      "name": "Parse Pasta + PlanRows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 580],
+      "id": "node-parse-pasta",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "inputDataFieldName": "photo",
+        "name": "={{ `${$json.audit_id}_${$json.category_key}.jpg` }}",
+        "driveId": { "__rl": true, "mode": "list", "value": "My Drive" },
+        "folderId": { "__rl": true, "mode": "id", "value": "19gOKo7bgAMoB4zu_DBSbodeEr_wMGJCL" },
+        "options": {}
+      },
+      "name": "Upload Annotated Photo to Google Drive",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [2020, 380],
+      "id": "node-google-drive-upload",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine Drive HTTPS reference + lightweight detection payload (NO Base64 strings inside callback result)\nconst driveOut = $input.first().json || {};\nconst parsedCandidates = [\n  (() => { try { return $('Parse Edible Oil + PlanRows').first()?.json; } catch { return null; } })(),\n  (() => { try { return $('Parse Flour + PlanRows').first()?.json; } catch { return null; } })(),\n  (() => { try { return $('Parse Pasta + PlanRows').first()?.json; } catch { return null; } })()\n].filter(Boolean);\nconst parsed = parsedCandidates[0] || {};\n\nconst driveId = String(driveOut.id || driveOut.file_id || parsed.drive_id || '').trim();\nconst rawDriveUrl = String(driveOut.webViewLink || driveOut.webContentLink || (driveId ? `https://drive.google.com/file/d/${driveId}/view` : '')).trim();\nconst driveUrl = /^https:\\/\\//i.test(rawDriveUrl) ? rawDriveUrl : '';\n\nreturn [{\n  json: {\n    ok: true,\n    success: true,\n    audit_id: parsed.audit_id,\n    execution_id: $execution.id,\n    callback_id: `${parsed.audit_id}_ok_${$execution.id}`,\n    status: 'completed',\n    stage: 'analysis_complete',\n    drive_id: driveId,\n    drive_url: driveUrl,\n    result: {\n      success: true,\n      audit_id: parsed.audit_id,\n      category: parsed.category,\n      category_key: parsed.category_key,\n      total_facings: parsed.total_facings,\n      counts: parsed.counts,\n      boxes: parsed.boxes,\n      planRows: parsed.planRows,\n      rows_found: parsed.rows_found,\n      needs_review: parsed.needs_review,\n      image: parsed.image,\n      replyText: parsed.replyText,\n      drive_id: driveId,\n      drive_url: driveUrl,\n      annotated_image: driveUrl\n    }\n  }\n}];"
+      },
+      "name": "Build Completed Callback Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2240, 320],
+      "id": "node-build-completed-cb"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://mt-app-v-sf1.vercel.app/api/audits/jobs/callback",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": { "timeout": 20000 }
+      },
+      "name": "Callback Completed to MARVIZ Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2480, 320],
+      "id": "node-callback-completed",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Controlled Failure Callback Builder (covers unknown categories, CV failures, parser errors, and Drive upload failures)\nconst webhookBody = $('Webhook Trigger (Multipart)').first().json.body || $('Webhook Trigger (Multipart)').first().json || {};\nconst auditId = String(webhookBody.audit_id || '').trim();\nconst errInput = $input.first().json || {};\n\nconst rawError =\n  errInput.error?.message ||\n  (typeof errInput.error === 'string' ? errInput.error : '') ||\n  errInput.message ||\n  errInput.description ||\n  'Vision AI processing failed in n8n workflow.';\n\nreturn [{\n  json: {\n    ok: false,\n    success: false,\n    audit_id: auditId,\n    execution_id: $execution.id,\n    callback_id: `${auditId}_err_${$execution.id}`,\n    status: 'failed',\n    stage: 'failed',\n    error_message: String(rawError).slice(0, 500)\n  }\n}];"
+      },
+      "name": "Build Failed Callback Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2240, 620],
+      "id": "node-code-build-error"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://mt-app-v-sf1.vercel.app/api/audits/jobs/callback",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": { "timeout": 20000 }
+      },
+      "name": "Callback Failed to MARVIZ Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2480, 620],
+      "id": "node-callback-failed",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
     }
   ],
   "connections": {
     "Webhook Trigger (Multipart)": {
+      "main": [[{ "node": "Acknowledge Async Job (HTTP 202)", "type": "main", "index": 0 }]]
+    },
+    "Acknowledge Async Job (HTTP 202)": {
+      "main": [[{ "node": "Normalize & Validate Category", "type": "main", "index": 0 }]]
+    },
+    "Normalize & Validate Category": {
       "main": [
-        [
-          {
-            "node": "Route by Category",
-            "type": "main",
-            "index": 0
-          }
-        ]
+        [{ "node": "Extract from File", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Extract from File": {
+      "main": [
+        [{ "node": "Prepare RF Request", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Prepare RF Request": {
+      "main": [
+        [{ "node": "Route by Category", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
       ]
     },
     "Route by Category": {
       "main": [
-        [
-          {
-            "node": "Edible Oil CV Model",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Flour CV Model",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Pasta CV Model",
-            "type": "main",
-            "index": 0
-          }
-        ]
+        [{ "node": "Edible Oil Roboflow (JSON Base64)", "type": "main", "index": 0 }],
+        [{ "node": "Flour Roboflow (JSON Base64)", "type": "main", "index": 0 }],
+        [{ "node": "Pasta Roboflow (JSON Base64)", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
       ]
     },
-    "Edible Oil CV Model": {
+    "Edible Oil Roboflow (JSON Base64)": {
       "main": [
-        [
-          {
-            "node": "Parse CV Output & Facing Counts",
-            "type": "main",
-            "index": 0
-          }
-        ]
+        [{ "node": "Parse Edible Oil + PlanRows", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
       ]
     },
-    "Flour CV Model": {
+    "Flour Roboflow (JSON Base64)": {
       "main": [
-        [
-          {
-            "node": "Parse CV Output & Facing Counts",
-            "type": "main",
-            "index": 0
-          }
-        ]
+        [{ "node": "Parse Flour + PlanRows", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
       ]
     },
-    "Pasta CV Model": {
+    "Pasta Roboflow (JSON Base64)": {
       "main": [
-        [
-          {
-            "node": "Parse CV Output & Facing Counts",
-            "type": "main",
-            "index": 0
-          }
-        ]
+        [{ "node": "Parse Pasta + PlanRows", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
       ]
     },
-    "Parse CV Output & Facing Counts": {
+    "Parse Edible Oil + PlanRows": {
       "main": [
-        [
-          {
-            "node": "Respond to MT Audit App",
-            "type": "main",
-            "index": 0
-          }
-        ]
+        [{ "node": "Upload Annotated Photo to Google Drive", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
       ]
+    },
+    "Parse Flour + PlanRows": {
+      "main": [
+        [{ "node": "Upload Annotated Photo to Google Drive", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Pasta + PlanRows": {
+      "main": [
+        [{ "node": "Upload Annotated Photo to Google Drive", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Upload Annotated Photo to Google Drive": {
+      "main": [
+        [{ "node": "Build Completed Callback Payload", "type": "main", "index": 0 }],
+        [{ "node": "Build Failed Callback Payload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build Completed Callback Payload": {
+      "main": [[{ "node": "Callback Completed to MARVIZ Backend", "type": "main", "index": 0 }]]
+    },
+    "Build Failed Callback Payload": {
+      "main": [[{ "node": "Callback Failed to MARVIZ Backend", "type": "main", "index": 0 }]]
     }
   },
   "settings": {

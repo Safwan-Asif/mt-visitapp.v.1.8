@@ -14,9 +14,10 @@ import {
   Sparkles,
   Circle,
   AlertTriangle,
-  RefreshCw
+  RefreshCw,
+  WifiOff
 } from 'lucide-react';
-import { CategoryType } from '../types';
+import { CategoryType, VisionProcessingStage } from '../types';
 import { useTheme } from '../ThemeContext';
 import {
   QUESTION_CONFIGS,
@@ -33,9 +34,11 @@ interface QuestionnaireRendererProps {
   visitId: string;
   isAiRunning: boolean;
   hasAiError?: boolean;
+  isNetworkInterrupted?: boolean;
   aiErrorMessage?: string;
-  aiProgressPercent: number;
+  processingStage?: VisionProcessingStage;
   previewPhotoUrl?: string | null;
+  onReconnectAi?: () => void;
   onRetryAi?: () => void;
   onSkipWaitToManual?: () => void;
   onComplete: (answers: Record<string, any>, newProducts: Array<Record<string, any>>) => void;
@@ -123,9 +126,11 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
   visitId,
   isAiRunning,
   hasAiError = false,
+  isNetworkInterrupted = false,
   aiErrorMessage,
-  aiProgressPercent,
+  processingStage,
   previewPhotoUrl,
+  onReconnectAi,
   onRetryAi,
   onSkipWaitToManual,
   onComplete,
@@ -259,11 +264,25 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
   }, [answers, newProductsList]);
 
   useEffect(() => {
-    if (isCompleted && !isAiRunning && !hasAiError && !hasCompletedRef.current) {
+    if (
+      isCompleted &&
+      !isAiRunning &&
+      !hasAiError &&
+      !isNetworkInterrupted &&
+      !hasCompletedRef.current
+    ) {
       hasCompletedRef.current = true;
       onComplete(answers, finalNewProducts);
     }
-  }, [isCompleted, isAiRunning, hasAiError, answers, finalNewProducts, onComplete]);
+  }, [
+    isCompleted,
+    isAiRunning,
+    hasAiError,
+    isNetworkInterrupted,
+    answers,
+    finalNewProducts,
+    onComplete
+  ]);
 
   const currentSectionId = SECTION_ORDER[blockIndex];
   const currentSectionQuestions = useMemo(() => {
@@ -462,12 +481,34 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
 
   // ================= SCREEN 08: VISION AI LIVE PROCESSING BRIDGE =================
   if (isCompleted) {
-    const stages = [
-      { label: 'Detecting products', done: aiProgressPercent >= 25 },
-      { label: 'Analysing facings', done: aiProgressPercent >= 55, active: aiProgressPercent >= 25 && aiProgressPercent < 55 },
-      { label: 'Calculating Share of Shelf', done: aiProgressPercent >= 80, active: aiProgressPercent >= 55 && aiProgressPercent < 80 },
-      { label: 'Checking planogram', done: aiProgressPercent >= 98, active: aiProgressPercent >= 80 }
+    const orderedPipeline: Array<{ key: VisionProcessingStage; label: string }> = [
+      { key: 'preparing_image', label: 'Preparing image' },
+      { key: 'uploading_image', label: 'Uploading image' },
+      { key: 'ai_analysis_in_progress', label: 'AI analysis in progress' },
+      { key: 'processing_shelf_detections', label: 'Processing shelf detections' },
+      { key: 'finalizing_results', label: 'Finalizing results' },
+      { key: 'analysis_complete', label: 'Analysis complete' }
     ];
+
+    const rawActiveIdx = processingStage
+      ? orderedPipeline.findIndex((s) => s.key === processingStage)
+      : -1;
+    const activeIdx =
+      !isAiRunning && !hasAiError && !isNetworkInterrupted
+        ? orderedPipeline.length - 1
+        : rawActiveIdx >= 0
+        ? rawActiveIdx
+        : 2;
+
+    const stages = orderedPipeline.map((s, idx) => {
+      const allDone = !isAiRunning && !hasAiError && !isNetworkInterrupted;
+      const done = allDone || idx < activeIdx;
+      const active = !allDone && isAiRunning && idx === activeIdx;
+      return { ...s, done, active };
+    });
+
+    const showInterruptedState = isNetworkInterrupted && !isAiRunning;
+    const showFailureState = hasAiError && !isNetworkInterrupted && !isAiRunning;
 
     return (
       <div className="flex-1 flex flex-col justify-between items-center p-5 max-w-md mx-auto w-full text-center select-none animate-fade-in">
@@ -476,11 +517,15 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
             {category} · Vision AI
           </p>
           <h2 className="font-heading font-extrabold text-[28px] leading-none text-[var(--text-primary)]">
-            {hasAiError && !isAiRunning ? 'AI Analysis Issue' : 'Processing with AI'}
+            {showInterruptedState
+              ? 'Connection Interrupted'
+              : showFailureState
+              ? 'AI Analysis Issue'
+              : 'Processing with AI'}
           </h2>
         </div>
 
-        {/* Glowing 3D Perspective Shelf Scan Frame (Matched to Screen 08) */}
+        {/* Glowing 3D Perspective Shelf Scan Frame */}
         <div className="relative w-full max-w-[290px] h-48 my-4 rounded-3xl overflow-hidden border border-[#008DFF]/55 bg-[#04152B] shadow-[0_0_40px_-8px_rgba(0,141,255,0.45)] flex items-center justify-center">
           {previewPhotoUrl ? (
             <img
@@ -497,22 +542,40 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
           )}
         </div>
 
-        {hasAiError && !isAiRunning ? (
+        {showInterruptedState ? (
+          <div className="w-full glass-panel rounded-3xl p-4 space-y-2 text-left border border-amber-500/45 bg-amber-500/10">
+            <div className="flex items-start gap-2.5 text-amber-600 dark:text-amber-300">
+              <WifiOff size={18} className="shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-xs font-extrabold">Your shelf photo is already submitted</p>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  {aiErrorMessage ||
+                    'The connection dropped while AI was analysing. Reconnect to check the existing audit without re-uploading.'}
+                </p>
+              </div>
+            </div>
+          </div>
+        ) : showFailureState ? (
           <div className="w-full glass-panel rounded-3xl p-4 space-y-2 text-left border border-amber-500/45 bg-amber-500/10">
             <div className="flex items-start gap-2.5 text-amber-600 dark:text-amber-300">
               <AlertTriangle size={18} className="shrink-0 mt-0.5" />
               <div className="space-y-1">
-                <p className="text-xs font-extrabold">Vision AI could not analyze this photo</p>
+                <p className="text-xs font-extrabold">
+                  {processingStage === 'upload_interrupted'
+                    ? 'Photo upload did not complete'
+                    : 'Vision AI could not analyze this photo'}
+                </p>
                 <p className="text-[11px] text-[var(--text-secondary)]">
-                  {aiErrorMessage || 'The remote AI service did not return detections. Retry analysis or verify facings manually.'}
+                  {aiErrorMessage ||
+                    'The remote AI service returned an error. Retry analysis or verify facings manually.'}
                 </p>
               </div>
             </div>
           </div>
         ) : (
-          <div className="w-full glass-panel rounded-3xl p-4 space-y-3 text-left">
+          <div className="w-full glass-panel rounded-3xl p-4 space-y-2.5 text-left">
             {stages.map((st) => (
-              <div key={st.label} className="flex items-center gap-3 text-xs">
+              <div key={st.key} className="flex items-center gap-3 text-xs">
                 {st.done ? (
                   <CheckCircle2 size={16} className="text-[#22C55E] shrink-0" />
                 ) : st.active ? (
@@ -534,9 +597,19 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
           </div>
         )}
 
-        {/* Retry / Non-trapping Manual Fallback Escape Hatch */}
+        {/* Reconnect / Retry / Non-trapping Manual Fallback Escape Hatch */}
         <div className="w-full pt-3 space-y-2">
-          {hasAiError && !isAiRunning && onRetryAi && (
+          {showInterruptedState && onReconnectAi && (
+            <button
+              type="button"
+              onClick={() => onReconnectAi()}
+              className="w-full min-h-[46px] rounded-full btn-electric-blue text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98]"
+            >
+              <RefreshCw size={14} />
+              <span>Reconnect to Existing Audit</span>
+            </button>
+          )}
+          {showFailureState && onRetryAi && (
             <button
               type="button"
               onClick={() => onRetryAi()}
@@ -1015,8 +1088,10 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
         {/* Concurrent Vision AI Status Capsule */}
         <VisionAiStatusCapsule
           isAiRunning={isAiRunning}
-          hasError={hasAiError}
-          progressPercent={aiProgressPercent}
+          hasError={hasAiError && !isNetworkInterrupted}
+          isNetworkInterrupted={isNetworkInterrupted}
+          processingStage={processingStage}
+          onReconnectAi={onReconnectAi}
           onRetryAi={onRetryAi}
         />
       </div>
