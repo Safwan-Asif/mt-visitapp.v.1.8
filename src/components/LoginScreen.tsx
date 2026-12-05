@@ -18,11 +18,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
     getCachedExecutives()
   );
   const [selectedExecutiveUsername, setSelectedExecutiveUsername] = useState<string>(
-    () => getCachedExecutives()[0]?.username || 'safwan_asif'
+    () => getCachedExecutives()[0]?.username || ''
   );
   const [pin, setPin] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isLoadingRoster, setIsLoadingRoster] = useState(true);
+  const [rosterAttempt, setRosterAttempt] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -40,17 +42,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
           );
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (active) setIsLoadingRoster(false);
+      });
     return () => {
       active = false;
     };
-  }, []);
+  }, [rosterAttempt]);
 
   const activeExecutive =
     executives.find((p) => p.username === selectedExecutiveUsername) || executives[0];
+  const isPinDisabled = isSubmitting || !activeExecutive;
 
-  const attemptLogin = async (userStr: string, pinStr: string) => {
-    if (isSubmitting) return;
+  const attemptLogin = async (pinStr: string) => {
+    if (isSubmitting || !activeExecutive) return;
     if (pinStr.length !== 4) {
       setError('PIN must be 4 digits');
       return;
@@ -61,7 +67,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
       const res = await apiFetch('/api/pjp/verify-pin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: userStr, pin: pinStr })
+        body: JSON.stringify({ username: activeExecutive.username, pin: pinStr })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || !data?.profile) {
@@ -89,7 +95,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
   };
 
   const handleKeyPress = (num: string) => {
-    if (isSubmitting) return;
+    if (isPinDisabled) return;
     if (error) {
       setError(null);
       setPin(num);
@@ -100,20 +106,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
       setPin(nextPin);
       setError(null);
       if (nextPin.length === 4) {
-        void attemptLogin(selectedExecutiveUsername, nextPin);
+        void attemptLogin(nextPin);
       }
     }
   };
 
   const handleDelete = () => {
-    if (isSubmitting) return;
+    if (isPinDisabled) return;
     setPin((prev) => prev.slice(0, -1));
     setError(null);
   };
 
   const keyDownHandlerRef = React.useRef<(e: KeyboardEvent) => void>(() => {});
   keyDownHandlerRef.current = (e: KeyboardEvent) => {
-    if (e.metaKey || e.ctrlKey || e.altKey || isSubmitting) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || isPinDisabled) return;
     if (/^[0-9]$/.test(e.key)) {
       e.preventDefault();
       handleKeyPress(e.key);
@@ -122,7 +128,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
       handleDelete();
     } else if (e.key === 'Enter' && pin.length === 4) {
       e.preventDefault();
-      void attemptLogin(selectedExecutiveUsername, pin);
+      void attemptLogin(pin);
     }
   };
 
@@ -213,20 +219,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                     Executive
                   </span>
                   <span className="text-[10px] font-mono ov-tabular font-bold text-[var(--text-secondary)]">
-                    {activeExecutive.repId}
+                    {activeExecutive?.repId}
                   </span>
                 </div>
 
                 <div className="relative mt-0.5 flex items-center">
                   <select
-                    value={selectedExecutiveUsername}
+                    value={activeExecutive?.username || ''}
+                    disabled={isPinDisabled}
                     onChange={(e) => {
                       setSelectedExecutiveUsername(e.target.value);
+                      setPin('');
                       setError(null);
                     }}
                     aria-label="Executive Name"
                     className="w-full appearance-none bg-transparent text-sm font-bold pr-6 focus:outline-none cursor-pointer text-[var(--text-primary)]"
                   >
+                    {!activeExecutive && (
+                      <option value="">{isLoadingRoster ? 'Loading executives…' : 'No executives available'}</option>
+                    )}
                     {executives.map((exec) => (
                       <option
                         key={exec.username}
@@ -248,6 +259,26 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                 </div>
               </div>
             </div>
+
+            {!activeExecutive && (
+              <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]" role="status">
+                {isLoadingRoster ? 'Loading the executive roster…' : (
+                  <>
+                    <span>Executive roster is unavailable.</span>
+                    <button
+                      type="button"
+                      className="font-semibold underline"
+                      onClick={() => {
+                        setIsLoadingRoster(true);
+                        setRosterAttempt((attempt) => attempt + 1);
+                      }}
+                    >
+                      Retry
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
 
             <p className="hidden md:block text-xs text-[var(--text-secondary)] leading-relaxed">
               Sign in with your 4-digit executive PIN to launch today&apos;s Modern Trade PJP
@@ -298,6 +329,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                   key={digit}
                   type="button"
                   onClick={() => handleKeyPress(digit)}
+                  disabled={isPinDisabled}
                   className="h-12 rounded-2xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 hover:brightness-105 text-base font-bold ov-tabular text-[var(--text-primary)] transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center active:scale-95 cursor-pointer"
                 >
                   {digit}
@@ -309,7 +341,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
               <button
                 type="button"
                 onClick={() => handleKeyPress('0')}
-                disabled={isSubmitting}
+                disabled={isPinDisabled}
                 className="h-12 rounded-2xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 hover:brightness-105 text-base font-bold ov-tabular text-[var(--text-primary)] transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center active:scale-95 cursor-pointer disabled:opacity-60"
               >
                 0
@@ -318,7 +350,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
               <button
                 type="button"
                 onClick={handleDelete}
-                disabled={isSubmitting}
+                disabled={isPinDisabled}
                 className="h-12 rounded-2xl ov-glass-recessed hover:border-rose-500/40 text-[var(--text-secondary)] hover:text-[#EF4444] transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center active:scale-95 cursor-pointer disabled:opacity-60"
                 aria-label="Delete last digit"
               >
@@ -328,10 +360,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
 
             <button
               type="button"
-              onClick={() => attemptLogin(selectedExecutiveUsername, pin)}
-              disabled={pin.length !== 4 || isSubmitting}
+              onClick={() => attemptLogin(pin)}
+              disabled={pin.length !== 4 || isPinDisabled}
               className={`w-full max-w-[276px] min-h-[48px] py-3 rounded-2xl font-bold text-xs tracking-wide transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center gap-2 ${
-                pin.length === 4 && !isSubmitting
+                pin.length === 4 && !isPinDisabled
                   ? isDark
                     ? 'btn-electric-blue active:scale-[0.99] cursor-pointer'
                     : 'bg-[#0066FF] text-white shadow-lg shadow-[#0066FF]/25 hover:brightness-110 active:scale-[0.99] cursor-pointer'

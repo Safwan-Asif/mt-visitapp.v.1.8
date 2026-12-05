@@ -284,7 +284,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
   // Monthly PJP Adherence strictly from backend performanceSummary (or N/A when unavailable)
   const monthlyPjpLabel = useMemo(() => {
-    const summaryPct = persistence.performanceSummary?.kpis.pjpAdherencePct;
+    const summaryPct = persistence.performanceSummary?.kpis?.pjpAdherencePct;
     if (typeof summaryPct === 'number' && Number.isFinite(summaryPct)) {
       return `${Math.round(summaryPct)}%`;
     }
@@ -293,7 +293,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
       if (Number.isFinite(cleaned)) return `${Math.round(cleaned)}%`;
     }
     return 'N/A';
-  }, [persistence.performanceSummary?.kpis.pjpAdherencePct, executive?.pjpPercent]);
+  }, [persistence.performanceSummary?.kpis?.pjpAdherencePct, executive?.pjpPercent]);
 
   const auditList = useMemo(
     () => Array.from(confirmedAuditByOutletCat.values()),
