@@ -162,10 +162,17 @@ export const OverviewSummaryView: React.FC<{
       >
         <HeadlineKpiCard
           title="Sales Achievement"
-          valueLabel={`${metrics.gauge.pct}%`}
-          subtitle={`${metrics.gauge.mtd} / ${metrics.gauge.target} MTON`}
-          provenance="Simulated"
-          provenanceTone="simulated"
+          valueLabel={metrics.hasSalesData ? `${metrics.gauge.pct}%` : 'N/A'}
+          valueColorClass={
+            metrics.hasSalesData ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
+          }
+          subtitle={
+            metrics.hasSalesData
+              ? `${metrics.gauge.mtd} / ${metrics.gauge.target} MTON`
+              : 'ERP feed pending'
+          }
+          provenance={metrics.hasSalesData ? 'ERP Live' : 'Pending'}
+          provenanceTone={metrics.hasSalesData ? 'live' : 'unavailable'}
           accentColor="#008DFF"
           accentGlow="linear-gradient(90deg, #0066FF 0%, #00C8FF 100%)"
           onClick={() => onSelectWorkspace('sales')}
@@ -179,28 +186,35 @@ export const OverviewSummaryView: React.FC<{
                 strokeWidth="5"
                 strokeLinecap="round"
               />
-              <path
-                d="M 5 24 A 18 18 0 0 1 41 24"
-                fill="none"
-                stroke={palette.cyan}
-                strokeWidth="5"
-                strokeLinecap="round"
-                strokeDasharray={salesMiniDash}
-              />
+              {metrics.hasSalesData && (
+                <path
+                  d="M 5 24 A 18 18 0 0 1 41 24"
+                  fill="none"
+                  stroke={palette.cyan}
+                  strokeWidth="5"
+                  strokeLinecap="round"
+                  strokeDasharray={salesMiniDash}
+                />
+              )}
             </svg>
           }
         />
 
         <HeadlineKpiCard
           title="Share of Shelf"
-          valueLabel={`${metrics.avgSos}%`}
+          valueLabel={metrics.verifiedSosCount > 0 ? `${metrics.avgSos}%` : 'N/A'}
+          valueColorClass={
+            metrics.verifiedSosCount > 0
+              ? 'text-[var(--text-primary)]'
+              : 'text-[var(--text-muted)]'
+          }
           subtitle={
             metrics.verifiedSosCount > 0
               ? `${metrics.verifiedSosCount} audited stores`
-              : 'Baseline catalog'
+              : 'No audited stores'
           }
-          provenance={metrics.verifiedSosCount > 0 ? 'Audited' : 'Simulated'}
-          provenanceTone={metrics.verifiedSosCount > 0 ? 'live' : 'simulated'}
+          provenance={metrics.verifiedSosCount > 0 ? 'Audited' : 'Pending'}
+          provenanceTone={metrics.verifiedSosCount > 0 ? 'live' : 'unavailable'}
           accentColor={palette.violet}
           accentGlow="linear-gradient(90deg, #6366F1 0%, #A78BFA 100%)"
           onClick={() => onSelectWorkspace('shelf')}
@@ -212,8 +226,14 @@ export const OverviewSummaryView: React.FC<{
                   key={r.category}
                   className="w-2.5 rounded-t-sm transition-all"
                   style={{
-                    height: `${Math.max(22, Math.min(100, r.ownPct * 1.4))}%`,
-                    backgroundColor: palette.categoryColors[r.category].primary
+                    height:
+                      r.verifiedOutletsInCat > 0
+                        ? `${Math.max(22, Math.min(100, r.ownPct * 1.4))}%`
+                        : '22%',
+                    backgroundColor:
+                      r.verifiedOutletsInCat > 0
+                        ? palette.categoryColors[r.category].primary
+                        : palette.neutralTrack
                   }}
                 />
               ))}
@@ -223,10 +243,31 @@ export const OverviewSummaryView: React.FC<{
 
         <HeadlineKpiCard
           title="PJP Adherence"
-          valueLabel={`${metrics.pjpBase}%`}
-          subtitle={`${metrics.pjpCompletedTotal}/${metrics.pjpPlannedTotal || 0} stops`}
-          provenance={scheduleMeta.hasVerifiedSheet2Visits ? 'Sheet 2' : 'Simulated'}
-          provenanceTone={scheduleMeta.hasVerifiedSheet2Visits ? 'historical' : 'simulated'}
+          valueLabel={metrics.pjpPlannedTotal > 0 ? `${metrics.pjpBase}%` : 'N/A'}
+          valueColorClass={
+            metrics.pjpPlannedTotal > 0
+              ? 'text-[var(--text-primary)]'
+              : 'text-[var(--text-muted)]'
+          }
+          subtitle={
+            metrics.pjpPlannedTotal > 0
+              ? `${metrics.pjpCompletedTotal}/${metrics.pjpPlannedTotal} stops`
+              : 'No scheduled stops'
+          }
+          provenance={
+            scheduleMeta.hasVerifiedSheet2Visits
+              ? 'Sheet 2'
+              : metrics.pjpPlannedTotal > 0
+              ? 'Scheduled'
+              : 'Pending'
+          }
+          provenanceTone={
+            scheduleMeta.hasVerifiedSheet2Visits
+              ? 'historical'
+              : metrics.pjpPlannedTotal > 0
+              ? 'neutral'
+              : 'unavailable'
+          }
           accentColor={palette.teal}
           accentGlow="linear-gradient(90deg, #0D9488 0%, #2DD4BF 100%)"
           onClick={() => onSelectWorkspace('productivity')}
@@ -241,17 +282,19 @@ export const OverviewSummaryView: React.FC<{
                 stroke={palette.neutralTrack}
                 strokeWidth="4"
               />
-              <circle
-                cx="18"
-                cy="18"
-                r="14"
-                fill="none"
-                stroke={palette.teal}
-                strokeWidth="4"
-                strokeLinecap="round"
-                strokeDasharray={pjpRingDash}
-                transform="rotate(-90 18 18)"
-              />
+              {metrics.pjpPlannedTotal > 0 && (
+                <circle
+                  cx="18"
+                  cy="18"
+                  r="14"
+                  fill="none"
+                  stroke={palette.teal}
+                  strokeWidth="4"
+                  strokeLinecap="round"
+                  strokeDasharray={pjpRingDash}
+                  transform="rotate(-90 18 18)"
+                />
+              )}
             </svg>
           }
         />
@@ -394,7 +437,7 @@ export const OverviewSummaryView: React.FC<{
                   <span>·</span>
                   <ProvenanceInline
                     label={item.provenanceLabel}
-                    tone={item.isDemo ? 'simulated' : 'live'}
+                    tone={item.isDemo ? 'unavailable' : 'live'}
                     className="shrink-0"
                   />
                 </div>
@@ -416,8 +459,8 @@ export const OverviewSummaryView: React.FC<{
         <section className="ov-panel-elevated rounded-[22px] p-5 flex flex-col gap-4">
           <ModuleHeader
             title="Sales Performance & Cumulative Trajectory"
-            provenanceLabel="Simulated"
-            provenanceTone="simulated"
+            provenanceLabel={metrics.hasSalesData ? 'ERP Live' : 'Pending'}
+            provenanceTone={metrics.hasSalesData ? 'live' : 'unavailable'}
             actionLabel="Sales Detail"
             onAction={() => onSelectWorkspace('sales')}
           />
@@ -427,6 +470,7 @@ export const OverviewSummaryView: React.FC<{
             <div className="sm:col-span-7">
               <SignatureSalesGauge
                 {...metrics.gauge}
+                hasData={metrics.hasSalesData}
                 isDark={isDark}
                 periodLabel={periodRangeLabel}
                 onInspectSales={() => onSelectWorkspace('sales')}
@@ -465,8 +509,13 @@ export const OverviewSummaryView: React.FC<{
                           />
                           {row.label}
                         </span>
-                        <span className="font-bold" style={{ color: catStyle.primary }}>
-                          {row.pct}%
+                        <span
+                          className="font-bold"
+                          style={{
+                            color: row.hasData ? catStyle.primary : palette.mutedInk
+                          }}
+                        >
+                          {row.hasData ? `${row.pct}%` : 'N/A'}
                         </span>
                       </div>
                       <div
@@ -514,9 +563,9 @@ export const OverviewSummaryView: React.FC<{
         {/* Right: Account Contribution Mix (Mirrored 2-stage symmetry) */}
         <section className="ov-panel rounded-[22px] p-5 flex flex-col gap-4">
           <ModuleHeader
-            title={`Account Contribution Mix (${metrics.displayAccountGroups.length} chains)`}
-            provenanceLabel="Simulated"
-            provenanceTone="simulated"
+            title={`Account Distribution (${metrics.displayAccountGroups.length} chains)`}
+            provenanceLabel={metrics.hasSalesData ? 'ERP Live' : 'Outlet mix'}
+            provenanceTone={metrics.hasSalesData ? 'live' : 'neutral'}
             actionLabel="Account Detail"
             onAction={() => onSelectWorkspace('accounts')}
           />
@@ -558,7 +607,7 @@ export const OverviewSummaryView: React.FC<{
                 fontWeight="800"
                 fill={isDark ? '#F5F7FA' : '#0B1D36'}
               >
-                {Math.round(metrics.totalMton)}
+                {metrics.hasSalesData ? Math.round(metrics.totalMton) : analytics.scopedOutlets.length}
               </text>
               <text
                 x="60"
@@ -568,13 +617,13 @@ export const OverviewSummaryView: React.FC<{
                 fontWeight="600"
                 fill={isDark ? '#A4B9D1' : '#647D9E'}
               >
-                TOTAL MTON
+                {metrics.hasSalesData ? 'TOTAL MTON' : 'STORES'}
               </text>
             </svg>
 
             <div className="flex-1 w-full space-y-2 min-w-0">
               <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                Chain Share Distribution
+                {metrics.hasSalesData ? 'Chain Share Distribution' : 'Assigned Store Distribution'}
               </div>
               {metrics.accountDonutSegments.map((seg) => (
                 <div
@@ -597,7 +646,9 @@ export const OverviewSummaryView: React.FC<{
                     </span>
                   </span>
                   <span className="ov-tabular font-semibold text-[var(--text-secondary)] shrink-0">
-                    {seg.mton}t · {seg.sharePct}%
+                    {metrics.hasSalesData
+                      ? `${seg.mton}t · ${seg.sharePct}%`
+                      : `${seg.outletCount ?? 0} stores · ${seg.sharePct}%`}
                   </span>
                 </div>
               ))}
@@ -608,48 +659,67 @@ export const OverviewSummaryView: React.FC<{
           <div className="ov-chart-well rounded-[18px] p-4 flex-1 flex flex-col justify-between gap-2.5">
             <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
               <span className="font-semibold text-[var(--text-secondary)]">
-                Top Accounts by Volume
+                {metrics.hasSalesData ? 'Top Accounts by Volume' : 'Top Accounts by Store Count'}
               </span>
               <span>Tap row for outlet breakdown</span>
             </div>
             <div className="space-y-2 flex-1 flex flex-col justify-center">
-              {metrics.displayAccountGroups.slice(0, 5).map((grp, idx) => {
-                const segColor =
-                  palette.accountPalette[idx % palette.accountPalette.length];
-                const barPct = Math.max(8, (grp.mton / maxAccountMton) * 100);
-                return (
-                  <button
-                    key={grp.account}
-                    type="button"
-                    onMouseEnter={() => setHoveredAccount(grp.account)}
-                    onMouseLeave={() => setHoveredAccount(null)}
-                    onClick={() => onDrilldown({ type: 'account', account: grp.account })}
-                    className="w-full px-3 py-1.5 rounded-[12px] ov-panel hover:border-[#008DFF]/45 transition-colors text-left space-y-1 cursor-pointer"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs ov-tabular">
-                      <span className="font-semibold text-[var(--text-primary)] truncate">
-                        {idx + 1}. {grp.account}
-                      </span>
-                      <span className="text-[var(--text-secondary)] shrink-0">
-                        <strong className="text-[var(--text-primary)]">{grp.mton}</strong> MTON ·{' '}
-                        {grp.sharePct}%
-                      </span>
-                    </div>
-                    <div
-                      className="h-1.5 rounded-full overflow-hidden"
-                      style={{ backgroundColor: palette.neutralTrack }}
+              {[...metrics.displayAccountGroups]
+                .sort((a, b) =>
+                  metrics.hasSalesData ? b.mton - a.mton : b.outlets.length - a.outlets.length
+                )
+                .slice(0, 5)
+                .map((grp, idx, arr) => {
+                  const segColor =
+                    palette.accountPalette[idx % palette.accountPalette.length];
+                  const maxStores = Math.max(1, ...arr.map((g) => g.outlets.length));
+                  const barPct = metrics.hasSalesData
+                    ? Math.max(8, (grp.mton / maxAccountMton) * 100)
+                    : Math.max(8, (grp.outlets.length / maxStores) * 100);
+                  return (
+                    <button
+                      key={grp.account}
+                      type="button"
+                      onMouseEnter={() => setHoveredAccount(grp.account)}
+                      onMouseLeave={() => setHoveredAccount(null)}
+                      onClick={() => onDrilldown({ type: 'account', account: grp.account })}
+                      className="w-full px-3 py-1.5 rounded-[12px] ov-panel hover:border-[#008DFF]/45 transition-colors text-left space-y-1 cursor-pointer"
                     >
+                      <div className="flex items-center justify-between gap-2 text-xs ov-tabular">
+                        <span className="font-semibold text-[var(--text-primary)] truncate">
+                          {idx + 1}. {grp.account}
+                        </span>
+                        <span className="text-[var(--text-secondary)] shrink-0">
+                          {metrics.hasSalesData ? (
+                            <>
+                              <strong className="text-[var(--text-primary)]">{grp.mton}</strong> MTON ·{' '}
+                              {grp.sharePct}%
+                            </>
+                          ) : (
+                            <>
+                              <strong className="text-[var(--text-primary)]">
+                                {grp.outlets.length}
+                              </strong>{' '}
+                              stores
+                            </>
+                          )}
+                        </span>
+                      </div>
                       <div
-                        className="h-full rounded-full transition-all duration-300"
-                        style={{
-                          width: `${barPct.toFixed(1)}%`,
-                          backgroundColor: segColor
-                        }}
-                      />
-                    </div>
-                  </button>
-                );
-              })}
+                        className="h-1.5 rounded-full overflow-hidden"
+                        style={{ backgroundColor: palette.neutralTrack }}
+                      >
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${barPct.toFixed(1)}%`,
+                            backgroundColor: segColor
+                          }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
             </div>
           </div>
         </section>
@@ -664,14 +734,12 @@ export const OverviewSummaryView: React.FC<{
           <ModuleHeader
             title="Share of Shelf & Category Trend"
             provenanceLabel={
-              metrics.sosTrendProvenance === 'historical_verified'
-                ? 'Sheet 2'
-                : 'Simulated curve'
+              metrics.sosTrendProvenance === 'historical_verified' ? 'Sheet 2' : 'Pending'
             }
             provenanceTone={
               metrics.sosTrendProvenance === 'historical_verified'
                 ? 'historical'
-                : 'simulated'
+                : 'unavailable'
             }
             actionLabel="Shelf Detail"
             onAction={() => onSelectWorkspace('shelf')}
@@ -688,6 +756,7 @@ export const OverviewSummaryView: React.FC<{
             <div className="space-y-2.5">
               {metrics.sosCategoryRows.map((row) => {
                 const catStyle = palette.categoryColors[row.category];
+                const hasCatAudits = row.verifiedOutletsInCat > 0;
                 return (
                   <button
                     key={row.category}
@@ -715,21 +784,33 @@ export const OverviewSummaryView: React.FC<{
                         )}
                       </span>
                       <span className="text-[var(--text-secondary)]">
-                        <strong style={{ color: catStyle.primary }}>{row.ownPct}%</strong> own ·{' '}
-                        {100 - row.ownPct}% comp
+                        {hasCatAudits ? (
+                          <>
+                            <strong style={{ color: catStyle.primary }}>{row.ownPct}%</strong> own ·{' '}
+                            {100 - row.ownPct}% comp
+                          </>
+                        ) : (
+                          <span className="text-[var(--text-muted)]">N/A · Pending audit</span>
+                        )}
                       </span>
                     </div>
                     <div
                       className="h-2.5 rounded-full overflow-hidden flex"
-                      style={{ backgroundColor: palette.competitorBar }}
+                      style={{
+                        backgroundColor: hasCatAudits
+                          ? palette.competitorBar
+                          : palette.neutralTrack
+                      }}
                     >
-                      <div
-                        className="h-full transition-all duration-300"
-                        style={{
-                          width: `${row.ownPct}%`,
-                          background: catStyle.gradient
-                        }}
-                      />
+                      {hasCatAudits && (
+                        <div
+                          className="h-full transition-all duration-300"
+                          style={{
+                            width: `${row.ownPct}%`,
+                            background: catStyle.gradient
+                          }}
+                        />
+                      )}
                     </div>
                   </button>
                 );
@@ -1064,26 +1145,32 @@ export const OverviewSummaryView: React.FC<{
                       {row.label}
                     </span>
                     <span className="text-[var(--text-secondary)]">
-                      <strong className="text-[var(--text-primary)]">{row.pct}%</strong>{' '}
-                      {row.verifiedCount > 0
-                        ? `(${row.presentCount}/${row.verifiedCount})`
-                        : 'est'}
+                      {row.verifiedCount > 0 ? (
+                        <>
+                          <strong className="text-[var(--text-primary)]">{row.pct}%</strong> (
+                          {row.presentCount}/{row.verifiedCount})
+                        </>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">N/A</span>
+                      )}
                     </span>
                   </div>
                   <div
                     className="h-2 rounded-full overflow-hidden"
                     style={{ backgroundColor: palette.neutralTrack }}
                   >
-                    <div
-                      className="h-full rounded-full transition-all duration-300"
-                      style={{
-                        width: `${row.pct}%`,
-                        background:
-                          row.pct >= 80
-                            ? 'linear-gradient(90deg, #0D9488 0%, #34D399 100%)'
-                            : 'linear-gradient(90deg, #F97316 0%, #FFB800 100%)'
-                      }}
-                    />
+                    {row.verifiedCount > 0 && (
+                      <div
+                        className="h-full rounded-full transition-all duration-300"
+                        style={{
+                          width: `${row.pct}%`,
+                          background:
+                            row.pct >= 80
+                              ? 'linear-gradient(90deg, #0D9488 0%, #34D399 100%)'
+                              : 'linear-gradient(90deg, #F97316 0%, #FFB800 100%)'
+                        }}
+                      />
+                    )}
                   </div>
                 </div>
               ))}
@@ -1095,88 +1182,108 @@ export const OverviewSummaryView: React.FC<{
         <section className="ov-panel rounded-[22px] p-5 flex flex-col gap-4">
           <ModuleHeader
             title="Flyer Execution & Competitor Promos"
-            provenanceLabel="Simulated"
-            provenanceTone="simulated"
+            provenanceLabel={metrics.livePromos.length > 0 ? 'Live' : 'Pending'}
+            provenanceTone={metrics.livePromos.length > 0 ? 'live' : 'unavailable'}
             actionLabel="Inspect Promos"
             onAction={() => onDrilldown({ type: 'promotions' })}
           />
 
-          {/* Stage 1: Flyer Donut + Breakdown */}
+          {/* Stage 1: Flyer Audit Feed Status */}
           <div className="ov-chart-well rounded-[18px] p-4 flex items-center gap-5 min-h-[146px]">
-            <svg
-              viewBox="0 0 120 120"
-              className="w-[108px] h-[108px] shrink-0"
-              aria-hidden="true"
-            >
-              {metrics.flyerDonut.segments.map((seg, idx) => (
-                <circle
-                  key={idx}
-                  cx="60"
-                  cy="60"
-                  r="40"
-                  fill="none"
-                  stroke={seg.color}
-                  strokeWidth="15"
-                  strokeDasharray={seg.dash}
-                  strokeDashoffset={seg.off}
-                  transform="rotate(-90 60 60)"
-                />
-              ))}
-              <text
-                x="60"
-                y="58"
-                textAnchor="middle"
-                className="font-heading"
-                fontSize="24"
-                fontWeight="800"
-                fill={isDark ? '#F5F7FA' : '#0B1D36'}
-              >
-                {metrics.flyerDonut.activePct}%
-              </text>
-              <text
-                x="60"
-                y="72"
-                textAnchor="middle"
-                fontSize="9"
-                fontWeight="600"
-                fill={isDark ? '#A4B9D1' : '#647D9E'}
-              >
-                ACTIVE FLYER
-              </text>
-            </svg>
+            {metrics.flyerDonut.hasData ? (
+              <>
+                <svg
+                  viewBox="0 0 120 120"
+                  className="w-[108px] h-[108px] shrink-0"
+                  aria-hidden="true"
+                >
+                  {metrics.flyerDonut.segments.map((seg, idx) => (
+                    <circle
+                      key={idx}
+                      cx="60"
+                      cy="60"
+                      r="40"
+                      fill="none"
+                      stroke={seg.color}
+                      strokeWidth="15"
+                      strokeDasharray={seg.dash}
+                      strokeDashoffset={seg.off}
+                      transform="rotate(-90 60 60)"
+                    />
+                  ))}
+                  <text
+                    x="60"
+                    y="58"
+                    textAnchor="middle"
+                    className="font-heading"
+                    fontSize="24"
+                    fontWeight="800"
+                    fill={isDark ? '#F5F7FA' : '#0B1D36'}
+                  >
+                    {metrics.flyerDonut.activePct}%
+                  </text>
+                  <text
+                    x="60"
+                    y="72"
+                    textAnchor="middle"
+                    fontSize="9"
+                    fontWeight="600"
+                    fill={isDark ? '#A4B9D1' : '#647D9E'}
+                  >
+                    ACTIVE FLYER
+                  </text>
+                </svg>
 
-            <div className="flex-1 min-w-0 space-y-2 text-xs ov-tabular">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-2 text-[var(--text-primary)] font-semibold">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full"
-                    style={{ backgroundColor: palette.emerald }}
-                  />
-                  Active flyer
-                </span>
-                <span className="font-bold">{metrics.flyerDonut.activePct}%</span>
+                <div className="flex-1 min-w-0 space-y-2 text-xs ov-tabular">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-2 text-[var(--text-primary)] font-semibold">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full"
+                        style={{ backgroundColor: palette.emerald }}
+                      />
+                      Active flyer
+                    </span>
+                    <span className="font-bold">{metrics.flyerDonut.activePct}%</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-2 text-[var(--text-primary)] font-semibold">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full"
+                        style={{ backgroundColor: palette.coral }}
+                      />
+                      Missing items
+                    </span>
+                    <span className="font-bold">{metrics.flyerDonut.missingPct}%</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-2 text-[var(--text-muted)]">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full"
+                        style={{ backgroundColor: palette.competitorBar }}
+                      />
+                      Not applicable
+                    </span>
+                    <span>{metrics.flyerDonut.naPct}%</span>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="w-full flex items-center gap-4">
+                <div className="w-[76px] h-[76px] shrink-0 rounded-full border-[6px] border-black/[0.06] dark:border-white/[0.08] flex items-center justify-center">
+                  <span className="font-heading text-lg font-extrabold text-[var(--text-muted)]">
+                    N/A
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-xs font-bold text-[var(--text-primary)]">
+                    Flyer Audit Feed Pending
+                  </div>
+                  <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                    No active promotion flyer execution data has been submitted for the selected period.
+                  </p>
+                </div>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-2 text-[var(--text-primary)] font-semibold">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full"
-                    style={{ backgroundColor: palette.coral }}
-                  />
-                  Missing items
-                </span>
-                <span className="font-bold">{metrics.flyerDonut.missingPct}%</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-2 text-[var(--text-muted)]">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full"
-                    style={{ backgroundColor: palette.competitorBar }}
-                  />
-                  Not applicable
-                </span>
-                <span>{metrics.flyerDonut.naPct}%</span>
-              </div>
-            </div>
+            )}
           </div>
 
           {/* Stage 2: Competitor Promo Highlights */}
@@ -1185,33 +1292,33 @@ export const OverviewSummaryView: React.FC<{
               <span className="font-semibold text-[var(--text-secondary)]">
                 Competitor Promo Spots
               </span>
-              <span className="ov-tabular">
-                {metrics.livePromos.length} Live · {metrics.demoPromos.length} Demo
-              </span>
+              <span className="ov-tabular">{metrics.livePromos.length} Live</span>
             </div>
             <div className="space-y-2 my-auto">
-              {metrics.filteredCompetitorPromos.slice(0, 3).map((cp) => (
-                <button
-                  key={cp.id}
-                  type="button"
-                  onClick={() => onDrilldown({ type: 'promotions' })}
-                  className="w-full px-3 py-2 rounded-[12px] ov-panel flex items-center justify-between gap-2.5 text-left cursor-pointer hover:border-[#008DFF]/45 transition-colors"
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                      {cp.brand} · {cp.category}
+              {metrics.livePromos.length === 0 ? (
+                <p className="text-xs text-[var(--text-muted)] py-3 text-center">
+                  No competitor promotions captured in current filters yet.
+                </p>
+              ) : (
+                metrics.livePromos.slice(0, 3).map((cp) => (
+                  <button
+                    key={cp.id}
+                    type="button"
+                    onClick={() => onDrilldown({ type: 'promotions' })}
+                    className="w-full px-3 py-2 rounded-[12px] ov-panel flex items-center justify-between gap-2.5 text-left cursor-pointer hover:border-[#008DFF]/45 transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                        {cp.brand} · {cp.category}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate">
+                        {cp.outletName} · {cp.offerDetails}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-[var(--text-muted)] truncate">
-                      {cp.outletName} · {cp.offerDetails}
-                    </div>
-                  </div>
-                  <ProvenanceInline
-                    label={cp.provenance === 'live_verified' ? 'Live' : 'Demo'}
-                    tone={cp.provenance === 'live_verified' ? 'live' : 'simulated'}
-                    className="shrink-0"
-                  />
-                </button>
-              ))}
+                    <ProvenanceInline label="Live" tone="live" className="shrink-0" />
+                  </button>
+                ))
+              )}
             </div>
           </div>
         </section>
@@ -1226,10 +1333,18 @@ export const OverviewSummaryView: React.FC<{
           <ModuleHeader
             title={`${scheduleMeta.monthLabel} PJP Productivity`}
             provenanceLabel={
-              scheduleMeta.hasVerifiedSheet2Visits ? 'Sheet 2' : 'Simulated'
+              scheduleMeta.hasVerifiedSheet2Visits
+                ? 'Sheet 2'
+                : metrics.pjpPlannedTotal > 0
+                ? 'Scheduled'
+                : 'Pending'
             }
             provenanceTone={
-              scheduleMeta.hasVerifiedSheet2Visits ? 'historical' : 'simulated'
+              scheduleMeta.hasVerifiedSheet2Visits
+                ? 'historical'
+                : metrics.pjpPlannedTotal > 0
+                ? 'neutral'
+                : 'unavailable'
             }
             actionLabel="Productivity"
             onAction={() => onSelectWorkspace('productivity')}
@@ -1374,12 +1489,12 @@ export const OverviewSummaryView: React.FC<{
           </div>
         </section>
 
-        {/* Right: Field Workhours & 5-Day Activity Gantt (Mirrored 50/50 symmetry) */}
+        {/* Right: Field Workhours & Activity Windows */}
         <section className="ov-panel rounded-[22px] p-5 flex flex-col gap-4">
           <ModuleHeader
             title="Field Workhours & Activity Windows"
-            provenanceLabel="Simulated"
-            provenanceTone="simulated"
+            provenanceLabel="Pending"
+            provenanceTone="unavailable"
             actionLabel="Workhours"
             onAction={() => onSelectWorkspace('workhours')}
           />
@@ -1388,90 +1503,79 @@ export const OverviewSummaryView: React.FC<{
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 ov-tabular">
             <div className="ov-chart-well rounded-[14px] p-3">
               <div className="text-[10px] text-[var(--text-muted)]">First Activity</div>
-              <div className="font-heading text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
+              <div className="font-heading text-2xl font-extrabold text-[var(--text-muted)] mt-0.5">
                 {scheduleMetrics.firstActivityLabel}
               </div>
             </div>
             <div className="ov-chart-well rounded-[14px] p-3">
               <div className="text-[10px] text-[var(--text-muted)]">Last Activity</div>
-              <div className="font-heading text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
+              <div className="font-heading text-2xl font-extrabold text-[var(--text-muted)] mt-0.5">
                 {scheduleMetrics.lastActivityLabel}
               </div>
             </div>
             <div className="ov-chart-well rounded-[14px] p-3">
               <div className="text-[10px] text-[var(--text-muted)]">Recorded Span</div>
-              <div className="font-heading text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
+              <div className="font-heading text-2xl font-extrabold text-[var(--text-muted)] mt-0.5">
                 {scheduleMetrics.recordedSpanLabel}
               </div>
             </div>
             <div className="ov-chart-well rounded-[14px] p-3">
               <div className="text-[10px] text-[var(--text-muted)]">Audit Time</div>
-              <div className="font-heading text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
+              <div className="font-heading text-2xl font-extrabold text-[var(--text-muted)] mt-0.5">
                 {scheduleMetrics.auditDurationLabel}
               </div>
             </div>
           </div>
 
-          {/* Stage 2: 5-Day Segmented Gantt Timeline */}
-          <div className="ov-chart-well rounded-[18px] p-4 flex-1 flex flex-col justify-center space-y-3">
-            <div className="relative h-4 ml-12">
-              {[8, 10, 12, 14, 16, 18].map((h) => (
-                <span
-                  key={h}
-                  className="absolute top-0 text-[10px] ov-tabular text-[var(--text-muted)] -translate-x-1/2"
-                  style={{ left: `${((h - 7) / 11) * 100}%` }}
-                >
-                  {h}:00
-                </span>
-              ))}
-            </div>
-
-            <div className="space-y-2.5">
-              {scheduleMetrics.ganttDays.map((row) => (
-                <div key={row.day} className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedDay(row.day)}
-                    className={`w-10 text-left text-[11px] ov-tabular shrink-0 cursor-pointer ${
-                      row.isSelected
-                        ? 'font-extrabold text-[#0066FF] dark:text-[#00C8FF]'
-                        : 'font-medium text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    {row.label}
-                  </button>
-                  <div
-                    onClick={() => setSelectedDay(row.day)}
-                    className={`flex-1 relative h-7 rounded-lg ov-panel cursor-pointer ${
-                      row.isSelected ? 'ring-1 ring-[#008DFF]/55' : ''
-                    }`}
-                  >
-                    <div
-                      className="absolute top-[13px] h-0.5 rounded-full"
-                      style={{
-                        left: `${row.spanLeftPct.toFixed(2)}%`,
-                        width: `${row.spanWidthPct.toFixed(2)}%`,
-                        backgroundColor: palette.competitorBar
-                      }}
-                    />
-                    {row.blocks.map((block, bIdx) => (
-                      <div
-                        key={bIdx}
-                        title={block.title}
-                        className="absolute top-1.5 h-4 rounded-sm"
-                        style={{
-                          left: `${block.leftPct.toFixed(2)}%`,
-                          width: `${block.widthPct.toFixed(2)}%`,
-                          background: row.isSelected
-                            ? 'linear-gradient(90deg, #0066FF 0%, #00C8FF 100%)'
-                            : palette.teal
-                        }}
-                      />
-                    ))}
-                  </div>
+          {/* Stage 2: Activity Timeline Honest Empty State */}
+          <div className="ov-chart-well rounded-[18px] p-4 flex-1 flex flex-col items-center justify-center text-center min-h-[172px]">
+            {scheduleMetrics.ganttDays.length === 0 ? (
+              <div className="max-w-xs space-y-1">
+                <div className="text-xs font-bold text-[var(--text-primary)]">
+                  No Visit Timestamp Logs Available
                 </div>
-              ))}
-            </div>
+                <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                  Check-in and check-out store timestamps will appear here once visit duration tracking is enabled.
+                </p>
+              </div>
+            ) : (
+              <div className="w-full space-y-2.5">
+                {scheduleMetrics.ganttDays.map((row) => (
+                  <div key={row.day} className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDay(row.day)}
+                      className={`w-10 text-left text-[11px] ov-tabular shrink-0 cursor-pointer ${
+                        row.isSelected
+                          ? 'font-extrabold text-[#0066FF] dark:text-[#00C8FF]'
+                          : 'font-medium text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {row.label}
+                    </button>
+                    <div
+                      onClick={() => setSelectedDay(row.day)}
+                      className={`flex-1 relative h-7 rounded-lg ov-panel cursor-pointer ${
+                        row.isSelected ? 'ring-1 ring-[#008DFF]/55' : ''
+                      }`}
+                    >
+                      {row.blocks.map((block, bIdx) => (
+                        <div
+                          key={bIdx}
+                          title={block.title}
+                          className="absolute top-1.5 h-4 rounded-sm"
+                          style={{
+                            left: `${block.leftPct.toFixed(2)}%`,
+                            width: `${block.widthPct.toFixed(2)}%`,
+                            backgroundColor: palette.teal
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Stage 3: Footer Strip (Aligned with Calendar Footer) */}

@@ -53,8 +53,8 @@ async function startServer() {
 
     app.use(async (req, res, next) => {
       if (
-        req.originalUrl.startsWith('/api') ||
-        req.originalUrl.match(/\.(js|mjs|ts|tsx|css|json|map|png|jpg|jpeg|gif|svg|ico|webp|woff|woff2|ttf|eot)$/)
+        req.path.startsWith('/api') ||
+        req.path.match(/\.(js|mjs|ts|tsx|css|json|map|png|jpg|jpeg|gif|svg|ico|webp|woff|woff2|ttf|eot)$/)
       ) {
         return next();
       }

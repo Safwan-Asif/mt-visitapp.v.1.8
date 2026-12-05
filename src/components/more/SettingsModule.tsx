@@ -154,19 +154,24 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
               })}
             </div>
 
-            {/* Live Preview */}
+            {/* Live Preview (root html fontSize already scales 1rem by textScale — never multiply twice) */}
             <div className="cockpit-surface-elevated rounded-[14px] p-3.5 space-y-1">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                Live Preview ({Math.round(textScale * 100)}%)
-              </p>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  Live Preview ({Math.round(textScale * 100)}%)
+                </p>
+                <span className="text-[10px] text-[var(--text-muted)] font-mono">
+                  Saved for @{executive.username}
+                </span>
+              </div>
               <p
-                style={{ fontSize: `${1.05 * textScale}rem` }}
+                style={{ fontSize: '1.05rem' }}
                 className="font-heading font-bold uppercase tracking-wide text-[var(--text-primary)] leading-tight"
               >
                 Lulu Hypermarket
               </p>
               <p
-                style={{ fontSize: `${0.82 * textScale}rem` }}
+                style={{ fontSize: '0.82rem' }}
                 className="text-[var(--text-secondary)]"
               >
                 Al Wakra Main · Visit scheduled

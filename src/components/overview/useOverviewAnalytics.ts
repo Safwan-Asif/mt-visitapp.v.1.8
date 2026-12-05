@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { CATEGORIES, CATEGORY_BRANDS } from '../../constants';
 import { getComplianceStatusFromPct, normalizeBrandAlias } from '../../config/planogramConfig';
 import { CategoryAuditRecord, CategoryType, Outlet } from '../../types';
+import { useAuditPersistence } from '../../context/AuditPersistenceContext';
+import { isConfirmedCategoryAudit } from '../../services/auditPersistenceService';
+import { normalizeSapCode } from '../../services/planogramService';
+import { SyncedSheet2CategoryAudit, SyncedSheet2Visit } from '../../services/pjpService';
 import {
   buildExecutivePjpAnalytics,
   CategoryFilter,
@@ -16,6 +21,7 @@ import {
   formatCompactCalendarDate,
   formatShortCalendarDate
 } from '../WheelDateRangePicker';
+import { sanitizeUrlQueryValue } from '../../routing/routeConfig';
 import {
   AccountDonutSegment,
   AccountGroupSummary,
@@ -31,42 +37,7 @@ import {
   TrajectoryPoint
 } from './overviewTypes';
 
-const DAILY_BASE_SALES = [
-  11, 14, 9, 16, 13, 12, 15, 10, 17, 14, 13, 16, 12, 15, 13, 14, 15, 13, 16, 14,
-  12, 15, 16, 13, 14, 15, 12, 14, 15, 16, 14
-];
-
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-const CAT_SOS_BASE: Record<CategoryType, number> = {
-  Flour: 38,
-  'Edible Oil': 31,
-  Pasta: 29
-};
-
-const ACH_BASE: Record<CategoryType, number> = {
-  Flour: 62,
-  'Edible Oil': 54,
-  Pasta: 66
-};
-
-export function formatHourClock(t: number): string {
-  const h = Math.floor(t);
-  const m = Math.round((t - h) * 60);
-  return `${h}:${m < 10 ? '0' + m : m}`;
-}
-
-function generateVisitPunches(day: number, count: number): Array<[number, number]> {
-  const out: Array<[number, number]> = [];
-  let t = 7.7 + ((day * 3) % 5) * 0.12;
-  for (let i = 0; i < count; i++) {
-    const dur = 0.55 + ((day + i) % 3) * 0.1;
-    out.push([t, t + dur]);
-    t += dur + 0.45 + ((day * 2 + i) % 3) * 0.12;
-    if (i === 2) t += 0.4;
-  }
-  return out;
-}
 
 export function getWeekdayShort(year: number, month: number, day: number): string {
   return DAY_NAMES[new Date(year, month - 1, day).getDay()] || 'Mon';
@@ -104,6 +75,17 @@ export function getDohaGreetingAndDate(): { greeting: string; dateLabel: string 
   }
 }
 
+function parseIsoCalDate(raw?: string | null): CalendarDateValue | null {
+  if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw.trim())) return null;
+  const [y, m, d] = raw.trim().split('-').map(Number);
+  if (!y || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  return { year: y, month: m, day: d };
+}
+
+function formatCalDateIso(val: CalendarDateValue): string {
+  return `${val.year}-${String(val.month).padStart(2, '0')}-${String(val.day).padStart(2, '0')}`;
+}
+
 export function useOverviewAnalytics(
   props: HomeAnalyticsScreenProps & { isDark: boolean }
 ) {
@@ -120,24 +102,93 @@ export function useOverviewAnalytics(
     isDark
   } = props;
 
-  // Global Filter State
-  const [periodPreset, setPeriodPreset] = useState<PeriodPreset>('mtd');
-  const [fromDate, setFromDate] = useState<CalendarDateValue>({
-    year: 2026,
-    month: 10,
-    day: 1
+  const [searchParams, setSearchParams] = useSearchParams();
+  const hasInitialUrlFiltersRef = useRef<boolean>(
+    Boolean(
+      searchParams.get('period') ||
+        searchParams.get('from') ||
+        searchParams.get('to') ||
+        searchParams.get('category') ||
+        searchParams.get('account') ||
+        searchParams.get('outlet')
+    )
+  );
+
+  // Global Filter State (hydrated from URL search params when valid)
+  const [periodPreset, setPeriodPreset] = useState<PeriodPreset>(() => {
+    const p = searchParams.get('period');
+    return p === 'today' || p === 'wtd' || p === 'mtd' || p === 'custom' ? p : 'mtd';
   });
-  const [toDate, setToDate] = useState<CalendarDateValue>({
-    year: 2026,
-    month: 10,
-    day: 17
+  const [fromDate, setFromDate] = useState<CalendarDateValue>(() => {
+    return parseIsoCalDate(searchParams.get('from')) || { year: 2026, month: 10, day: 1 };
   });
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('All');
-  const [accountFilter, setAccountFilter] = useState<string>('All');
-  const [outletFilter, setOutletFilter] = useState<string>('All');
+  const [toDate, setToDate] = useState<CalendarDateValue>(() => {
+    return parseIsoCalDate(searchParams.get('to')) || { year: 2026, month: 10, day: 17 };
+  });
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>(() => {
+    const c = searchParams.get('category');
+    return c === 'Flour' || c === 'Edible Oil' || c === 'Pasta' ? c : 'All';
+  });
+  const [accountFilter, setAccountFilter] = useState<string>(
+    () => sanitizeUrlQueryValue(searchParams.get('account')) || 'All'
+  );
+  const [outletFilter, setOutletFilter] = useState<string>(
+    () => sanitizeUrlQueryValue(searchParams.get('outlet')) || 'All'
+  );
   const [selectedDay, setSelectedDay] = useState<number>(17);
 
-  // Base Analytics Engine
+  const persistence = useAuditPersistence();
+
+  const mergedSheet2Visits = useMemo<SyncedSheet2Visit[]>(() => {
+    const byKey = new Map<string, SyncedSheet2Visit>();
+    (sheet2Visits || []).forEach((v) => {
+      const key = `${v.date}::${normalizeSapCode(v.sapCode)}`;
+      byKey.set(key, v);
+    });
+    (persistence.visits || []).forEach((v) => {
+      const sap = normalizeSapCode(v.sapCode);
+      if (!v.date || !sap) return;
+      const key = `${v.date}::${sap}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          date: v.date,
+          sapCode: v.sapCode,
+          repId: v.repId,
+          visitStatus: v.visitStatus
+        });
+      }
+    });
+    return Array.from(byKey.values());
+  }, [sheet2Visits, persistence.visits]);
+
+  const mergedSheet2Audits = useMemo<SyncedSheet2CategoryAudit[]>(() => {
+    const byKey = new Map<string, SyncedSheet2CategoryAudit>();
+    (sheet2Audits || []).forEach((a) => {
+      const key = `${a.date}::${normalizeSapCode(a.sapCode)}::${a.category}`;
+      byKey.set(key, a);
+    });
+    (persistence.historicalAudits || []).forEach((a) => {
+      if (!isConfirmedCategoryAudit(a, persistence.unsyncedDrafts)) return;
+      const sap = normalizeSapCode(a.sapCode);
+      if (!a.date || !sap) return;
+      const key = `${a.date}::${sap}::${a.category}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          date: a.date,
+          sapCode: a.sapCode,
+          category: a.category,
+          shareOfShelfPct: Number(a.shareOfShelfPct || 0),
+          planogramCompliancePct: Number(a.planogramCompliance?.overallScore || 0),
+          oosSkuCount: Number(a.oosSkuCount ?? 0),
+          needsReview: Boolean(a.needsReview),
+          issuesSummary: a.discrepancyLog || ''
+        });
+      }
+    });
+    return Array.from(byKey.values());
+  }, [sheet2Audits, persistence.historicalAudits, persistence.unsyncedDrafts]);
+
+  // Base Analytics Engine (unified with persisted Sheets V2 history)
   const basePjpData = useMemo(
     () =>
       buildExecutivePjpAnalytics(
@@ -148,8 +199,8 @@ export function useOverviewAnalytics(
         1,
         executive?.repId,
         masterOutlets,
-        sheet2Visits,
-        sheet2Audits,
+        mergedSheet2Visits,
+        mergedSheet2Audits,
         planograms
       ),
     [
@@ -159,8 +210,8 @@ export function useOverviewAnalytics(
       pjpVisits,
       audits,
       masterOutlets,
-      sheet2Visits,
-      sheet2Audits,
+      mergedSheet2Visits,
+      mergedSheet2Audits,
       planograms
     ]
   );
@@ -217,21 +268,39 @@ export function useOverviewAnalytics(
     }
   };
 
-  // Sync default dates when executive or PJP cycle changes
+  // Sync default dates when executive changes or initial non-custom preset anchors to PJP cycle
+  const prevExecNameRef = useRef<string | undefined>(executive?.name);
   useEffect(() => {
-    setPeriodPreset('mtd');
-    setFromDate({ year: scheduleMeta.year, month: scheduleMeta.month, day: 1 });
-    setToDate({
-      year: scheduleMeta.year,
-      month: scheduleMeta.month,
-      day: scheduleMeta.cutoffDay
-    });
+    const execChanged =
+      prevExecNameRef.current !== undefined &&
+      executive?.name !== undefined &&
+      prevExecNameRef.current !== executive?.name;
+    prevExecNameRef.current = executive?.name;
+
+    if (execChanged) {
+      setPeriodPreset('mtd');
+      setFromDate({ year: scheduleMeta.year, month: scheduleMeta.month, day: 1 });
+      setToDate({
+        year: scheduleMeta.year,
+        month: scheduleMeta.month,
+        day: scheduleMeta.cutoffDay
+      });
+      setSelectedDay(scheduleMeta.cutoffDay);
+      setAccountFilter('All');
+      setOutletFilter('All');
+      return;
+    }
+
     setSelectedDay(scheduleMeta.cutoffDay);
-    setAccountFilter('All');
-    setOutletFilter('All');
+    if (!hasInitialUrlFiltersRef.current || periodPreset !== 'custom') {
+      const next = getDatesForPreset(periodPreset);
+      setFromDate(next.from);
+      setToDate(next.to);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [executive?.name, scheduleMeta.month, scheduleMeta.year, scheduleMeta.cutoffDay]);
 
-  // Apply GeoIntel "More Details" scope automatically (once per selection nonce)
+  // Apply GeoIntel "More Details" scope automatically (once per selection nonce or URL ?outlet=sap-...)
   const lastAppliedMapNonceRef = useRef<number | null>(null);
   useEffect(() => {
     if (!selectedMapOutlet) {
@@ -264,6 +333,39 @@ export function useOverviewAnalytics(
       }
     }
   }, [selectedMapOutlet, basePjpData.allOutlets, basePjpData.accounts]);
+
+  // Keep Overview filters synced in URL search params
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (periodPreset !== 'mtd') next.set('period', periodPreset);
+    else next.delete('period');
+    if (periodPreset === 'custom') {
+      next.set('from', formatCalDateIso(fromDate));
+      next.set('to', formatCalDateIso(toDate));
+    } else {
+      next.delete('from');
+      next.delete('to');
+    }
+    if (categoryFilter !== 'All') next.set('category', categoryFilter);
+    else next.delete('category');
+    if (accountFilter !== 'All') next.set('account', sanitizeUrlQueryValue(accountFilter));
+    else next.delete('account');
+    if (outletFilter !== 'All') next.set('outlet', sanitizeUrlQueryValue(outletFilter));
+    else next.delete('outlet');
+
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [
+    periodPreset,
+    fromDate,
+    toDate,
+    categoryFilter,
+    accountFilter,
+    outletFilter,
+    searchParams,
+    setSearchParams
+  ]);
 
   // Expanded Visual Intelligence multi-color palette synced with MARVIZ AI
   const palette = useMemo(
@@ -565,17 +667,30 @@ export function useOverviewAnalytics(
                 childList.reduce((sum, o) => sum + o.filteredSos, 0) / childList.length
               )
             : 0;
-        const oosTotals: Record<CategoryType, number> = {
-          Flour: childList.reduce((s, o) => s + o.oosByCategory.Flour, 0),
-          'Edible Oil': childList.reduce((s, o) => s + o.oosByCategory['Edible Oil'], 0),
-          Pasta: childList.reduce((s, o) => s + o.oosByCategory.Pasta, 0)
-        };
         const oosVerifiedTotals: Record<CategoryType, boolean> = {
           Flour: childList.some((o) => o.oosProvenanceByCategory.Flour !== 'unavailable'),
           'Edible Oil': childList.some(
             (o) => o.oosProvenanceByCategory['Edible Oil'] !== 'unavailable'
           ),
           Pasta: childList.some((o) => o.oosProvenanceByCategory.Pasta !== 'unavailable')
+        };
+        const oosTotals: Record<CategoryType, number> = {
+          Flour: childList.reduce(
+            (s, o) => s + (o.oosProvenanceByCategory.Flour !== 'unavailable' ? o.oosByCategory.Flour : 0),
+            0
+          ),
+          'Edible Oil': childList.reduce(
+            (s, o) =>
+              s +
+              (o.oosProvenanceByCategory['Edible Oil'] !== 'unavailable'
+                ? o.oosByCategory['Edible Oil']
+                : 0),
+            0
+          ),
+          Pasta: childList.reduce(
+            (s, o) => s + (o.oosProvenanceByCategory.Pasta !== 'unavailable' ? o.oosByCategory.Pasta : 0),
+            0
+          )
         };
 
         return {
@@ -598,38 +713,47 @@ export function useOverviewAnalytics(
       g.sharePct = totalMton > 0 ? Math.round((g.mton / totalMton) * 100) : 0;
     });
 
-    // 2. SOS & OOS Proxy across activeSet
+    // 2. SOS & OOS Proxy across activeSet (verified audits only; zero fabricated catalog guesses)
+    const verifiedSosCells: number[] = [];
+    activeSet.forEach((o) => {
+      activeCategories.forEach((c) => {
+        if (o.sosProvenanceByCategory[c] !== 'simulated' && o.sosProvenanceByCategory[c] !== 'unavailable') {
+          verifiedSosCells.push(o.sosByCategory[c]);
+        }
+      });
+    });
     const verifiedSosCount = activeSet.filter((o) =>
-      activeCategories.some((c) => o.sosProvenanceByCategory[c] !== 'simulated')
+      activeCategories.some(
+        (c) => o.sosProvenanceByCategory[c] !== 'simulated' && o.sosProvenanceByCategory[c] !== 'unavailable'
+      )
     ).length;
 
     const avgSos =
-      activeSet.length > 0
-        ? Math.round(
-            activeSet.reduce(
-              (sum, o) =>
-                sum +
-                activeCategories.reduce((cs, c) => cs + o.sosByCategory[c], 0) /
-                  activeCategories.length,
-              0
-            ) / activeSet.length
-          )
+      verifiedSosCells.length > 0
+        ? Math.round(verifiedSosCells.reduce((s, v) => s + v, 0) / verifiedSosCells.length)
         : 0;
 
-    // Availability Zero-Facing Proxy
+    // Availability Zero-Facing Proxy (only count verified evaluated category cells)
     const verifiedOosCells = activeSet.reduce(
       (count, o) =>
         count +
         activeCategories.filter((c) => o.oosProvenanceByCategory[c] !== 'unavailable').length,
       0
     );
-    const totalSkuSlots = Math.max(1, activeSet.length * activeCategories.length * 6);
     const totalOosSkus = activeSet.reduce(
-      (sum, o) => sum + activeCategories.reduce((cs, c) => cs + o.oosByCategory[c], 0),
+      (sum, o) =>
+        sum +
+        activeCategories.reduce(
+          (cs, c) => cs + (o.oosProvenanceByCategory[c] !== 'unavailable' ? o.oosByCategory[c] : 0),
+          0
+        ),
       0
     );
+    const verifiedOosSkuSlots = Math.max(1, verifiedOosCells * 6);
     const oosPct =
-      activeSet.length > 0 ? Math.min(100, Math.round((totalOosSkus / totalSkuSlots) * 100)) : 0;
+      verifiedOosCells > 0
+        ? Math.min(100, Math.round((totalOosSkus / verifiedOosSkuSlots) * 100))
+        : 0;
 
     // 3. PJP Adherence
     const targetOutletObj =
@@ -675,172 +799,76 @@ export function useOverviewAnalytics(
       activeSet.length === 0
         ? 0
         : pjpPlannedTotal > 0
-        ? Math.min(
-            100,
-            Math.round(
-              ((pjpCompletedTotal + liveAuditedRouteCount * 0.5) / pjpPlannedTotal) * 100
-            )
-          )
+        ? Math.min(100, Math.round((pjpCompletedTotal / pjpPlannedTotal) * 100))
         : 0;
     const pjpProvenance: DataProvenance =
-      scheduleMeta.hasVerifiedSheet2Visits || liveAuditedRouteCount > 0
-        ? pjpVerifiedTotal > 0
-          ? 'historical_verified'
-          : 'live_verified'
-        : 'simulated';
+      scheduleMeta.hasVerifiedSheet2Visits && pjpVerifiedTotal > 0
+        ? 'historical_verified'
+        : liveAuditedRouteCount > 0
+        ? 'live_verified'
+        : 'unavailable';
 
-    // 4. Sales Gauge & Cumulative Interactive Trajectory (Simulated MTON)
-    const scopeRatio =
-      activeSet.length === 0
-        ? 0
-        : Math.max(
-            0.08,
-            Math.min(
-              1,
-              totalMton / Math.max(1, basePjpData.allOutlets.length * 10.5 * periodScale)
-            )
-          );
-    const targetScale = isInsidePjpMonth
-      ? fromDate.day === 1 && toDate.day >= scheduleMeta.cutoffDay - 1
-        ? 1
-        : Math.max(0.1, totalSelectedDaysCount / scheduleMeta.daysInMonth)
-      : Math.max(0.1, totalSelectedDaysCount / 30);
-
-    const baseTarget =
-      300 *
-      (categoryFilter === 'All'
-        ? 1
-        : categoryFilter === 'Flour'
-        ? 0.5
-        : categoryFilter === 'Edible Oil'
-        ? 0.3
-        : 0.2);
-    const scaledTarget =
-      activeSet.length === 0
-        ? 0
-        : Math.max(
-            10,
-            Math.round(
-              baseTarget *
-                (accountFilter === 'All' && outletFilter === 'All' ? 1 : scopeRatio * 1.45) *
-                targetScale
-            )
-          );
-
-    const dailySlice = isInsidePjpMonth
-      ? DAILY_BASE_SALES.slice(observedStartDay - 1, observedEndDay)
-      : DAILY_BASE_SALES.slice(0, Math.min(31, totalSelectedDaysCount));
-    const multiMonthScale = isInsidePjpMonth
-      ? 1
-      : totalSelectedDaysCount / Math.max(1, dailySlice.length);
-
-    let runningSales = 0;
-    const catFactor =
-      categoryFilter === 'All'
-        ? 1
-        : categoryFilter === 'Flour'
-        ? 0.52
-        : categoryFilter === 'Edible Oil'
-        ? 0.28
-        : 0.22;
-    const accScopeMult =
-      activeSet.length === 0
-        ? 0
-        : accountFilter === 'All' && outletFilter === 'All'
-        ? 1
-        : Math.max(0.12, scopeRatio * 1.45);
-
-    const cumulative = dailySlice.map((val) => {
-      runningSales += val * 0.82 * catFactor * accScopeMult * multiMonthScale;
-      return runningSales;
-    });
-
-    const mtdMton = Math.round(cumulative[cumulative.length - 1] || 0);
-    const achievementPct =
-      scaledTarget > 0 ? Math.min(140, Math.round((mtdMton / scaledTarget) * 100)) : 0;
+    // 4. Sales Gauge & Cumulative Trajectory (ERP Sales Feed Disconnected -> Honest Pending State)
+    const hasSalesData = false;
+    const scaledTarget = 0;
+    const mtdMton = 0;
+    const achievementPct = 0;
     const paceDenom = isInsidePjpMonth
       ? scheduleMeta.daysInMonth
       : Math.max(30, totalSelectedDaysCount);
     const pacePct = Math.min(100, Math.round((sliceDaysCount / paceDenom) * 100));
-    const arcLen = Math.PI * 95;
     const phi = Math.PI * (pacePct / 100);
-    const remainingMton = Math.max(0, scaledTarget - mtdMton);
-    const remainingDays = isInsidePjpMonth
-      ? Math.max(1, scheduleMeta.daysInMonth - observedEndDay)
-      : Math.max(1, Math.round(totalSelectedDaysCount * 0.25));
+    const remainingMton = 0;
+    const trajectoryPoints: TrajectoryPoint[] = [];
 
-    const trajectoryPoints: TrajectoryPoint[] = cumulative.map((actualVal, idx) => {
-      const dayNumber = isInsidePjpMonth ? observedStartDay + idx : idx + 1;
-      const denom = Math.max(1, cumulative.length);
-      const targetAtStep =
-        isInsidePjpMonth && toDate.day <= scheduleMeta.cutoffDay && fromDate.day === 1
-          ? (scaledTarget * dayNumber) / Math.max(1, scheduleMeta.daysInMonth)
-          : (scaledTarget * (idx + 1)) / denom;
-      const actualRounded = Number(actualVal.toFixed(1));
-      const targetRounded = Number(targetAtStep.toFixed(1));
-      const varianceMton = Number((actualRounded - targetRounded).toFixed(1));
-      const variancePct =
-        targetRounded > 0 ? Math.round((varianceMton / targetRounded) * 100) : 0;
-      return {
-        index: idx,
-        dayNumber,
-        label: isInsidePjpMonth
-          ? `${dayNumber} ${scheduleMeta.monthShort}`
-          : `Day ${dayNumber}`,
-        actualMton: actualRounded,
-        targetMton: targetRounded,
-        varianceMton,
-        variancePct
-      };
-    });
+    // Sub-category breakdown (unavailable without ERP sales feed)
+    const subCategories = CATEGORIES.map((cat) => ({
+      label: cat,
+      pct: 0,
+      dimmed: categoryFilter !== 'All' && categoryFilter !== cat,
+      onPace: false,
+      widthPct: 0,
+      hasData: false
+    }));
 
-    // Sub-category breakdown
-    const subCategories = CATEGORIES.map((cat) => {
-      const val =
-        activeSet.length === 0
-          ? 0
-          : Math.round(
-              ACH_BASE[cat] * (0.7 + 0.3 * periodScale) * (accountFilter === 'All' ? 1 : 0.96)
-            );
-      return {
-        label: cat,
-        pct: val,
-        dimmed: categoryFilter !== 'All' && categoryFilter !== cat,
-        onPace: val >= pacePct * 0.85,
-        widthPct: Math.min(100, (val / 120) * 100)
-      };
-    });
-
-    // Account Donut Segments (Top 4 + Other accounts)
-    const donutBuckets: Array<{ label: string; mton: number; color: string }> = [];
-    const top4 = displayAccountGroups.slice(0, 4);
+    // Account Donut Segments (Top 4 + Other accounts) — uses MTON when connected, store mix otherwise
+    const donutBuckets: Array<{ label: string; mton: number; outletCount: number; color: string }> = [];
+    const sortedForMix =
+      totalMton > 0
+        ? displayAccountGroups
+        : [...displayAccountGroups].sort((a, b) => b.outlets.length - a.outlets.length);
+    const top4 = sortedForMix.slice(0, 4);
     top4.forEach((g, idx) => {
       donutBuckets.push({
         label: g.account,
         mton: g.mton,
+        outletCount: g.outlets.length,
         color: palette.accountPalette[idx % palette.accountPalette.length]
       });
     });
-    if (displayAccountGroups.length > 4) {
-      const restMton = displayAccountGroups
-        .slice(4)
-        .reduce((sum, g) => sum + g.mton, 0);
+    if (sortedForMix.length > 4) {
+      const restMton = sortedForMix.slice(4).reduce((sum, g) => sum + g.mton, 0);
+      const restOutlets = sortedForMix.slice(4).reduce((sum, g) => sum + g.outlets.length, 0);
       donutBuckets.push({
         label: 'Other accounts',
         mton: Number(restMton.toFixed(1)),
+        outletCount: restOutlets,
         color: palette.accountPalette[4]
       });
     }
     const C = 251.327;
     let cumLen = 0;
-    const donutTotal = Math.max(0.1, donutBuckets.reduce((s, b) => s + b.mton, 0));
+    const metricValue = (b: { mton: number; outletCount: number }) =>
+      totalMton > 0 ? b.mton : b.outletCount;
+    const donutTotal = donutBuckets.reduce((s, b) => s + metricValue(b), 0);
     const hasMultipleSegs = donutBuckets.length > 1;
     const accountDonutSegments: AccountDonutSegment[] = donutBuckets.map((b) => {
-      const rawLen = totalMton > 0 ? (b.mton / donutTotal) * C : 0;
+      const val = metricValue(b);
+      const rawLen = donutTotal > 0 ? (val / donutTotal) * C : 0;
       const drawnLen = hasMultipleSegs && rawLen > 4 ? rawLen - 2.2 : rawLen;
       const seg: AccountDonutSegment = {
         ...b,
-        sharePct: totalMton > 0 ? Math.round((b.mton / donutTotal) * 100) : 0,
+        sharePct: donutTotal > 0 ? Math.round((val / donutTotal) * 100) : 0,
         dash: `${drawnLen.toFixed(1)} ${(C - drawnLen).toFixed(1)}`,
         off: (-cumLen).toFixed(1)
       };
@@ -848,17 +876,21 @@ export function useOverviewAnalytics(
       return seg;
     });
 
-    // Shelf SOS rows
+    // Shelf SOS rows (verified category observations only; zero fallback estimates)
     const sosCategoryRows = CATEGORIES.map((cat) => {
+      const verifiedCategoryOutlets = activeSet.filter(
+        (o) =>
+          o.sosProvenanceByCategory[cat] !== 'simulated' &&
+          o.sosProvenanceByCategory[cat] !== 'unavailable'
+      );
+      const verifiedOutletsInCat = verifiedCategoryOutlets.length;
       const avgCatSos =
-        activeSet.length > 0
+        verifiedOutletsInCat > 0
           ? Math.round(
-              activeSet.reduce((s, o) => s + o.sosByCategory[cat], 0) / activeSet.length
+              verifiedCategoryOutlets.reduce((s, o) => s + o.sosByCategory[cat], 0) /
+                verifiedOutletsInCat
             )
           : 0;
-      const verifiedOutletsInCat = activeSet.filter(
-        (o) => o.sosProvenanceByCategory[cat] !== 'simulated'
-      ).length;
       return {
         category: cat,
         ownPct: avgCatSos,
@@ -868,12 +900,12 @@ export function useOverviewAnalytics(
       };
     });
 
-    // SOS Trend Points: prefer real Sheet 2 historical observations when present for active category
+    // SOS Trend Points: populated strictly from real Sheet 2 historical observations
     const realSosObs = basePjpData.sheet2SosSeries.filter(
       (obs) => categoryFilter === 'All' || obs.category === categoryFilter
     );
     const sosTrendPoints: SosTrendPoint[] = [];
-    if (realSosObs.length >= 2 && accountFilter === 'All' && outletFilter === 'All') {
+    if (realSosObs.length > 0 && accountFilter === 'All' && outletFilter === 'All') {
       const byDate = new Map<string, { sum: number; count: number }>();
       realSosObs.forEach((obs) => {
         const cur = byDate.get(obs.dateIso) || { sum: 0, count: 0 };
@@ -893,44 +925,6 @@ export function useOverviewAnalytics(
             provenance: 'historical_verified'
           });
         });
-    } else {
-      const trendTargetBase =
-        categoryFilter === 'All'
-          ? avgSos || CAT_SOS_BASE.Flour
-          : sosCategoryRows.find((r) => r.category === categoryFilter)?.ownPct || avgSos;
-      const trendPtsCount = Math.max(5, Math.min(18, sliceDaysCount));
-      const catSeedShift =
-        categoryFilter === 'Flour'
-          ? 2
-          : categoryFilter === 'Edible Oil'
-          ? -1
-          : categoryFilter === 'Pasta'
-          ? 4
-          : 0;
-      for (let i = 0; i < trendPtsCount; i++) {
-        const dayOffset = observedStartDay - 1 + i;
-        const val = Math.max(
-          8,
-          Math.min(
-            85,
-            Math.round(
-              trendTargetBase -
-                4.5 +
-                dayOffset * 0.32 +
-                ((((dayOffset + catSeedShift) * 7) % 5) - 2) * 0.8
-            )
-          )
-        );
-        sosTrendPoints.push({
-          index: i,
-          label: isInsidePjpMonth
-            ? `${Math.min(scheduleMeta.daysInMonth, observedStartDay + i)} ${scheduleMeta.monthShort}`
-            : `Pt ${i + 1}`,
-          sosPct: val,
-          sampleCount: activeSet.length,
-          provenance: 'simulated'
-        });
-      }
     }
 
     // Brand-Level Facings Breakdown from live audits in scopedOutlets
@@ -984,7 +978,7 @@ export function useOverviewAnalytics(
       };
     });
 
-    // POSM Metrics (4 states cleanly tracked)
+    // POSM Metrics (verified audits only; zero simulated fallback)
     const posmDefinitions: Array<{
       key: 'shelfStrips' | 'wobblers' | 'gondola' | 'priceTag';
       label: string;
@@ -1003,13 +997,7 @@ export function useOverviewAnalytics(
         (o) => o.posmStates[def.key] === 'Not Evaluated'
       ).length;
       const verifiedCount = presentCount + missingCount;
-      const fallbackCompliant = activeSet.filter((o) => o.posmStatus[def.key]).length;
-      const pct =
-        verifiedCount > 0
-          ? Math.round((presentCount / verifiedCount) * 100)
-          : activeSet.length > 0
-          ? Math.round((fallbackCompliant / activeSet.length) * 100)
-          : 0;
+      const pct = verifiedCount > 0 ? Math.round((presentCount / verifiedCount) * 100) : 0;
 
       return {
         ...def,
@@ -1029,68 +1017,24 @@ export function useOverviewAnalytics(
       };
     });
 
-    // Flyer Promo Status (Simulated)
-    const catPromoAdj =
-      categoryFilter === 'Flour' ? 4 : categoryFilter === 'Pasta' ? -3 : 0;
-    const rawActive =
-      activeSet.length > 0
-        ? Math.round(
-            activeSet.reduce((s, o) => s + o.flyerStatus.activePct, 0) / activeSet.length
-          )
-        : 62;
-    const flyerActivePct = Math.max(15, Math.min(90, rawActive + catPromoAdj));
-    const flyerMissingPct = Math.max(5, 90 - flyerActivePct);
-    const flyerNaPct = 10;
-    const pLenA = (flyerActivePct / 100) * C;
-    const pLenM = (flyerMissingPct / 100) * C;
-    const pLenN = (flyerNaPct / 100) * C;
-
+    // Flyer Promo Status (unavailable until dedicated flyer audit dataset is connected)
     const flyerDonut = {
-      activePct: flyerActivePct,
-      missingPct: flyerMissingPct,
-      naPct: flyerNaPct,
-      segments: [
-        { dash: `${pLenA.toFixed(1)} ${(C - pLenA).toFixed(1)}`, off: '0', color: palette.emerald },
-        {
-          dash: `${pLenM.toFixed(1)} ${(C - pLenM).toFixed(1)}`,
-          off: (-pLenA).toFixed(1),
-          color: palette.coral
-        },
-        {
-          dash: `${pLenN.toFixed(1)} ${(C - pLenN).toFixed(1)}`,
-          off: (-(pLenA + pLenM)).toFixed(1),
-          color: palette.competitorBar
-        }
-      ]
+      hasData: false,
+      activePct: 0,
+      missingPct: 0,
+      naPct: 0,
+      segments: [] as Array<{ dash: string; off: string; color: string }>
     };
 
-    const flyerBreakdownRows =
-      outletFilter !== 'All'
-        ? activeSet.map((o) => ({
-            id: o.id,
-            label: o.branch,
-            present: o.flyerStatus.presentItemsPct,
-            missing: o.flyerStatus.missingItemsPct,
-            wrongPrice: o.flyerStatus.wrongPricePct
-          }))
-        : displayAccountGroups.slice(0, 6).map((g) => {
-            const len = Math.max(1, g.outlets.length);
-            const present = Math.round(
-              g.outlets.reduce((s, o) => s + o.flyerStatus.presentItemsPct, 0) / len
-            );
-            const missing = Math.round(
-              g.outlets.reduce((s, o) => s + o.flyerStatus.missingItemsPct, 0) / len
-            );
-            return {
-              id: g.account,
-              label: g.account,
-              present,
-              missing,
-              wrongPrice: Math.max(2, 100 - present - missing)
-            };
-          });
+    const flyerBreakdownRows: Array<{
+      id: string;
+      label: string;
+      present: number;
+      missing: number;
+      wrongPrice: number;
+    }> = [];
 
-    // Competitor Promos Filtered
+    // Competitor Promos Filtered (live questionnaire submissions only)
     const filteredCompetitorPromos = basePjpData.competitorPromos.filter((cp) => {
       if (categoryFilter !== 'All' && cp.category !== categoryFilter) return false;
       if (accountFilter !== 'All' && cp.account !== accountFilter) return false;
@@ -1107,12 +1051,13 @@ export function useOverviewAnalytics(
     });
 
     const livePromos = filteredCompetitorPromos.filter((p) => p.provenance === 'live_verified');
-    const demoPromos = filteredCompetitorPromos.filter((p) => p.provenance !== 'live_verified');
+    const demoPromos: typeof filteredCompetitorPromos = [];
 
     const auditedLiveOutletsCount = activeSet.filter((o) => o.hasLiveAudit).length;
     const auditedS2OutletsCount = activeSet.filter((o) => o.hasSheet2Audit).length;
 
     return {
+      hasSalesData,
       totalMton,
       avgSos,
       verifiedSosCount,
@@ -1126,13 +1071,14 @@ export function useOverviewAnalytics(
       auditedLiveOutletsCount,
       auditedS2OutletsCount,
       gauge: {
+        hasData: hasSalesData,
         pct: achievementPct,
         mtd: mtdMton,
         target: scaledTarget,
         pace: pacePct,
         remaining: remainingMton,
-        perDay: (remainingMton / remainingDays).toFixed(1),
-        dash: `${(Math.min(achievementPct / 100, 1) * arcLen).toFixed(1)} 400`,
+        perDay: '—',
+        dash: '0 400',
         tx1: (163 - 83 * Math.cos(phi)).toFixed(1),
         ty1: (118 - 83 * Math.sin(phi)).toFixed(1),
         tx2: (163 - 107 * Math.cos(phi)).toFixed(1),
@@ -1163,7 +1109,7 @@ export function useOverviewAnalytics(
       sosTrendProvenance:
         sosTrendPoints.some((p) => p.provenance === 'historical_verified')
           ? ('historical_verified' as const)
-          : ('simulated' as const),
+          : ('unavailable' as const),
       brandBreakdownByCategory,
       posmMetrics,
       flyerDonut,
@@ -1206,92 +1152,22 @@ export function useOverviewAnalytics(
     const activeCount = activeDayEntry ? activeDayEntry.plannedCount : 0;
     const activeCompleted = activeDayEntry ? activeDayEntry.completedCount : 0;
     const isFutureDay = activeCalDay > scheduleMeta.cutoffDay;
-    const isSimulatedDay = Boolean(activeDayEntry?.isSimulatedCompletion);
+    const isSimulatedDay = false;
     const wdLabel = getWeekdayShort(scheduleMeta.year, scheduleMeta.month, activeCalDay);
 
-    const punches =
-      activeCompleted > 0 ? generateVisitPunches(activeCalDay, activeCompleted) : [];
-    const firstActivityLabel =
-      punches.length > 0 ? formatHourClock(punches[0][0]) : '—';
-    const lastActivityLabel =
-      punches.length > 0 ? formatHourClock(punches[punches.length - 1][1]) : '—';
-    const totalSpanMins =
-      punches.length > 0
-        ? Math.round((punches[punches.length - 1][1] - punches[0][0]) * 60)
-        : 0;
-    const auditDurationMins = punches.reduce(
-      (s, [start, end]) => s + Math.round((end - start) * 60),
-      0
-    );
-    const recordedSpanLabel =
-      totalSpanMins > 0
-        ? `${Math.floor(totalSpanMins / 60)}h ${totalSpanMins % 60}m`
-        : '—';
-    const auditDurationLabel =
-      auditDurationMins > 0
-        ? `${Math.floor(auditDurationMins / 60)}h ${auditDurationMins % 60}m`
-        : '—';
+    const firstActivityLabel = '—';
+    const lastActivityLabel = '—';
+    const recordedSpanLabel = '—';
+    const auditDurationLabel = '—';
 
     const daySummaryText = activeDayEntry
       ? isFutureDay
         ? `${wdLabel} ${activeCalDay} ${scheduleMeta.monthShort} · Planned route: ${activeCount} stops`
-        : `${wdLabel} ${activeCalDay} ${scheduleMeta.monthShort} · ${activeCompleted} of ${activeCount} stops · ${
-            punches.length > 0
-              ? `${firstActivityLabel} – ${lastActivityLabel}`
-              : 'No recorded activity'
-          }`
-      : `${wdLabel} ${activeCalDay} ${scheduleMeta.monthShort} · Day off / no PJP stops`;
+        : `${wdLabel} ${activeCalDay} ${scheduleMeta.monthShort} · ${activeCompleted} of ${activeCount} stops · Timestamp logs unavailable`
+      : `${wdLabel} ${activeCalDay} ${scheduleMeta.monthShort} · No PJP stops scheduled`;
 
-    const ganttAnchorIdx = Math.max(
-      0,
-      executedDays.indexOf(
-        activeCalDay <= scheduleMeta.cutoffDay
-          ? activeCalDay
-          : executedDays[executedDays.length - 1] || 1
-      )
-    );
-    const ganttStartIdx = Math.max(0, ganttAnchorIdx - 4);
-    const ganttDays = executedDays.slice(ganttStartIdx, ganttStartIdx + 5).map((d) => {
-      const entry = scheduleMeta.scheduleByDay[d];
-      const count = Math.max(1, entry?.completedCount || 4);
-      const visits = generateVisitPunches(d, count);
-      const first = visits[0][0];
-      const last = visits[visits.length - 1][1];
-      return {
-        day: d,
-        label: `${getWeekdayShort(scheduleMeta.year, scheduleMeta.month, d)} ${d}`,
-        isSelected: d === activeCalDay,
-        isSimulated: Boolean(entry?.isSimulatedCompletion ?? true),
-        spanLeftPct: ((first - 7) / 11) * 100,
-        spanWidthPct: ((last - first) / 11) * 100,
-        blocks: visits.map((b, bIdx) => {
-          const outletHint =
-            entry?.outlets?.[bIdx]?.name || `Stop ${bIdx + 1}`;
-          return {
-            leftPct: ((b[0] - 7) / 11) * 100,
-            widthPct: ((b[1] - b[0]) / 11) * 100,
-            startLabel: formatHourClock(b[0]),
-            endLabel: formatHourClock(b[1]),
-            durationMins: Math.round((b[1] - b[0]) * 60),
-            outletHint,
-            title: `${outletHint} · ${formatHourClock(b[0])}–${formatHourClock(b[1])}`
-          };
-        })
-      };
-    });
-
-    const startTimeDots = executedDays.map((d, i) => {
-      const entry = scheduleMeta.scheduleByDay[d];
-      const firstStart = generateVisitPunches(d, Math.max(1, entry?.completedCount || 4))[0][0];
-      return {
-        day: d,
-        leftPct: ((firstStart - 7) / 3) * 100,
-        topPx: 5 + (i % 3) * 12,
-        isLate: firstStart > 8.2,
-        isSelected: d === activeCalDay,
-        timeStr: formatHourClock(firstStart)
-      };
-    });
+    const ganttDays: ScheduleMetricsBundle['ganttDays'] = [];
+    const startTimeDots: ScheduleMetricsBundle['startTimeDots'] = [];
 
     const maxPlanned = Math.max(
       6,
@@ -1325,7 +1201,7 @@ export function useOverviewAnalytics(
     };
   }, [scheduleMeta, selectedDay]);
 
-  // Deterministic Intelligence Brief (Max 3 Grounded Insights + Honest Demo Flag)
+  // Deterministic Intelligence Brief (Strictly Grounded in Verified Audit & Planogram Observations)
   const intelligenceBrief = useMemo<IntelligenceInsight[]>(() => {
     if (isEmptyScope) return [];
     const insights: IntelligenceInsight[] = [];
@@ -1363,23 +1239,19 @@ export function useOverviewAnalytics(
       account: string;
       category: CategoryType;
       count: number;
-      verified: boolean;
     } | null = null;
     scopedOutlets.forEach((o) => {
       activeCategories.forEach((cat) => {
         const verified = o.oosProvenanceByCategory[cat] !== 'unavailable';
+        if (!verified) return;
         const c = o.oosByCategory[cat];
-        if (
-          c >= 2 &&
-          (!worstOos || (verified && !worstOos.verified) || (verified === worstOos.verified && c > worstOos.count))
-        ) {
+        if (c >= 2 && (!worstOos || c > worstOos.count)) {
           worstOos = {
             outletId: o.id,
             branch: o.branch,
             account: o.account,
             category: cat,
-            count: c,
-            verified
+            count: c
           };
         }
       });
@@ -1392,17 +1264,14 @@ export function useOverviewAnalytics(
         account: string;
         category: CategoryType;
         count: number;
-        verified: boolean;
       };
       insights.push({
         id: 'ins-oos-risk',
         severity: w.count >= 3 ? 'critical' : 'attention',
         headline: `${w.account} ${w.branch} flags ${w.count} zero-facing ${w.category} brand classes`,
-        context: w.verified
-          ? 'Tap to inspect category availability & shelf photo'
-          : 'Simulated proxy from route catalog · audit outlet to verify',
-        isDemo: !w.verified,
-        provenanceLabel: w.verified ? 'Audited proxy' : 'Demo proxy',
+        context: 'Tap to inspect category availability & shelf photo',
+        isDemo: false,
+        provenanceLabel: 'Audited proxy',
         targetWorkspace: 'shelf',
         targetDrilldown: {
           type: 'availability',
@@ -1412,38 +1281,21 @@ export function useOverviewAnalytics(
       });
     }
 
-    // 3. Lowest SOS Category vs Target OR Top Sales Pace Variance
-    const lowestSos = [...metrics.sosCategoryRows].sort((a, b) => a.ownPct - b.ownPct)[0];
+    // 3. Lowest Verified SOS Category vs Target
+    const verifiedSosCats = metrics.sosCategoryRows
+      .filter((r) => r.verifiedOutletsInCat > 0)
+      .sort((a, b) => a.ownPct - b.ownPct);
+    const lowestSos = verifiedSosCats[0];
     if (lowestSos && insights.length < 3) {
-      const hasVerifiedSos = lowestSos.verifiedOutletsInCat > 0;
       insights.push({
         id: 'ins-sos-cat',
         severity: lowestSos.ownPct < 30 ? 'attention' : 'positive',
-        headline: `${lowestSos.category} leads category risk at ${lowestSos.ownPct}% Share of Shelf`,
-        context: hasVerifiedSos
-          ? `Includes ${lowestSos.verifiedOutletsInCat} verified store audits · isolate category trend`
-          : 'Estimated baseline SOS · complete live audit to replace demo curve',
-        isDemo: !hasVerifiedSos,
-        provenanceLabel: hasVerifiedSos ? 'Audited' : 'Demo',
+        headline: `${lowestSos.category} leads audited category Share of Shelf at ${lowestSos.ownPct}%`,
+        context: `${lowestSos.verifiedOutletsInCat} verified store audit${lowestSos.verifiedOutletsInCat === 1 ? '' : 's'} · isolate category trend`,
+        isDemo: false,
+        provenanceLabel: 'Audited',
         targetWorkspace: 'shelf',
         targetCategory: lowestSos.category
-      });
-    }
-
-    // 4. Sales Pace Variance (Simulated) if room remains
-    if (insights.length < 3 && metrics.gauge.target > 0) {
-      const deltaPct = metrics.gauge.pct - metrics.gauge.pace;
-      insights.push({
-        id: 'ins-sales-pace',
-        severity: deltaPct >= 0 ? 'positive' : 'attention',
-        headline:
-          deltaPct >= 0
-            ? `Territory pace tracking +${deltaPct} pts ahead of cycle schedule`
-            : `Run-rate requires ${metrics.gauge.perDay} MTON/day to close ${metrics.gauge.remaining} MTON gap`,
-        context: `${metrics.gauge.mtd} of ${metrics.gauge.target} MTON · simulated commercial allocation`,
-        isDemo: true,
-        provenanceLabel: 'Simulated',
-        targetWorkspace: 'sales'
       });
     }
 

@@ -215,6 +215,22 @@ export interface PlanogramBay {
   imageAnnotatedUrl?: string;
 }
 
+export type PlanogramLifecycleStatus =
+  | 'Draft'
+  | 'Approved'
+  | 'Scheduled'
+  | 'Active'
+  | 'Superseded';
+
+export interface PlanogramSkuRequirement {
+  sku_code: string;
+  product_name?: string;
+  brand?: string;
+  target_facings: number;
+  mandatory?: boolean;
+  row?: number | null;
+}
+
 export interface PlanogramRecord {
   planogram_id: string;
   sap_code: string;
@@ -222,6 +238,11 @@ export interface PlanogramRecord {
   category: string;
   version: number;
   status: string;
+  effective_from?: string;
+  effective_to?: string;
+  approved_by?: string;
+  approved_at?: string;
+  change_request_id?: string;
   superseded_at?: string;
   created_by?: string;
   created_at?: string;
@@ -229,6 +250,7 @@ export interface PlanogramRecord {
   updated_at?: string;
   bays_json: PlanogramBay[];
   brand_totals_json: Record<string, number>;
+  sku_requirements_json?: PlanogramSkuRequirement[];
   total_faces: number;
   rows_found: number;
   image_original_url?: string;
@@ -316,35 +338,58 @@ export type FieldRequestType =
   | 'PJP Modification'
   | 'POSM Requirement'
   | 'Outlet Information Correction'
+  | 'Technical Support'
   | 'Other';
 
 export type FieldRequestPriority = 'Normal' | 'High' | 'Urgent';
 
-export type FieldRequestStatus = 'Pending' | 'Approved' | 'Rejected' | 'Completed';
+export type FieldRequestStatus =
+  | 'Pending'
+  | 'Approved'
+  | 'Rejected'
+  | 'Completed'
+  | 'Cancelled';
 
 export interface FieldRequestHistoryEntry {
+  historyId?: string;
+  transitionId?: string;
+  fromStatus?: FieldRequestStatus | '';
   status: FieldRequestStatus;
   actor: string;
+  actorRepId?: string;
   actorRole: string;
   timestamp: string;
   note?: string;
 }
 
+export interface FieldRequestDiagnostics {
+  appVersion?: string;
+  route?: string;
+  online?: boolean;
+  userAgent?: string;
+  capturedAt?: string;
+}
+
 export interface FieldRequest {
   id: string;
+  clientRequestId?: string;
   referenceCode: string;
   type: FieldRequestType;
   outletId?: string;
   outletSapCode?: string;
   outletName: string;
+  category?: string;
   priority: FieldRequestPriority;
   description: string;
   attachmentDataUrl?: string;
+  attachmentDriveId?: string;
+  attachmentProxyUrl?: string;
   planogramRef?: {
     planogramId?: string;
     version?: number;
     category?: string;
   };
+  diagnostics?: FieldRequestDiagnostics;
   status: FieldRequestStatus;
   createdByName: string;
   createdByRepId: string;
@@ -353,9 +398,12 @@ export interface FieldRequest {
   updatedAt: string;
   managerRemarks?: string;
   reviewedBy?: string;
+  reviewedByRepId?: string;
   reviewedAt?: string;
+  resolvedAt?: string;
   statusHistory: FieldRequestHistoryEntry[];
-  syncState?: 'synced' | 'queued';
+  syncState?: 'synced' | 'pending_sync' | 'sync_failed';
+  syncError?: string;
 }
 
 export interface FieldRequestPrefill {
@@ -363,6 +411,7 @@ export interface FieldRequestPrefill {
   outletId?: string;
   outletSapCode?: string;
   outletName?: string;
+  category?: string;
   priority?: FieldRequestPriority;
   description?: string;
   planogramRef?: {
@@ -370,7 +419,47 @@ export interface FieldRequestPrefill {
     version?: number;
     category?: string;
   };
+  diagnostics?: FieldRequestDiagnostics;
   nonce: number;
+}
+
+export type DetectionGranularity = 'brand_level' | 'sku_level';
+
+export interface ProductMasterRecord {
+  skuCode: string;
+  sapItemCode: string;
+  barcode: string;
+  name: string;
+  brand: string;
+  brandColor: string;
+  category: CategoryType;
+  subCategory?: string;
+  packSize: string;
+  packagingConfig: string;
+  unitWeightG?: number | null;
+  focusSku: boolean;
+  oosTrackingEnabled: boolean;
+  detectionGranularity: DetectionGranularity;
+  status: 'Active' | 'Inactive' | 'Delisted' | 'Seasonal';
+  packshotUrl?: string;
+  description: string;
+  effectiveFrom?: string;
+  updatedAt?: string;
+}
+
+export interface OutletAssortmentRecord {
+  assortmentId: string;
+  sapCode: string;
+  skuCode: string;
+  mandatoryFlag: boolean;
+  focusSku: boolean;
+  targetFacings: number | null;
+  planogramRow: number | null;
+  listingStatus: 'Listed' | 'Delisted' | 'Seasonal' | 'Pending';
+  effectiveFrom?: string;
+  effectiveTo?: string;
+  notes?: string;
+  updatedAt?: string;
 }
 
 export interface CatalogSku {

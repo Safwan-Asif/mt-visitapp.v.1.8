@@ -162,9 +162,12 @@ export function isDemoLoginEnabled(): boolean {
   const explicit = (process.env.ALLOW_DEMO_LOGIN || '').trim().toLowerCase();
   if (explicit === 'true') return true;
   if (explicit === 'false') return false;
-  // Default: allowed only in non-production local preview environments
-  const isProd = process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
-  return !isProd;
+  // Default: allowed only in local development environments (never production or Vercel preview)
+  const isProdOrPreview =
+    process.env.VERCEL_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'preview' ||
+    process.env.NODE_ENV === 'production';
+  return !isProdOrPreview;
 }
 
 // ============================================================================
@@ -435,6 +438,29 @@ export function clearSessionCookie(res: express.Response, req: express.Request):
   res.append('Set-Cookie', attrs.join('; '));
 }
 
+function getTrustedProductionHosts(expectedHost: string): Set<string> {
+  const hosts = new Set<string>();
+  if (expectedHost) hosts.add(expectedHost.toLowerCase());
+  const candidates = [
+    'https://mt-visitapp-v-1-8.vercel.app',
+    process.env.APP_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : '',
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : ''
+  ];
+  for (const raw of candidates) {
+    if (!raw || !raw.trim()) continue;
+    try {
+      const h = new URL(raw.trim()).host.toLowerCase();
+      if (h) hosts.add(h);
+    } catch {
+      // Ignore malformed env URL
+    }
+  }
+  return hosts;
+}
+
 function passesCsrfOriginCheck(req: express.Request): boolean {
   const method = req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
@@ -448,11 +474,32 @@ function passesCsrfOriginCheck(req: express.Request): boolean {
     .split(',')[0]
     .trim()
     .toLowerCase();
+  const trustedHosts = getTrustedProductionHosts(expectedHost);
+
   const origin = String(req.headers.origin || '').trim();
-  if (origin && expectedHost) {
+  if (origin) {
     try {
-      const originHost = new URL(origin).host.toLowerCase();
+      const parsedOrigin = new URL(origin);
+      const originHost = parsedOrigin.host.toLowerCase();
       if (originHost === expectedHost) return true;
+      if (
+        parsedOrigin.protocol === 'https:' &&
+        expectedHost.endsWith('.vercel.app') &&
+        trustedHosts.has(originHost)
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  const referer = String(req.headers.referer || '').trim();
+  if (referer && expectedHost) {
+    try {
+      const refHost = new URL(referer).host.toLowerCase();
+      if (refHost === expectedHost) return true;
     } catch {
       return false;
     }

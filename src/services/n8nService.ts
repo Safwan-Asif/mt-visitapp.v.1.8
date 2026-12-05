@@ -16,17 +16,46 @@ export const DEFAULT_N8N_WEBHOOK_URL = N8N_DEFAULT_WEBHOOK_URL;
 
 export const STORAGE_KEY_N8N_URL = 'qfi_n8n_webhook_url';
 
+export function isAllowedN8nWebhookUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const configuredDefault = (import.meta as any).env?.VITE_N8N_WEBHOOK_URL;
+    const allowedHosts = new Set<string>(['qfirestaurantchannel.n8n-wsk.com']);
+    if (configuredDefault) {
+      try {
+        allowedHosts.add(new URL(String(configuredDefault)).hostname.toLowerCase());
+      } catch {
+        // ignore invalid env URL
+      }
+    }
+    return allowedHosts.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export function getN8nWebhookUrl(): string {
+  const defaultUrl = (import.meta.env?.VITE_N8N_WEBHOOK_URL as string) || N8N_DEFAULT_WEBHOOK_URL;
   if (typeof window !== 'undefined') {
     const saved = localStorage.getItem(STORAGE_KEY_N8N_URL);
-    if (saved && saved.trim()) return saved.trim();
+    if (saved && saved.trim()) {
+      const candidate = saved.trim();
+      if (!(import.meta as any).env?.PROD || isAllowedN8nWebhookUrl(candidate)) {
+        return candidate;
+      }
+    }
   }
-  return (import.meta.env?.VITE_N8N_WEBHOOK_URL as string) || N8N_DEFAULT_WEBHOOK_URL;
+  return defaultUrl;
 }
 
 export function setN8nWebhookUrl(url: string): void {
   if (typeof window !== 'undefined') {
-    localStorage.setItem(STORAGE_KEY_N8N_URL, url.trim());
+    const trimmed = url.trim();
+    if ((import.meta as any).env?.PROD && !isAllowedN8nWebhookUrl(trimmed)) {
+      return;
+    }
+    localStorage.setItem(STORAGE_KEY_N8N_URL, trimmed);
   }
 }
 
@@ -1513,7 +1542,7 @@ export function buildAuditMultipartFormData(params: {
   formData.append('needs_review', String(Boolean(metadata.needsReview)));
   formData.append('timestamp', metadata.timestamp);
   formData.append('device_platform', 'mobile_web');
-  formData.append('app_url', 'https://mt-app-v-sf1.vercel.app/');
+  formData.append('app_url', 'https://mt-visitapp-v-1-8.vercel.app/');
   formData.append('bay_key', metadata.aisle || '');
   formData.append('bay_label', metadata.aisleLabel || '');
   if (metadata.seam && metadata.seam.cutFrac > 0) {
@@ -1868,7 +1897,7 @@ export async function sendAuditToN8n(
         posm_shelf_sticker: metadata.posmShelfSticker,
         posm_wobblers: metadata.posmWobblers,
         timestamp: metadata.timestamp,
-        app_url: 'https://mt-app-v-sf1.vercel.app/'
+        app_url: 'https://mt-visitapp-v-1-8.vercel.app/'
       },
       fileSizeKb: Math.max(1, Math.round(jpegBlob.size / 1024)),
       fileName,

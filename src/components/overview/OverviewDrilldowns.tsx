@@ -458,7 +458,7 @@ const ResolvedEvidenceImage: React.FC<{
 
   if (isDriveUrl && isResolving) {
     return (
-      <div className="flex flex-col items-center justify-center p-6 text-slate-300 text-xs">
+      <div className="flex flex-col items-center justify-center p-6 text-[var(--text-secondary)] text-xs">
         Loading shelf image…
       </div>
     );
@@ -482,7 +482,7 @@ export const ShelfEvidenceViewerModal: React.FC<{
   onClose: () => void;
   isDark: boolean;
 }> = ({ payload, onClose, isDark }) => {
-  const [layer, setLayer] = useState<'annotated' | 'original' | 'planogram'>('annotated');
+  const [layer, setLayer] = useState<'annotated' | 'planogram'>('annotated');
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
@@ -491,13 +491,10 @@ export const ShelfEvidenceViewerModal: React.FC<{
 
   const availableTabs = useMemo(() => {
     if (!payload) return [];
-    const list: Array<{ id: 'original' | 'annotated' | 'planogram'; label: string; url: string }> =
+    const list: Array<{ id: 'annotated' | 'planogram'; label: string; url: string }> =
       [];
     if (payload.annotatedUrl) {
       list.push({ id: 'annotated', label: 'AI Annotated', url: payload.annotatedUrl });
-    }
-    if (payload.originalUrl) {
-      list.push({ id: 'original', label: 'Original', url: payload.originalUrl });
     }
     if (payload.planogramUrl) {
       list.push({ id: 'planogram', label: 'Planogram', url: payload.planogramUrl });
@@ -510,7 +507,6 @@ export const ShelfEvidenceViewerModal: React.FC<{
     setZoom(1);
     setPan({ x: 0, y: 0 });
     if (payload.annotatedUrl) setLayer('annotated');
-    else if (payload.originalUrl) setLayer('original');
     else if (payload.planogramUrl) setLayer('planogram');
   }, [payload]);
 
@@ -531,13 +527,19 @@ export const ShelfEvidenceViewerModal: React.FC<{
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[90] flex flex-col bg-[#020D1F]/96 text-[#F5F7FA] backdrop-blur-2xl"
+      className={`fixed inset-0 z-[90] flex flex-col backdrop-blur-2xl ${
+        isDark ? 'bg-[#020D1F]/96 text-[#F5F7FA]' : 'bg-[#F4F7FB]/98 text-[#0B1D36]'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label={`Shelf Evidence Viewer for ${payload.outletName} ${payload.category}`}
     >
       {/* Top Bar */}
-      <div className="px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
+      <div
+        className={`px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] border-b flex items-center justify-between gap-3 shrink-0 ${
+          isDark ? 'border-white/10' : 'border-[#D5E2F2]'
+        }`}
+      >
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h3 className="font-heading text-lg sm:text-xl font-bold truncate">
@@ -545,7 +547,7 @@ export const ShelfEvidenceViewerModal: React.FC<{
             </h3>
             <ProvenanceInline label={prov.text} tone={prov.tone} />
           </div>
-          <p className="text-[11px] text-[#A4B8D4] ov-tabular truncate">
+          <p className={`text-[11px] ov-tabular truncate ${isDark ? 'text-[#A4B8D4]' : 'text-[#435776]'}`}>
             {payload.sapCode ? `SAP ${payload.sapCode} · ` : ''}
             Audited {payload.lastAuditLabel}
           </p>
@@ -555,16 +557,22 @@ export const ShelfEvidenceViewerModal: React.FC<{
           type="button"
           onClick={onClose}
           aria-label="Close evidence viewer"
-          className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/15 flex items-center justify-center cursor-pointer shrink-0"
+          className={`w-10 h-10 rounded-full flex items-center justify-center cursor-pointer shrink-0 ${
+            isDark ? 'bg-white/10 hover:bg-white/15' : 'bg-[#0066FF]/10 hover:bg-[#0066FF]/18 text-[#0B1D36]'
+          }`}
         >
           <X size={18} />
         </button>
       </div>
 
       {/* Mode Switcher Tabs (Only tabs with verified images) */}
-      <div className="px-4 py-2.5 flex items-center justify-between gap-3 border-b border-white/[0.07] shrink-0">
+      <div
+        className={`px-4 py-2.5 flex items-center justify-between gap-3 border-b shrink-0 ${
+          isDark ? 'border-white/[0.07]' : 'border-[#D5E2F2]'
+        }`}
+      >
         {availableTabs.length > 0 ? (
-          <div className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.06]">
+          <div className={`flex items-center gap-1 p-1 rounded-xl ${isDark ? 'bg-white/[0.06]' : 'bg-black/[0.05]'}`}>
             {availableTabs.map((t) => (
               <button
                 key={t.id}
@@ -577,7 +585,9 @@ export const ShelfEvidenceViewerModal: React.FC<{
                 className={`min-h-[36px] px-3 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
                   activeTab?.id === t.id
                     ? 'btn-electric-blue text-white'
-                    : 'text-[#A4B8D4] hover:text-white'
+                    : isDark
+                    ? 'text-[#A4B8D4] hover:text-white'
+                    : 'text-[#435776] hover:text-[#0B1D36]'
                 }`}
               >
                 {t.label}
@@ -585,7 +595,7 @@ export const ShelfEvidenceViewerModal: React.FC<{
             ))}
           </div>
         ) : (
-          <span className="text-xs text-[#A4B8D4]">
+          <span className={`text-xs ${isDark ? 'text-[#A4B8D4]' : 'text-[#435776]'}`}>
             No shelf photo captured for {payload.category}
           </span>
         )}
@@ -598,7 +608,9 @@ export const ShelfEvidenceViewerModal: React.FC<{
               if (zoom <= 1.5) setPan({ x: 0, y: 0 });
             }}
             aria-label="Zoom out"
-            className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer ${
+              isDark ? 'bg-white/10 hover:bg-white/15' : 'bg-black/[0.06] hover:bg-black/10 text-[#0B1D36]'
+            }`}
           >
             <Minus size={14} />
           </button>
@@ -609,7 +621,9 @@ export const ShelfEvidenceViewerModal: React.FC<{
             type="button"
             onClick={() => setZoom((z) => Math.min(3.5, Number((z + 0.5).toFixed(1))))}
             aria-label="Zoom in"
-            className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer ${
+              isDark ? 'bg-white/10 hover:bg-white/15' : 'bg-black/[0.06] hover:bg-black/10 text-[#0B1D36]'
+            }`}
           >
             <Plus size={14} />
           </button>
@@ -620,7 +634,9 @@ export const ShelfEvidenceViewerModal: React.FC<{
                 setZoom(1);
                 setPan({ x: 0, y: 0 });
               }}
-              className="min-h-[36px] px-2.5 rounded-xl bg-white/10 text-[11px] font-bold cursor-pointer"
+              className={`min-h-[36px] px-2.5 rounded-xl text-[11px] font-bold cursor-pointer ${
+                isDark ? 'bg-white/10' : 'bg-black/[0.06] text-[#0066FF]'
+              }`}
             >
               Reset
             </button>
@@ -669,40 +685,48 @@ export const ShelfEvidenceViewerModal: React.FC<{
             }}
           />
         ) : (
-          <div className="max-w-sm rounded-3xl border border-white/10 bg-white/[0.04] p-6 text-center space-y-2">
-            <Camera size={24} className="mx-auto text-[#00C8FF] opacity-80" />
+          <div
+            className={`max-w-sm rounded-3xl border p-6 text-center space-y-2 ${
+              isDark ? 'border-white/10 bg-white/[0.04]' : 'border-[#D5E2F2] bg-white/85'
+            }`}
+          >
+            <Camera size={24} className="mx-auto text-[#0066FF] dark:text-[#00C8FF] opacity-80" />
             <div className="text-sm font-bold">
               No {payload.category} photo captured
             </div>
-            <p className="text-xs text-[#A4B8D4]">
-              Complete a live {payload.category} audit at {payload.branch} to inspect Original and AI Annotated shelf imagery here.
+            <p className={`text-xs ${isDark ? 'text-[#A4B8D4]' : 'text-[#435776]'}`}>
+              Complete a live {payload.category} audit at {payload.branch} to inspect AI Annotated shelf imagery here.
             </p>
           </div>
         )}
       </div>
 
       {/* Bottom Glass Telemetry Strip */}
-      <div className="px-4 py-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t border-white/10 bg-[#04152B]/90 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs ov-tabular shrink-0">
+      <div
+        className={`px-4 py-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs ov-tabular shrink-0 ${
+          isDark ? 'border-white/10 bg-[#04152B]/90' : 'border-[#D5E2F2] bg-white/95'
+        }`}
+      >
         <div>
-          <div className="text-[10px] text-[#A4B8D4]">Category SOS</div>
+          <div className={`text-[10px] ${isDark ? 'text-[#A4B8D4]' : 'text-[#647D9E]'}`}>Category SOS</div>
           <div className="font-bold text-sm mt-0.5">
             {payload.sosPct !== null ? `${payload.sosPct}%` : 'No data'}
           </div>
         </div>
         <div>
-          <div className="text-[10px] text-[#A4B8D4]">Planogram Score</div>
+          <div className={`text-[10px] ${isDark ? 'text-[#A4B8D4]' : 'text-[#647D9E]'}`}>Planogram Score</div>
           <div className="font-bold text-sm mt-0.5">
             {payload.complianceScore !== null ? `${payload.complianceScore}%` : 'Not scored'}
           </div>
         </div>
         <div>
-          <div className="text-[10px] text-[#A4B8D4]">Missing Planned Brands</div>
-          <div className="font-bold text-sm mt-0.5 truncate text-amber-400">
+          <div className={`text-[10px] ${isDark ? 'text-[#A4B8D4]' : 'text-[#647D9E]'}`}>Missing Planned Brands</div>
+          <div className={`font-bold text-sm mt-0.5 truncate ${isDark ? 'text-amber-400' : 'text-amber-600'}`}>
             {payload.missingBrands.length > 0 ? payload.missingBrands.join(', ') : 'None flagged'}
           </div>
         </div>
         <div>
-          <div className="text-[10px] text-[#A4B8D4]">Unmapped Detections</div>
+          <div className={`text-[10px] ${isDark ? 'text-[#A4B8D4]' : 'text-[#647D9E]'}`}>Unmapped Detections</div>
           <div className="font-bold text-sm mt-0.5 truncate">
             {payload.unmappedBrands.length > 0 ? payload.unmappedBrands.join(', ') : 'None'}
           </div>
@@ -1247,7 +1271,7 @@ export const AvailabilityDetailView: React.FC<{
 };
 
 /* =========================================================================
-   6. PROMOTION INTELLIGENCE VIEW (Flyers Simulated + Live/Demo Comp Promos)
+   6. PROMOTION INTELLIGENCE VIEW (Live Questionnaire Entries & Honest Flyer State)
    ========================================================================= */
 export const PromotionIntelligencePanels: React.FC<{
   analytics: AnalyticsController;
@@ -1256,7 +1280,6 @@ export const PromotionIntelligencePanels: React.FC<{
 }> = ({ analytics, isDark, showSectionHeader = false }) => {
   const { metrics, palette, categoryFilter, accountFilter, outletFilter } = analytics;
   const [selectedPromoId, setSelectedPromoId] = useState<string | null>(null);
-  const [showDemoPromos, setShowDemoPromos] = useState<boolean>(true);
 
   const renderPromoCard = (cp: PromoListItem) => {
     const isSelected = selectedPromoId === cp.id;
@@ -1288,10 +1311,7 @@ export const PromotionIntelligencePanels: React.FC<{
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="font-bold text-[var(--text-primary)]">{cp.outletName}</div>
-                <ProvenanceInline
-                  label={cp.isLive ? 'Live Questionnaire Entry' : 'Demo Sample'}
-                  tone={cp.isLive ? 'live' : 'simulated'}
-                />
+                <ProvenanceInline label="Live Questionnaire Entry" tone="live" />
               </div>
               <span className="text-[11px] text-[var(--text-muted)] ov-tabular">
                 {cp.spottedDate}
@@ -1329,102 +1349,122 @@ export const PromotionIntelligencePanels: React.FC<{
                   Promotion &amp; Flyer Intelligence
                 </h3>
                 <p className="text-[11px] text-[var(--text-muted)] ov-tabular">
-                  {metrics.flyerDonut.activePct}% active flyer index (Simulated) ·{' '}
-                  {metrics.livePromos.length} live &amp; {metrics.demoPromos.length} demo competitor promos
+                  {metrics.livePromos.length} live competitor promos captured
                 </p>
               </div>
             </div>
-            <ProvenanceInline label="Flyers Simulated · Comp Promos Separated" tone="simulated" />
+            <ProvenanceInline
+              label={metrics.flyerDonut.hasData ? 'Flyer Feed Active' : 'Flyer Feed Pending'}
+              tone={metrics.flyerDonut.hasData ? 'live' : 'unavailable'}
+            />
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div>
-            <div className="flex items-baseline gap-2 mb-3">
-              <h4 className="text-sm font-bold text-[var(--text-primary)]">
-                Flyer Promo Status
-              </h4>
-              <ProvenanceInline label="Simulated" tone="simulated" />
-            </div>
-            <div className="flex items-center gap-5">
-              <svg viewBox="0 0 120 120" className="w-[110px] h-[110px] shrink-0">
-                {metrics.flyerDonut.segments.map((seg, idx) => (
-                  <circle
-                    key={idx}
-                    cx="60"
-                    cy="60"
-                    r="40"
-                    fill="none"
-                    stroke={seg.color}
-                    strokeWidth="18"
-                    strokeDasharray={seg.dash}
-                    strokeDashoffset={seg.off}
-                    transform="rotate(-90 60 60)"
-                  />
-                ))}
-                <text
-                  x="60"
-                  y="64"
-                  textAnchor="middle"
-                  className="font-heading"
-                  fontSize="22"
-                  fontWeight="800"
-                  fill={isDark ? '#F5F7FA' : '#0B1D36'}
-                >
-                  {metrics.flyerDonut.activePct}%
-                </text>
-              </svg>
-              <div className="space-y-2 text-xs ov-tabular">
-                <div className="flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: palette.cyan }} />
-                  <span>Promo active · {metrics.flyerDonut.activePct}%</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className="w-2.5 h-2.5 rounded-sm"
-                    style={{ backgroundColor: palette.crimson }}
-                  />
-                  <span>Promo missing · {metrics.flyerDonut.missingPct}%</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className="w-2.5 h-2.5 rounded-sm"
-                    style={{ backgroundColor: palette.competitorBar }}
-                  />
-                  <span>Not applicable · {metrics.flyerDonut.naPct}%</span>
+        {metrics.flyerDonut.hasData ? (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div>
+              <div className="flex items-baseline gap-2 mb-3">
+                <h4 className="text-sm font-bold text-[var(--text-primary)]">
+                  Flyer Promo Status
+                </h4>
+                <ProvenanceInline label="Verified" tone="live" />
+              </div>
+              <div className="flex items-center gap-5">
+                <svg viewBox="0 0 120 120" className="w-[110px] h-[110px] shrink-0">
+                  {metrics.flyerDonut.segments.map((seg, idx) => (
+                    <circle
+                      key={idx}
+                      cx="60"
+                      cy="60"
+                      r="40"
+                      fill="none"
+                      stroke={seg.color}
+                      strokeWidth="18"
+                      strokeDasharray={seg.dash}
+                      strokeDashoffset={seg.off}
+                      transform="rotate(-90 60 60)"
+                    />
+                  ))}
+                  <text
+                    x="60"
+                    y="64"
+                    textAnchor="middle"
+                    className="font-heading"
+                    fontSize="22"
+                    fontWeight="800"
+                    fill={isDark ? '#F5F7FA' : '#0B1D36'}
+                  >
+                    {metrics.flyerDonut.activePct}%
+                  </text>
+                </svg>
+                <div className="space-y-2 text-xs ov-tabular">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: palette.cyan }} />
+                    <span>Promo active · {metrics.flyerDonut.activePct}%</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="w-2.5 h-2.5 rounded-sm"
+                      style={{ backgroundColor: palette.crimson }}
+                    />
+                    <span>Promo missing · {metrics.flyerDonut.missingPct}%</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="w-2.5 h-2.5 rounded-sm"
+                      style={{ backgroundColor: palette.competitorBar }}
+                    />
+                    <span>Not applicable · {metrics.flyerDonut.naPct}%</span>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
 
-          <div>
-            <div className="flex items-baseline justify-between mb-3">
-              <h4 className="text-sm font-bold text-[var(--text-primary)]">
-                Flyer Items by {outletFilter !== 'All' ? 'Outlet' : 'Account'}
-              </h4>
-              <span className="text-[11px] text-[var(--text-muted)]">
-                {categoryFilter} · {accountFilter}
+            <div>
+              <div className="flex items-baseline justify-between mb-3">
+                <h4 className="text-sm font-bold text-[var(--text-primary)]">
+                  Flyer Items by {outletFilter !== 'All' ? 'Outlet' : 'Account'}
+                </h4>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {categoryFilter} · {accountFilter}
+                </span>
+              </div>
+              <div className="space-y-2.5">
+                {metrics.flyerBreakdownRows.map((row) => (
+                  <div key={row.id} className="flex items-center gap-2.5">
+                    <span className="w-24 text-xs font-medium text-[var(--text-primary)] truncate shrink-0">
+                      {row.label}
+                    </span>
+                    <div className="flex-1 h-3 rounded-md overflow-hidden flex bg-black/10 dark:bg-white/10">
+                      <div style={{ width: `${row.present}%`, backgroundColor: palette.cyan }} />
+                      <div style={{ width: `${row.missing}%`, backgroundColor: palette.crimson }} />
+                      <div style={{ width: `${row.wrongPrice}%`, backgroundColor: palette.amber }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="ov-glass-recessed rounded-2xl p-5 flex items-center gap-4">
+            <div className="w-12 h-12 rounded-full border-4 border-black/[0.08] dark:border-white/[0.1] flex items-center justify-center shrink-0">
+              <span className="font-heading text-sm font-extrabold text-[var(--text-muted)]">
+                N/A
               </span>
             </div>
-            <div className="space-y-2.5">
-              {metrics.flyerBreakdownRows.map((row) => (
-                <div key={row.id} className="flex items-center gap-2.5">
-                  <span className="w-24 text-xs font-medium text-[var(--text-primary)] truncate shrink-0">
-                    {row.label}
-                  </span>
-                  <div className="flex-1 h-3 rounded-md overflow-hidden flex bg-black/10 dark:bg-white/10">
-                    <div style={{ width: `${row.present}%`, backgroundColor: palette.cyan }} />
-                    <div style={{ width: `${row.missing}%`, backgroundColor: palette.crimson }} />
-                    <div style={{ width: `${row.wrongPrice}%`, backgroundColor: palette.amber }} />
-                  </div>
-                </div>
-              ))}
+            <div>
+              <div className="text-xs font-bold text-[var(--text-primary)]">
+                Flyer Execution Tracking Pending
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                Chain flyer compliance metrics will populate automatically once promotional flyer checks are recorded.
+              </p>
             </div>
           </div>
-        </div>
+        )}
       </div>
 
-      {/* Competitor Promos — Strict Separation */}
+      {/* Competitor Promos — Live Field Questionnaire Submissions Only */}
       <div className="ov-glass rounded-[24px] p-5 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div>
@@ -1432,22 +1472,15 @@ export const PromotionIntelligencePanels: React.FC<{
               Competitor Promotions Spotted
             </h4>
             <p className="text-[11px] text-[var(--text-muted)]">
-              Live questionnaire submissions kept strictly separate from sample promo items
+              Captured directly from in-store field questionnaire submissions
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowDemoPromos((v) => !v)}
-            className="text-[11px] font-bold text-[#0066FF] dark:text-[#00C8FF] cursor-pointer"
-          >
-            {showDemoPromos ? 'Hide Demo' : 'Show Demo'}
-          </button>
+          <span className="text-[11px] font-bold text-emerald-500 ov-tabular">
+            {metrics.livePromos.length} Live
+          </span>
         </div>
 
         <div className="space-y-2">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-500">
-            Live Questionnaire Entries ({metrics.livePromos.length})
-          </div>
           {metrics.livePromos.length === 0 ? (
             <div className="p-3 rounded-2xl ov-glass-recessed text-xs text-[var(--text-muted)]">
               No live competitor promos reported in current session filters yet.
@@ -1456,21 +1489,6 @@ export const PromotionIntelligencePanels: React.FC<{
             metrics.livePromos.map(renderPromoCard)
           )}
         </div>
-
-        {showDemoPromos && (
-          <div className="space-y-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.08]">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-amber-500">
-              Simulated Demo Entries ({metrics.demoPromos.length})
-            </div>
-            {metrics.demoPromos.length === 0 ? (
-              <div className="p-3 rounded-2xl ov-glass-recessed text-xs text-[var(--text-muted)]">
-                No demo promos match current filters.
-              </div>
-            ) : (
-              metrics.demoPromos.map(renderPromoCard)
-            )}
-          </div>
-        )}
       </div>
     </div>
   );
@@ -1492,7 +1510,12 @@ export const PromotionIntelligenceView: React.FC<{
           <ArrowLeft size={14} />
           <span>Execution</span>
         </button>
-        <ProvenanceInline label="Flyers Simulated · Comp Promos Separated" tone="simulated" />
+        <ProvenanceInline
+          label={
+            analytics.metrics.livePromos.length > 0 ? 'Live Field Submissions' : 'Flyer Feed Pending'
+          }
+          tone={analytics.metrics.livePromos.length > 0 ? 'live' : 'unavailable'}
+        />
       </div>
 
       <PromotionIntelligencePanels analytics={analytics} isDark={isDark} />
@@ -1524,8 +1547,8 @@ export const DailyJourneyDetailView: React.FC<{
           <ArrowLeft size={14} />
           <span>Productivity</span>
         </button>
-        {entry?.isSimulatedCompletion && (
-          <ProvenanceInline label="Simulated completion ratio" tone="simulated" />
+        {scheduleMeta.hasVerifiedSheet2Visits && (
+          <ProvenanceInline label="Sheet 2 verified logs" tone="historical" />
         )}
       </div>
 
@@ -1546,7 +1569,7 @@ export const DailyJourneyDetailView: React.FC<{
             ? isFuture
               ? `Upcoming PJP route · ${entry.plannedCount} scheduled outlets`
               : `${entry.completedCount} of ${entry.plannedCount} scheduled stops (${
-                  entry.isSimulatedCompletion ? 'Simulated history' : 'Verified logs'
+                  scheduleMeta.hasVerifiedSheet2Visits ? 'Verified logs' : 'Scheduled plan'
                 })`
             : 'No PJP route planned on this date.'}
         </p>
@@ -1561,7 +1584,7 @@ export const DailyJourneyDetailView: React.FC<{
                 o.name.toLowerCase().includes(st.name.toLowerCase()) ||
                 o.branch.toLowerCase() === st.area.toLowerCase()
             );
-            const stStatus = st.verifiedStatus || (isFuture ? 'planned' : 'simulated');
+            const stStatus = st.verifiedStatus || 'planned';
             return (
               <button
                 key={`${st.name}-${idx}`}
@@ -1595,8 +1618,6 @@ export const DailyJourneyDetailView: React.FC<{
                         ? 'text-amber-500'
                         : stStatus === 'missed'
                         ? 'text-rose-500'
-                        : stStatus === 'simulated'
-                        ? 'text-amber-500'
                         : 'text-[#0066FF] dark:text-[#00C8FF]'
                     }`}
                   >
@@ -1606,8 +1627,6 @@ export const DailyJourneyDetailView: React.FC<{
                       ? 'Partial'
                       : stStatus === 'missed'
                       ? 'Missed'
-                      : stStatus === 'simulated'
-                      ? 'Simulated'
                       : 'Planned'}
                   </span>
                   {matchedOutlet && (

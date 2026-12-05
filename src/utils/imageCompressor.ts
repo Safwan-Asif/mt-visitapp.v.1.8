@@ -35,13 +35,17 @@ export async function compressQuestionnairePhoto(
 
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          // Fallback if canvas context cannot be created
-          resolve(typeof fileOrDataUrl === 'string' ? fileOrDataUrl : URL.createObjectURL(fileOrDataUrl));
+          canvas.width = 0;
+          canvas.height = 0;
+          // Fallback if canvas context cannot be created (img.src is already a data URL for File/Blob)
+          resolve(typeof fileOrDataUrl === 'string' ? fileOrDataUrl : img.src);
           return;
         }
 
         ctx.drawImage(img, 0, 0, width, height);
         const compressedDataUrl = canvas.toDataURL('image/jpeg', quality);
+        canvas.width = 0;
+        canvas.height = 0;
         resolve(compressedDataUrl);
       } catch (err) {
         reject(err);

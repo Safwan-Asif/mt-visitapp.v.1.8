@@ -15,6 +15,12 @@ import {
 import { MapOutlet, OutletHealthStatus, VisitStatus } from '../data/data';
 import { normalizeSapCode } from './planogramService';
 import {
+  HydratedCategoryAudit,
+  HydratedVisitSummary,
+  UnsyncedAuditDraft,
+  isConfirmedCategoryAudit
+} from './auditPersistenceService';
+import {
   OLD_DOHA_PORT_FALLBACK,
   resolveDohaAreaCoords,
   isSyntheticOrOffshoreCoord
@@ -162,6 +168,8 @@ export function matchesExecutiveIdentity(
   return false;
 }
 
+let inFlightPjpPromise: Promise<LivePjpDataset> | null = null;
+
 /**
  * Fetches live 4-tab MT PJP & GeoIntel Google Sheet dataset from backend proxy.
  */
@@ -170,56 +178,80 @@ export async function fetchLivePjpData(forceRefresh: boolean = false): Promise<L
     return memoryPjpCache;
   }
 
-  try {
-    const url = forceRefresh ? '/api/pjp/live?force=1' : '/api/pjp/live';
-    const res = await apiFetch(url);
-    if (res.ok) {
-      const json = await res.json();
-      const customerMaster = Array.isArray(json?.customerMaster) ? json.customerMaster : [];
-      const assignments = Array.isArray(json?.assignments) ? json.assignments : [];
-      const scheduleRows = Array.isArray(json?.scheduleRows) ? json.scheduleRows : [];
-      const executives = Array.isArray(json?.executives) ? json.executives : [];
-      const visits = Array.isArray(json?.visits) ? json.visits : [];
-      const masterOutlets = Array.isArray(json?.masterOutlets) ? json.masterOutlets : [];
-      const sheet2Visits = Array.isArray(json?.sheet2Visits) ? json.sheet2Visits : [];
-      const sheet2Audits = Array.isArray(json?.sheet2Audits) ? json.sheet2Audits : [];
-
-      if (
-        customerMaster.length > 0 ||
-        visits.length > 0 ||
-        executives.length > 0 ||
-        assignments.length > 0
-      ) {
-        const dataset: LivePjpDataset = {
-          visits,
-          masterOutlets,
-          customerMaster,
-          assignments,
-          scheduleRows,
-          executives,
-          sheet2Visits,
-          sheet2Audits,
-          fetchedAt: Number(json.fetchedAt) || Date.now(),
-          source: String(json.source || 'live_sheet')
-        };
-        memoryPjpCache = dataset;
-        try {
-          localStorage.setItem(PJP_LIVE_STORAGE_KEY, JSON.stringify(dataset));
-        } catch {
-          // Ignore storage quota warnings
-        }
-        return dataset;
-      }
-    }
-  } catch (err) {
-    console.warn('[PJPService] Live PJP fetch failed, using cached/fallback dataset:', err);
+  if (inFlightPjpPromise) {
+    return inFlightPjpPromise;
   }
 
-  return memoryPjpCache || hydratePjpFromStorage() || getFallbackPjpDataset();
+  const run = (async () => {
+    try {
+      const url = forceRefresh ? '/api/pjp/live?force=1' : '/api/pjp/live';
+      const res = await apiFetch(url);
+      if (res.ok) {
+        const json = await res.json();
+        const customerMaster = Array.isArray(json?.customerMaster) ? json.customerMaster : [];
+        const assignments = Array.isArray(json?.assignments) ? json.assignments : [];
+        const scheduleRows = Array.isArray(json?.scheduleRows) ? json.scheduleRows : [];
+        const executives = Array.isArray(json?.executives) ? json.executives : [];
+        const visits = Array.isArray(json?.visits) ? json.visits : [];
+        const masterOutlets = Array.isArray(json?.masterOutlets) ? json.masterOutlets : [];
+        const sheet2Visits = Array.isArray(json?.sheet2Visits) ? json.sheet2Visits : [];
+        const sheet2Audits = Array.isArray(json?.sheet2Audits) ? json.sheet2Audits : [];
+
+        if (
+          customerMaster.length > 0 ||
+          visits.length > 0 ||
+          executives.length > 0 ||
+          assignments.length > 0
+        ) {
+          const dataset: LivePjpDataset = {
+            visits,
+            masterOutlets,
+            customerMaster,
+            assignments,
+            scheduleRows,
+            executives,
+            sheet2Visits,
+            sheet2Audits,
+            fetchedAt: Number(json.fetchedAt) || Date.now(),
+            source: String(json.source || 'live_sheet')
+          };
+          memoryPjpCache = dataset;
+          try {
+            localStorage.setItem(PJP_LIVE_STORAGE_KEY, JSON.stringify(dataset));
+          } catch {
+            // Ignore storage quota warnings
+          }
+          return dataset;
+        }
+      }
+    } catch (err) {
+      console.warn('[PJPService] Live PJP fetch failed, using cached/fallback dataset:', err);
+    }
+
+    return memoryPjpCache || hydratePjpFromStorage() || getFallbackPjpDataset();
+  })();
+
+  inFlightPjpPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightPjpPromise === run) {
+      inFlightPjpPromise = null;
+    }
+  }
 }
 
 export function getCachedLivePjpData(): LivePjpDataset {
   return memoryPjpCache || hydratePjpFromStorage() || getFallbackPjpDataset();
+}
+
+export function clearLivePjpCache(): void {
+  memoryPjpCache = null;
+  try {
+    localStorage.removeItem(PJP_LIVE_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal errors
+  }
 }
 
 export function getCachedExecutives(dataset?: LivePjpDataset): SyncedExecutiveProfile[] {
@@ -365,7 +397,7 @@ export function buildExecutiveOutletsFromLivePjp(
   );
 
   if (execVisits.length === 0) {
-    return enrichOutletsWithLivePjpSapCodes(INITIAL_OUTLETS, dataset);
+    return [];
   }
 
   const targetDate = pickScheduleDateForExecutive(execVisits);
@@ -472,9 +504,11 @@ export function reconcileOutletsWithLivePjp(
   );
 
   if (!hasLiveSchedule) {
-    return existingOutlets.length > 0
-      ? enrichOutletsWithLivePjpSapCodes(existingOutlets, dataset)
-      : buildExecutiveOutletsFromLivePjp(execName, dataset, execRepId);
+    const legacyFallbackIds = new Set(['out-1', 'out-2', 'out-3', 'out-4', 'out-5', 'out-6']);
+    const cleanedExisting = existingOutlets.filter((o) => !legacyFallbackIds.has(o.id));
+    return cleanedExisting.length > 0
+      ? enrichOutletsWithLivePjpSapCodes(cleanedExisting, dataset)
+      : [];
   }
 
   const liveScheduledOutlets = buildExecutiveOutletsFromLivePjp(execName, dataset, execRepId);
@@ -561,8 +595,16 @@ export function buildAssignedOutletPoolForExecutive(params: {
   audits?: Record<string, CategoryAuditRecord>;
 }): Outlet[] {
   const { executive, dataset, appOutlets, audits = {} } = params;
-  const execName = executive?.name || 'Safwan Asif';
+  const execName = executive?.name || '';
   const execRepId = executive?.repId;
+  const roleLower = String(executive?.role || '').trim().toLowerCase();
+  const isSupervisor =
+    roleLower.includes('senior') ||
+    roleLower.includes('supervisor') ||
+    roleLower.includes('manager') ||
+    roleLower.includes('admin') ||
+    roleLower.includes('lead') ||
+    roleLower.includes('head');
 
   const cmBySap = new Map<string, SyncedCustomerMasterRecord>();
   (dataset.customerMaster || []).forEach((cm) => {
@@ -580,33 +622,40 @@ export function buildAssignedOutletPoolForExecutive(params: {
     }
   });
 
-  const rawAssigns = (dataset.assignments || []).filter(
-    (a) =>
-      a.isActive &&
-      matchesExecutiveIdentity(a.executive, a.repId, execName, execRepId)
-  );
-  const months = Array.from(new Set(rawAssigns.map((a) => a.month).filter(Boolean))).sort();
+  const allActiveAssigns = (dataset.assignments || []).filter((a) => a.isActive);
+  const scopedRawAssigns = isSupervisor
+    ? allActiveAssigns
+    : allActiveAssigns.filter((a) =>
+        matchesExecutiveIdentity(a.executive, a.repId, execName, execRepId)
+      );
+  const months = Array.from(new Set(scopedRawAssigns.map((a) => a.month).filter(Boolean))).sort();
   const activeMonth = months.length > 0 ? months[months.length - 1] : '';
   const execAssigns = activeMonth
-    ? rawAssigns.filter((a) => a.month === activeMonth)
-    : rawAssigns;
+    ? scopedRawAssigns.filter((a) => a.month === activeMonth)
+    : scopedRawAssigns;
 
   const pool: Outlet[] = [...appOutlets];
   const seenKeys = new Set<string>();
   appOutlets.forEach((o) => {
-    const sap = normalizeSapCode(o.code);
+    const sap = normalizeSapCode(
+      o.code || (o.id.startsWith('out-sap-') ? o.id.replace('out-sap-', '') : '')
+    );
     seenKeys.add(sap ? `sap:${sap}` : `id:${o.id}`);
   });
 
-  const pushCandidate = (candidate: {
-    sapCode?: string;
-    name: string;
-    account?: string;
-    branch: string;
-    address: string;
-    latitude?: number | null;
-    longitude?: number | null;
-  }, idx: number) => {
+  const pushCandidate = (
+    candidate: {
+      sapCode?: string;
+      name: string;
+      account?: string;
+      branch: string;
+      address: string;
+      latitude?: number | null;
+      longitude?: number | null;
+      sequenceLabel?: string;
+    },
+    idx: number
+  ) => {
     const sap = normalizeSapCode(candidate.sapCode);
     const key = sap ? `sap:${sap}` : `name:${candidate.name.trim().toLowerCase()}`;
     if (seenKeys.has(key)) return;
@@ -640,7 +689,10 @@ export function buildAssignedOutletPoolForExecutive(params: {
       ? 'In Progress'
       : 'Not Started';
 
-    const coords = !isSyntheticOrOffshoreCoord(candidate.latitude ?? undefined, candidate.longitude ?? undefined)
+    const coords = !isSyntheticOrOffshoreCoord(
+      candidate.latitude ?? undefined,
+      candidate.longitude ?? undefined
+    )
       ? { lat: Number(candidate.latitude), lng: Number(candidate.longitude) }
       : resolveDohaAreaCoords(`${candidate.name} ${candidate.branch} ${candidate.address}`, idx);
 
@@ -650,7 +702,7 @@ export function buildAssignedOutletPoolForExecutive(params: {
       code: candidate.sapCode || undefined,
       account: candidate.account || undefined,
       branch: candidate.branch || 'Doha',
-      sequence: 'Assigned',
+      sequence: candidate.sequenceLabel || (isSupervisor ? 'Team Master' : 'Assigned'),
       address: candidate.address || `${candidate.branch || 'Doha'}, Qatar`,
       status,
       progress,
@@ -659,61 +711,412 @@ export function buildAssignedOutletPoolForExecutive(params: {
     });
   };
 
+  // 1. All active assignments (full authorized team for supervisors; full assigned master for executives)
   execAssigns.forEach((a, idx) => {
     const sap = normalizeSapCode(a.sapCode);
     const cm = cmBySap.get(sap);
-    if (!cm) return;
     pushCandidate(
       {
-        sapCode: cm.sapCode,
-        name: cm.custName,
-        account: cm.account,
-        branch: cm.branch || cm.area || 'Doha',
-        address: cm.area ? `${cm.area}, Qatar` : 'Doha, Qatar',
-        latitude: cm.latitude,
-        longitude: cm.longitude
+        sapCode: cm?.sapCode || a.sapCode,
+        name: cm?.custName || `Outlet ${a.sapCode}`,
+        account: cm?.account,
+        branch: cm?.branch || cm?.area || 'Doha',
+        address: cm?.area ? `${cm.area}, Qatar` : 'Doha, Qatar',
+        latitude: cm?.latitude,
+        longitude: cm?.longitude
       },
       idx
     );
   });
 
-  if (execAssigns.length === 0) {
-    (dataset.masterOutlets || [])
-      .filter((m) => matchesExecutiveIdentity(m.executive, m.repId, execName, execRepId))
-      .forEach((m, idx) => {
-        pushCandidate(
-          {
-            sapCode: m.code,
-            name: m.rawName || m.name,
-            account: m.account,
-            branch: m.branch || 'Doha',
-            address: m.address || `${m.branch || 'Doha'}, Qatar`,
-            latitude: m.latitude,
-            longitude: m.longitude
-          },
-          idx
-        );
-      });
+  // 2. All outlets appearing anywhere in the executive's (or team's) full PJP_Schedule cycle (not just today)
+  const scopedSchedule = isSupervisor
+    ? dataset.scheduleRows || []
+    : (dataset.scheduleRows || []).filter((sr) =>
+        matchesExecutiveIdentity(sr.executive, sr.repId, execName, execRepId)
+      );
+  scopedSchedule.forEach((sr, idx) => {
+    const sap = normalizeSapCode(sr.sapCode);
+    if (!sap) return;
+    const cm = cmBySap.get(sap);
+    pushCandidate(
+      {
+        sapCode: cm?.sapCode || sr.sapCode,
+        name: cm?.custName || `Outlet ${sr.sapCode}`,
+        account: cm?.account,
+        branch: cm?.branch || cm?.area || 'Doha',
+        address: cm?.area ? `${cm.area}, Qatar` : 'Doha, Qatar',
+        latitude: cm?.latitude,
+        longitude: cm?.longitude
+      },
+      idx + 1000
+    );
+  });
+
+  // 3. Supervisor complete Customer_Master coverage + executive fallback masterOutlets
+  if (isSupervisor) {
+    (dataset.customerMaster || []).forEach((cm, idx) => {
+      if (!cm?.sapCode) return;
+      if (cm.status && String(cm.status).trim().toLowerCase() === 'inactive') return;
+      pushCandidate(
+        {
+          sapCode: cm.sapCode,
+          name: cm.custName || `Outlet ${cm.sapCode}`,
+          account: cm.account,
+          branch: cm.branch || cm.area || 'Doha',
+          address: cm.area ? `${cm.area}, Qatar` : 'Doha, Qatar',
+          latitude: cm.latitude,
+          longitude: cm.longitude,
+          sequenceLabel: 'Master'
+        },
+        idx + 5000
+      );
+    });
   }
 
+  const scopedMasterOutlets = isSupervisor
+    ? dataset.masterOutlets || []
+    : (dataset.masterOutlets || []).filter((m) =>
+        matchesExecutiveIdentity(m.executive, m.repId, execName, execRepId)
+      );
+  scopedMasterOutlets.forEach((m, idx) => {
+    pushCandidate(
+      {
+        sapCode: m.code,
+        name: m.rawName || m.name,
+        account: m.account,
+        branch: m.branch || 'Doha',
+        address: m.address || `${m.branch || 'Doha'}, Qatar`,
+        latitude: m.latitude,
+        longitude: m.longitude
+      },
+      idx + 8000
+    );
+  });
+
   return pool;
+}
+
+export type PjpStopLifecycleStatus =
+  | 'Planned'
+  | 'In Progress'
+  | 'Completed'
+  | 'Delayed'
+  | 'Missed'
+  | 'Non-Planned';
+
+export interface PjpStopLifecycleInfo {
+  outletId: string;
+  sapCode: string;
+  status: PjpStopLifecycleStatus;
+  confirmedCategoriesCount: number;
+  hasPendingDraft: boolean;
+  scheduledDate: string | null;
+  completedDate: string | null;
+}
+
+export interface PjpScheduleOverdueStop {
+  sapCode: string;
+  outletName: string;
+  scheduledDate: string;
+  status: 'Delayed' | 'Missed';
+  completedDate: string | null;
+}
+
+export interface PjpScheduleLifecycleResult {
+  byOutletId: Record<string, PjpStopLifecycleInfo>;
+  counts: Record<PjpStopLifecycleStatus, number>;
+  overdueStops: PjpScheduleOverdueStop[];
+}
+
+function getConfirmedAuditPlanogramScore(
+  rec: CategoryAuditRecord | HydratedCategoryAudit | undefined
+): number | null {
+  if (!rec?.planogramCompliance) return null;
+  if (
+    !rec.planogramCompliance.hasPlanogram ||
+    String(rec.planogramCompliance.overallStatus || '').toUpperCase() === 'NO_PLANOGRAM'
+  ) {
+    return null;
+  }
+  return Number.isFinite(rec.planogramCompliance.overallScore)
+    ? Math.round(rec.planogramCompliance.overallScore)
+    : null;
+}
+
+function getConfirmedAuditOosCount(
+  rec: CategoryAuditRecord | HydratedCategoryAudit | undefined
+): number | null {
+  if (!rec) return null;
+  const hydrated = rec as Partial<HydratedCategoryAudit>;
+  if (
+    hydrated.oosSkuCount !== undefined &&
+    hydrated.oosSkuCount !== null &&
+    Number.isFinite(hydrated.oosSkuCount)
+  ) {
+    return hydrated.oosSkuCount;
+  }
+  if (
+    rec.planogramCompliance?.hasPlanogram &&
+    String(rec.planogramCompliance.overallStatus || '').toUpperCase() !== 'NO_PLANOGRAM'
+  ) {
+    return Array.isArray(rec.planogramCompliance.missingOwnBrands)
+      ? rec.planogramCompliance.missingOwnBrands.length
+      : 0;
+  }
+  return null;
+}
+
+/**
+ * Derives 6-state PJP lifecycle (`Planned`, `In Progress`, `Completed`, `Delayed`, `Missed`, `Non-Planned`)
+ * strictly from live PJP_Schedule + backend-confirmed Sheets V2 visits & category audits.
+ * - Unsynced local drafts never mark a stop `Completed` (only `In Progress`).
+ * - Partial category audits (<3 confirmed categories today) are `In Progress`, never `Completed`.
+ * - Prior-cycle scheduled dates are classified `Delayed` if completed on a later date, else `Missed`.
+ */
+export function derivePjpScheduleLifecycle(params: {
+  executive: UserProfile | null;
+  dataset: LivePjpDataset;
+  outlets: Outlet[];
+  persistedVisits?: HydratedVisitSummary[];
+  persistedAudits?: HydratedCategoryAudit[];
+  confirmedTodayAudits?: Record<string, CategoryAuditRecord>;
+  unsyncedDrafts?: Record<string, UnsyncedAuditDraft>;
+  todayDate?: string;
+}): PjpScheduleLifecycleResult {
+  const {
+    executive,
+    dataset,
+    outlets,
+    persistedVisits = [],
+    persistedAudits = [],
+    confirmedTodayAudits = {},
+    unsyncedDrafts = {},
+    todayDate = getDohaDateKey()
+  } = params;
+
+  const execName = executive?.name || '';
+  const execRepId = executive?.repId;
+
+  const cmBySap = new Map<string, SyncedCustomerMasterRecord>();
+  (dataset.customerMaster || []).forEach((cm) => {
+    const sap = normalizeSapCode(cm.sapCode);
+    if (sap) cmBySap.set(sap, cm);
+  });
+
+  // Collect executive's schedule rows
+  const execScheduleAll = (dataset.scheduleRows || []).filter((s) =>
+    matchesExecutiveIdentity(s.executive, s.repId, execName, execRepId)
+  );
+  const targetTodaySchedDate = pickScheduleDateForExecutive(execScheduleAll) || todayDate;
+  const scheduledTodaySaps = new Set<string>(
+    execScheduleAll
+      .filter((s) => s.date === targetTodaySchedDate)
+      .map((s) => normalizeSapCode(s.sapCode))
+      .filter(Boolean)
+  );
+
+  // Index confirmed completed visit dates by SAP across Sheets V2 visits + confirmed audits (3+ categories)
+  const confirmedCatsBySapDate = new Map<string, Set<string>>();
+  for (const a of persistedAudits) {
+    if (!isConfirmedCategoryAudit(a, unsyncedDrafts)) continue;
+    const sap = normalizeSapCode(a.sapCode);
+    if (!sap || !a.date) continue;
+    const key = `${sap}|${a.date}`;
+    const set = confirmedCatsBySapDate.get(key) || new Set<string>();
+    set.add(a.category);
+    confirmedCatsBySapDate.set(key, set);
+  }
+
+  const completedDatesBySap = new Map<string, Set<string>>();
+  const markCompletedDate = (sap: string, date: string) => {
+    if (!sap || !date) return;
+    const set = completedDatesBySap.get(sap) || new Set<string>();
+    set.add(date);
+    completedDatesBySap.set(sap, set);
+  };
+
+  for (const v of persistedVisits) {
+    const sap = normalizeSapCode(v.sapCode);
+    if (!sap || !v.date) continue;
+    const explicitDone = String(v.visitStatus || '').trim().toLowerCase() === 'completed';
+    const catCount = Math.max(
+      v.categoriesCompleted?.length || 0,
+      confirmedCatsBySapDate.get(`${sap}|${v.date}`)?.size || 0
+    );
+    if (explicitDone || catCount >= 3) {
+      markCompletedDate(sap, v.date);
+    }
+  }
+  for (const [key, catSet] of confirmedCatsBySapDate.entries()) {
+    if (catSet.size >= 3) {
+      const [sap, date] = key.split('|');
+      markCompletedDate(sap, date);
+    }
+  }
+  // Fallback Sheet 2 completed visits
+  for (const v of dataset.sheet2Visits || []) {
+    const sap = normalizeSapCode(v.sapCode);
+    if (sap && v.date && String(v.visitStatus || '').trim().toLowerCase() === 'completed') {
+      markCompletedDate(sap, v.date);
+    }
+  }
+
+  const counts: Record<PjpStopLifecycleStatus, number> = {
+    Planned: 0,
+    'In Progress': 0,
+    Completed: 0,
+    Delayed: 0,
+    Missed: 0,
+    'Non-Planned': 0
+  };
+
+  const byOutletId: Record<string, PjpStopLifecycleInfo> = {};
+
+  for (const outlet of outlets) {
+    const sap = normalizeSapCode(
+      outlet.code || (outlet.id.startsWith('out-sap-') ? outlet.id.replace('out-sap-', '') : '')
+    );
+
+    const confirmedCatsToday = new Set<string>();
+    CATEGORIES.forEach((cat) => {
+      const confirmed =
+        confirmedTodayAudits[`${outlet.id}_${cat}`] ||
+        (sap ? confirmedTodayAudits[`out-sap-${sap}_${cat}`] : undefined) ||
+        (sap ? confirmedTodayAudits[`${sap}_${cat}`] : undefined);
+      if (confirmed && isConfirmedCategoryAudit(confirmed, unsyncedDrafts)) {
+        confirmedCatsToday.add(cat);
+      }
+    });
+    if (sap) {
+      const fromHist = confirmedCatsBySapDate.get(`${sap}|${todayDate}`);
+      if (fromHist) fromHist.forEach((c) => confirmedCatsToday.add(c));
+    }
+
+    const hasPendingDraft = Object.values(unsyncedDrafts).some((d) => {
+      if (!d) return false;
+      if (d.date && d.date !== todayDate) return false;
+      const dSap = normalizeSapCode(d.sapCode);
+      return d.outletId === outlet.id || Boolean(sap && dSap && dSap === sap);
+    });
+
+    const isScheduledToday =
+      !outlet.isUnmapped &&
+      outlet.sequence !== 'Ad-Hoc' &&
+      (scheduledTodaySaps.size === 0 || (Boolean(sap) && scheduledTodaySaps.has(sap)));
+
+    const visitExplicitCompletedToday =
+      Boolean(sap) && (completedDatesBySap.get(sap)?.has(todayDate) || false);
+
+    const confirmedCount = confirmedCatsToday.size;
+    let status: PjpStopLifecycleStatus;
+    let completedDate: string | null = null;
+
+    if (!isScheduledToday) {
+      status = 'Non-Planned';
+      if (confirmedCount >= 3 || visitExplicitCompletedToday) {
+        completedDate = todayDate;
+      }
+    } else if (confirmedCount >= 3 || visitExplicitCompletedToday) {
+      status = 'Completed';
+      completedDate = todayDate;
+    } else if (confirmedCount > 0 || hasPendingDraft) {
+      status = 'In Progress';
+    } else {
+      status = 'Planned';
+    }
+
+    counts[status] += 1;
+    byOutletId[outlet.id] = {
+      outletId: outlet.id,
+      sapCode: sap,
+      status,
+      confirmedCategoriesCount: confirmedCount,
+      hasPendingDraft,
+      scheduledDate: isScheduledToday ? targetTodaySchedDate : null,
+      completedDate
+    };
+  }
+
+  // Evaluate prior days in the current reporting month/cycle for Delayed vs Missed
+  const currentMonthPrefix = todayDate.slice(0, 7);
+  const overdueStops: PjpScheduleOverdueStop[] = [];
+  const seenOverdueKeys = new Set<string>();
+
+  for (const row of execScheduleAll) {
+    if (!row.date || row.date >= todayDate) continue;
+    if (!row.date.startsWith(currentMonthPrefix)) continue;
+    const sap = normalizeSapCode(row.sapCode);
+    if (!sap) continue;
+    const dedupeKey = `${sap}|${row.date}`;
+    if (seenOverdueKeys.has(dedupeKey)) continue;
+    seenOverdueKeys.add(dedupeKey);
+
+    const doneDates = completedDatesBySap.get(sap);
+    if (doneDates?.has(row.date)) {
+      continue; // Completed on time
+    }
+
+    const laterDoneDate = doneDates
+      ? Array.from(doneDates)
+          .filter((d) => d > row.date)
+          .sort()[0] || null
+      : null;
+
+    const overdueStatus: 'Delayed' | 'Missed' = laterDoneDate ? 'Delayed' : 'Missed';
+    counts[overdueStatus] += 1;
+
+    const cm = cmBySap.get(sap);
+    overdueStops.push({
+      sapCode: sap,
+      outletName: cm?.custName || `Outlet ${sap}`,
+      scheduledDate: row.date,
+      status: overdueStatus,
+      completedDate: laterDoneDate
+    });
+  }
+
+  overdueStops.sort((a, b) => b.scheduledDate.localeCompare(a.scheduledDate));
+
+  return {
+    byOutletId,
+    counts,
+    overdueStops
+  };
 }
 
 /**
  * Builds live GeoIntel MapOutlet[] from:
  *  - Sheet 1: Executive_Assignments + Customer_Master (exact GPS coords) + PJP_Schedule (today's stops)
- *  - Local App State: in-progress/completed Outlets + CategoryAuditRecords
- *  - Optional Sheet 2: visits & category_audits (if accessible)
+ *  - Verified Sheets V2 Persistence: persistedVisits, persistedAudits, confirmedTodayAudits
+ *  - Optional Sheet 2 fallback: visits & category_audits (only when Sheets V2 has no record for that outlet)
+ * Never fabricates missing KPIs (returns null so UI displays 'N/A'); excludes unsynced drafts from confirmed status/KPIs.
  */
 export function buildGeoIntelMapOutlets(params: {
   executive: UserProfile | null;
   dataset: LivePjpDataset;
   appOutlets: Outlet[];
   audits: Record<string, CategoryAuditRecord>;
+  persistedVisits?: HydratedVisitSummary[];
+  persistedAudits?: HydratedCategoryAudit[];
+  confirmedTodayAudits?: Record<string, CategoryAuditRecord>;
+  unsyncedDrafts?: Record<string, UnsyncedAuditDraft>;
   useCustomAppRoute?: boolean;
+  todayDate?: string;
 }): MapOutlet[] {
-  const { executive, dataset, appOutlets, audits, useCustomAppRoute = false } = params;
-  const execName = executive?.name || 'Safwan Asif';
+  const {
+    executive,
+    dataset,
+    appOutlets,
+    audits,
+    persistedVisits = [],
+    persistedAudits = [],
+    confirmedTodayAudits = {},
+    unsyncedDrafts = {},
+    useCustomAppRoute = false,
+    todayDate = getDohaDateKey()
+  } = params;
+  const execName = executive?.name || '';
   const execRepId = executive?.repId;
 
   const cmBySap = new Map<string, SyncedCustomerMasterRecord>();
@@ -764,19 +1167,37 @@ export function buildGeoIntelMapOutlets(params: {
       });
   }
 
-  // Map local appOutlets by SAP code and ID for fast status/audit merge
+  // Map local appOutlets by SAP code
   const appBySap = new Map<string, Outlet>();
-  appOutlets.forEach((o, idx) => {
+  appOutlets.forEach((o) => {
     const sap = normalizeSapCode(o.code);
     if (sap) appBySap.set(sap, o);
-    // Also support sequence fallback when synced PJP outlets match schedule
     if (!sap && o.id.startsWith('out-sap-')) {
       appBySap.set(normalizeSapCode(o.id.replace('out-sap-', '')), o);
     }
-    void idx;
   });
 
-  // Map optional Sheet 2 records by SAP code
+  // Index verified Sheets V2 visits & confirmed category audits by SAP
+  const v2VisitsBySap = new Map<string, HydratedVisitSummary[]>();
+  persistedVisits.forEach((v) => {
+    const sap = normalizeSapCode(v.sapCode);
+    if (!sap) return;
+    const list = v2VisitsBySap.get(sap) || [];
+    list.push(v);
+    v2VisitsBySap.set(sap, list);
+  });
+
+  const v2AuditsBySap = new Map<string, HydratedCategoryAudit[]>();
+  persistedAudits.forEach((a) => {
+    if (!isConfirmedCategoryAudit(a, unsyncedDrafts)) return;
+    const sap = normalizeSapCode(a.sapCode);
+    if (!sap) return;
+    const list = v2AuditsBySap.get(sap) || [];
+    list.push(a);
+    v2AuditsBySap.set(sap, list);
+  });
+
+  // Map optional Sheet 2 fallback records by SAP code
   const s2VisitBySap = new Map<string, SyncedSheet2Visit>();
   (dataset.sheet2Visits || []).forEach((v) => {
     const sap = normalizeSapCode(v.sapCode);
@@ -811,7 +1232,6 @@ export function buildGeoIntelMapOutlets(params: {
     }
   };
 
-  // Scheduled stops first in visit order, then remaining assigned outlets
   Array.from(schedOrderBySap.entries())
     .sort((a, b) => a[1] - b[1])
     .forEach(([sap]) => pushSap(sap));
@@ -828,64 +1248,94 @@ export function buildGeoIntelMapOutlets(params: {
     const visitOrder = schedOrderBySap.get(sap) ?? null;
     const scheduledForToday =
       visitOrder !== null ||
-      (appOutlet !== undefined && appOutlet.sequence !== 'Ad-Hoc');
+      (appOutlet !== undefined && appOutlet.sequence !== 'Ad-Hoc' && !appOutlet.isUnmapped);
 
     const localAuditOutletId = appOutlet?.id || `out-sap-${sap}`;
-    const localCatAudits: Partial<Record<CategoryType, CategoryAuditRecord>> = {};
+
+    // Gather today's CONFIRMED category audits (excluding unsynced local drafts)
+    const confirmedTodayCats: Partial<Record<CategoryType, CategoryAuditRecord>> = {};
     CATEGORIES.forEach((cat) => {
-      const rec =
+      const fromConfirmedMap =
+        confirmedTodayAudits[`${localAuditOutletId}_${cat}`] ||
+        confirmedTodayAudits[`out-sap-${sap}_${cat}`] ||
+        confirmedTodayAudits[`${sap}_${cat}`];
+      const fromAuditsProp =
         audits[`${localAuditOutletId}_${cat}`] ||
         audits[`out-sap-${sap}_${cat}`] ||
         (cm?.sapCode ? audits[`${cm.sapCode}_${cat}`] : undefined);
-      if (rec) localCatAudits[cat] = rec;
+
+      const chosen = fromConfirmedMap || (fromAuditsProp && isConfirmedCategoryAudit(fromAuditsProp, unsyncedDrafts) ? fromAuditsProp : undefined);
+      if (chosen) {
+        confirmedTodayCats[cat] = chosen;
+      }
     });
+
+    // Confirmed historical Sheets V2 audits for this outlet
+    const v2List = v2AuditsBySap.get(sap) || [];
+    const v2Visits = v2VisitsBySap.get(sap) || [];
+    const v2ByCatLatest: Partial<Record<CategoryType, HydratedCategoryAudit>> = {};
+    const v2DatesSet = new Set<string>();
+
+    for (const rec of v2List) {
+      if (rec.date) v2DatesSet.add(rec.date);
+      if (rec.date === todayDate && !confirmedTodayCats[rec.category]) {
+        confirmedTodayCats[rec.category] = rec;
+      }
+      const prev = v2ByCatLatest[rec.category];
+      const prevKey = prev ? `${prev.date}|${prev.syncedAt || prev.timestamp || ''}` : '';
+      const nextKey = `${rec.date}|${rec.syncedAt || rec.timestamp || ''}`;
+      if (!prev || nextKey >= prevKey) {
+        v2ByCatLatest[rec.category] = rec;
+      }
+    }
 
     const s2AuditMap = s2AuditsBySap.get(sap) || {};
     const s2Visit = s2VisitBySap.get(sap);
 
-    const hasLocalAudits = Object.keys(localCatAudits).length > 0;
-    const hasS2Audits = Object.keys(s2AuditMap).length > 0;
-    const hasAuditHistory = hasLocalAudits || hasS2Audits;
+    const flourRec = confirmedTodayCats['Flour'] || v2ByCatLatest['Flour'];
+    const oilRec = confirmedTodayCats['Edible Oil'] || v2ByCatLatest['Edible Oil'];
+    const pastaRec = confirmedTodayCats['Pasta'] || v2ByCatLatest['Pasta'];
 
-    const flourRec = localCatAudits['Flour'];
-    const oilRec = localCatAudits['Edible Oil'];
-    const pastaRec = localCatAudits['Pasta'];
+    const s2Flour = !flourRec ? s2AuditMap['flour'] : undefined;
+    const s2Oil = !oilRec ? s2AuditMap['edible oil'] || s2AuditMap['oil'] : undefined;
+    const s2Pasta = !pastaRec ? s2AuditMap['pasta'] : undefined;
 
-    const s2Flour = s2AuditMap['flour'];
-    const s2Oil = s2AuditMap['edible oil'] || s2AuditMap['oil'];
-    const s2Pasta = s2AuditMap['pasta'];
+    const resolveCatSos = (
+      rec?: CategoryAuditRecord,
+      s2?: SyncedSheet2CategoryAudit
+    ): number | null => {
+      if (rec) {
+        const val = rec.shareOfShelfPct ?? rec.primarySharePct;
+        return val !== undefined && val !== null && Number.isFinite(val) ? Math.round(val) : null;
+      }
+      if (s2 && Number.isFinite(s2.shareOfShelfPct)) {
+        return Math.round(s2.shareOfShelfPct);
+      }
+      return null;
+    };
 
-    const flourSosPct = Math.round(
-      flourRec
-        ? flourRec.shareOfShelfPct ?? flourRec.primarySharePct ?? 0
-        : s2Flour?.shareOfShelfPct ?? 0
+    const flourSosPct = resolveCatSos(flourRec, s2Flour);
+    const edibleOilSosPct = resolveCatSos(oilRec, s2Oil);
+    const pastaSosPct = resolveCatSos(pastaRec, s2Pasta);
+
+    const sosValues = [flourSosPct, edibleOilSosPct, pastaSosPct].filter(
+      (v): v is number => v !== null
     );
-    const edibleOilSosPct = Math.round(
-      oilRec
-        ? oilRec.shareOfShelfPct ?? oilRec.primarySharePct ?? 0
-        : s2Oil?.shareOfShelfPct ?? 0
-    );
-    const pastaSosPct = Math.round(
-      pastaRec
-        ? pastaRec.shareOfShelfPct ?? pastaRec.primarySharePct ?? 0
-        : s2Pasta?.shareOfShelfPct ?? 0
-    );
-
-    const sosValues = [
-      flourRec || s2Flour ? flourSosPct : null,
-      oilRec || s2Oil ? edibleOilSosPct : null,
-      pastaRec || s2Pasta ? pastaSosPct : null
-    ].filter((v): v is number => v !== null);
+    const hasAuditHistory =
+      sosValues.length > 0 ||
+      v2List.length > 0 ||
+      Object.keys(confirmedTodayCats).length > 0 ||
+      Object.keys(s2AuditMap).length > 0;
 
     const avgSos =
-      sosValues.length > 0 ? sosValues.reduce((a, b) => a + b, 0) / sosValues.length : 0;
-    const sosScore = Number(Math.min(5, Math.max(0, (avgSos / 100) * 6.5)).toFixed(1));
+      sosValues.length > 0 ? sosValues.reduce((a, b) => a + b, 0) / sosValues.length : null;
+    const sosScore =
+      avgSos !== null ? Number(Math.min(5, Math.max(0, (avgSos / 100) * 6.5)).toFixed(1)) : null;
 
     const pgValues: number[] = [];
     [flourRec, oilRec, pastaRec].forEach((r) => {
-      if (r?.planogramCompliance?.hasPlanogram && Number.isFinite(r.planogramCompliance.overallScore)) {
-        pgValues.push(Math.round(r.planogramCompliance.overallScore));
-      }
+      const score = getConfirmedAuditPlanogramScore(r);
+      if (score !== null) pgValues.push(score);
     });
     [s2Flour, s2Oil, s2Pasta].forEach((r) => {
       if (r && Number.isFinite(r.planogramCompliancePct) && r.planogramCompliancePct > 0) {
@@ -895,62 +1345,90 @@ export function buildGeoIntelMapOutlets(params: {
     const planogramPercentage =
       pgValues.length > 0
         ? Math.round(pgValues.reduce((a, b) => a + b, 0) / pgValues.length)
-        : hasAuditHistory
-        ? 85
-        : 0;
+        : null;
 
+    const oosValues: number[] = [];
+    [flourRec, oilRec, pastaRec].forEach((r) => {
+      const oos = getConfirmedAuditOosCount(r);
+      if (oos !== null) oosValues.push(oos);
+    });
+    [s2Flour, s2Oil, s2Pasta].forEach((r) => {
+      if (r && Number.isFinite(r.oosSkuCount)) {
+        oosValues.push(r.oosSkuCount);
+      }
+    });
     const oosSkuCount =
-      estimateOosCountFromAudit(flourRec) +
-      estimateOosCountFromAudit(oilRec) +
-      estimateOosCountFromAudit(pastaRec) +
-      (hasLocalAudits
-        ? 0
-        : (s2Flour?.oosSkuCount || 0) + (s2Oil?.oosSkuCount || 0) + (s2Pasta?.oosSkuCount || 0));
+      oosValues.length > 0 ? oosValues.reduce((a, b) => a + b, 0) : null;
+
+    // Prior-date baseline for trend comparison (strictly null when no prior audited date exists)
+    const sortedAuditDates = Array.from(v2DatesSet).sort();
+    const priorDate = sortedAuditDates.length >= 2 ? sortedAuditDates[sortedAuditDates.length - 2] : '';
+    let previousSosScore: number | null = null;
+    let previousPlanogramPercentage: number | null = null;
+    if (priorDate) {
+      const priorAudits = v2List.filter((a) => a.date === priorDate);
+      const priorSosVals = priorAudits
+        .map((a) => a.shareOfShelfPct ?? a.primarySharePct)
+        .filter((v): v is number => v !== undefined && v !== null && Number.isFinite(v));
+      if (priorSosVals.length > 0) {
+        const priorAvg = priorSosVals.reduce((a, b) => a + b, 0) / priorSosVals.length;
+        previousSosScore = Number(Math.min(5, Math.max(0, (priorAvg / 100) * 6.5)).toFixed(1));
+      }
+      const priorPgVals = priorAudits
+        .map((a) => getConfirmedAuditPlanogramScore(a))
+        .filter((v): v is number => v !== null);
+      if (priorPgVals.length > 0) {
+        previousPlanogramPercentage = Math.round(
+          priorPgVals.reduce((a, b) => a + b, 0) / priorPgVals.length
+        );
+      }
+    }
 
     let healthStatus: OutletHealthStatus = 'healthy';
     if (hasAuditHistory) {
       if (
-        oosSkuCount >= 4 ||
-        (pgValues.length > 0 && planogramPercentage < 70) ||
+        (oosSkuCount !== null && oosSkuCount >= 4) ||
+        (planogramPercentage !== null && planogramPercentage < 70) ||
         sosValues.some((v) => v < 40)
       ) {
         healthStatus = 'critical';
       } else if (
-        oosSkuCount >= 1 ||
-        (pgValues.length > 0 && planogramPercentage < 82) ||
+        (oosSkuCount !== null && oosSkuCount >= 1) ||
+        (planogramPercentage !== null && planogramPercentage < 82) ||
         sosValues.some((v) => v <= 50)
       ) {
         healthStatus = 'attention';
       }
     }
 
-    const allCompletedLocally =
-      appOutlet?.status === 'Completed' ||
-      (flourRec !== undefined && oilRec !== undefined && pastaRec !== undefined);
-    const completedInS2 = s2Visit?.visitStatus === 'completed';
+    // Today's visit completion strictly requires TODAY's confirmed completion (never historical dates!)
+    const confirmedTodayCatCount = Object.keys(confirmedTodayCats).length;
+    const confirmedV2VisitTodayCompleted = v2Visits.some(
+      (v) =>
+        v.date === todayDate &&
+        (String(v.visitStatus || '').trim().toLowerCase() === 'completed' ||
+          (v.categoriesCompleted?.length || 0) >= 3)
+    );
+    const completedToday = confirmedTodayCatCount >= 3 || confirmedV2VisitTodayCompleted;
 
-    const visitStatus: VisitStatus =
-      allCompletedLocally || completedInS2
-        ? 'completed'
-        : scheduledForToday
-        ? 'planned'
-        : 'unscheduled';
+    const visitStatus: VisitStatus = completedToday
+      ? 'completed'
+      : scheduledForToday
+      ? 'planned'
+      : 'unscheduled';
 
-    const latestLocalTs = [flourRec?.timestamp, oilRec?.timestamp, pastaRec?.timestamp]
-      .filter((t): t is string => Boolean(t))
-      .sort()
-      .pop();
-    const latestDate =
-      (latestLocalTs && latestLocalTs.slice(0, 10).match(/^\d{4}-\d{2}-\d{2}$/)
-        ? latestLocalTs.slice(0, 10)
-        : latestLocalTs
-        ? getDohaDateKey()
-        : '') ||
-      s2Visit?.date ||
-      s2Flour?.date ||
-      s2Oil?.date ||
-      s2Pasta?.date ||
-      '';
+    const candidateDates = [
+      confirmedTodayCatCount > 0 ? todayDate : '',
+      ...v2List.map((a) => a.date),
+      ...v2Visits.map((v) => v.date),
+      s2Visit?.date || '',
+      s2Flour?.date || '',
+      s2Oil?.date || '',
+      s2Pasta?.date || ''
+    ]
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+      .sort();
+    const latestDate = candidateDates[candidateDates.length - 1] || '';
 
     const rawLat = cm?.latitude ?? appOutlet?.latitude;
     const rawLng = cm?.longitude ?? appOutlet?.longitude;
@@ -963,11 +1441,18 @@ export function buildGeoIntelMapOutlets(params: {
 
     const issues: string[] = [];
     if (hasAuditHistory) {
-      if (oosSkuCount > 0) issues.push(`${oosSkuCount} SKU${oosSkuCount > 1 ? 's' : ''} out of stock`);
-      if (flourRec && flourSosPct <= 50) issues.push(`Flour SOS at ${flourSosPct}% (target >50%)`);
-      if (oilRec && edibleOilSosPct <= 50)
+      if (oosSkuCount !== null && oosSkuCount > 0) {
+        issues.push(`${oosSkuCount} SKU${oosSkuCount > 1 ? 's' : ''} out of stock`);
+      }
+      if (flourSosPct !== null && flourSosPct <= 50) {
+        issues.push(`Flour SOS at ${flourSosPct}% (target >50%)`);
+      }
+      if (edibleOilSosPct !== null && edibleOilSosPct <= 50) {
         issues.push(`Edible Oil SOS at ${edibleOilSosPct}% (target >50%)`);
-      if (pastaRec && pastaSosPct <= 50) issues.push(`Pasta SOS at ${pastaSosPct}% (target >50%)`);
+      }
+      if (pastaSosPct !== null && pastaSosPct <= 50) {
+        issues.push(`Pasta SOS at ${pastaSosPct}% (target >50%)`);
+      }
     }
 
     mapOutlets.push({
@@ -984,12 +1469,12 @@ export function buildGeoIntelMapOutlets(params: {
       scheduledForToday,
       visitOrder,
       sosScore,
-      previousSosScore: sosScore,
+      previousSosScore,
       flourSosPct,
       edibleOilSosPct,
       pastaSosPct,
       planogramPercentage,
-      previousPlanogramPercentage: planogramPercentage,
+      previousPlanogramPercentage,
       oosSkuCount,
       lastVisitDate: latestDate,
       issues
@@ -1002,29 +1487,40 @@ export function buildGeoIntelMapOutlets(params: {
     if (sap && seenSaps.has(sap)) return;
     if (mapOutlets.some((m) => m.id === o.id)) return;
     const coords = resolveOutletCoordinates(o, idx + mapOutlets.length);
-    const allCompleted = o.status === 'Completed';
+
+    const confirmedCatAudits = CATEGORIES.map(
+      (cat) =>
+        confirmedTodayAudits[`${o.id}_${cat}`] ||
+        (audits[`${o.id}_${cat}`] && isConfirmedCategoryAudit(audits[`${o.id}_${cat}`], unsyncedDrafts)
+          ? audits[`${o.id}_${cat}`]
+          : undefined)
+    ).filter((r): r is CategoryAuditRecord => Boolean(r));
+
+    const allCompleted = confirmedCatAudits.length >= 3;
+    const hasAuditHistory = confirmedCatAudits.length > 0;
+
     mapOutlets.push({
       id: o.id,
       sapCode: o.code,
-      hasAuditHistory: allCompleted,
+      hasAuditHistory,
       name: o.name,
       area: o.branch || o.address || 'Doha',
       channel: 'Supermarket',
       latitude: coords.lat,
       longitude: coords.lng,
-      visitStatus: allCompleted ? 'completed' : 'planned',
+      visitStatus: allCompleted ? 'completed' : o.isUnmapped || o.sequence === 'Ad-Hoc' ? 'unscheduled' : 'planned',
       healthStatus: 'healthy',
-      scheduledForToday: true,
+      scheduledForToday: !o.isUnmapped && o.sequence !== 'Ad-Hoc',
       visitOrder: useCustomAppRoute ? idx + 1 : null,
-      sosScore: 0,
-      previousSosScore: 0,
-      flourSosPct: 0,
-      edibleOilSosPct: 0,
-      pastaSosPct: 0,
-      planogramPercentage: 0,
-      previousPlanogramPercentage: 0,
-      oosSkuCount: 0,
-      lastVisitDate: allCompleted ? getDohaDateKey() : '',
+      sosScore: null,
+      previousSosScore: null,
+      flourSosPct: null,
+      edibleOilSosPct: null,
+      pastaSosPct: null,
+      planogramPercentage: null,
+      previousPlanogramPercentage: null,
+      oosSkuCount: null,
+      lastVisitDate: hasAuditHistory ? todayDate : '',
       issues: []
     });
   });

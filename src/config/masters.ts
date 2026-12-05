@@ -11,7 +11,7 @@ export interface BrandOption {
 // ==========================================
 export const BRAND_MASTERS: Record<CategoryType, { own: string[]; competitor: string[] }> = {
   Flour: {
-    own: ['F1', 'F2', 'F3', 'SR PREM'],
+    own: ['F1', 'F2', 'F3', 'SR', 'PREM'],
     competitor: ['KFM', 'Other']
   },
   'Edible Oil': {
@@ -41,7 +41,6 @@ export const getAllBrands = (category: CategoryType): string[] => {
 // ==========================================
 // 2. SUB-CATEGORIES PER CATEGORY
 // ==========================================
-// TODO: Safwan to supply full verified sub-category master lists
 export const SUBCATEGORY_MASTERS: Record<CategoryType, string[]> = {
   Flour: [
     'All Purpose Flour',
@@ -49,7 +48,7 @@ export const SUBCATEGORY_MASTERS: Record<CategoryType, string[]> = {
     'Self Rising Flour',
     'Whole Wheat Flour',
     'Semolina / Suji',
-    'Other' // TODO: Safwan to supply
+    'Other'
   ],
   'Edible Oil': [
     'Pure Corn Oil',
@@ -57,7 +56,7 @@ export const SUBCATEGORY_MASTERS: Record<CategoryType, string[]> = {
     'Canola Oil',
     'Palm / Frying Oil',
     'Vegetable Ghee',
-    'Other' // TODO: Safwan to supply
+    'Other'
   ],
   Pasta: [
     'Spaghetti',
@@ -65,7 +64,7 @@ export const SUBCATEGORY_MASTERS: Record<CategoryType, string[]> = {
     'Penne Rigate',
     'Fusilli / Spirals',
     'Vermicelli',
-    'Other' // TODO: Safwan to supply
+    'Other'
   ]
 };
 
@@ -76,7 +75,6 @@ export const getSubCategories = (category: CategoryType): string[] => {
 // ==========================================
 // 3. PACK SIZES PER CATEGORY
 // ==========================================
-// TODO: Safwan to supply full verified pack sizes per category
 export const PACK_SIZE_MASTERS: Record<CategoryType, string[]> = {
   Flour: [
     '1 kg',
@@ -84,7 +82,7 @@ export const PACK_SIZE_MASTERS: Record<CategoryType, string[]> = {
     '5 kg',
     '10 kg',
     '25 kg',
-    'Other' // TODO: Safwan to supply
+    'Other'
   ],
   'Edible Oil': [
     '1.5 L',
@@ -92,7 +90,7 @@ export const PACK_SIZE_MASTERS: Record<CategoryType, string[]> = {
     '3 L',
     '5 L',
     '17 L Tin',
-    'Other' // TODO: Safwan to supply
+    'Other'
   ],
   Pasta: [
     '400 g',
@@ -100,7 +98,7 @@ export const PACK_SIZE_MASTERS: Record<CategoryType, string[]> = {
     '1 kg',
     '3 kg',
     '5 kg',
-    'Other' // TODO: Safwan to supply
+    'Other'
   ]
 };
 

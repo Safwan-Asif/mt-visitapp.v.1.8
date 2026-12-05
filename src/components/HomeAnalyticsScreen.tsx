@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useSearchParams } from 'react-router-dom';
 import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
@@ -84,9 +85,12 @@ export const HomeAnalyticsScreen: React.FC<HomeAnalyticsScreenProps> = (props) =
   const { isDark } = useTheme();
   const shouldReduceMotion = useReducedMotion();
   const analytics = useOverviewAnalytics({ ...props, isDark });
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [activeWorkspace, setActiveWorkspace] =
-    useState<OverviewWorkspaceId>('summary');
+  const [activeWorkspace, setActiveWorkspace] = useState<OverviewWorkspaceId>(() => {
+    const raw = searchParams.get('workspace');
+    return WORKSPACE_TABS.some((t) => t.id === raw) ? (raw as OverviewWorkspaceId) : 'summary';
+  });
   const [drilldown, setDrilldown] = useState<OverviewDrilldown>(null);
   const [isFilterSheetOpen, setIsFilterSheetOpen] = useState<boolean>(false);
   const [isPeriodPopoverOpen, setIsPeriodPopoverOpen] = useState<boolean>(false);
@@ -136,6 +140,15 @@ export const HomeAnalyticsScreen: React.FC<HomeAnalyticsScreenProps> = (props) =
     }
     setDrilldown(null);
     setActiveWorkspace(ws);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (ws === 'summary') next.delete('workspace');
+        else next.set('workspace', ws);
+        return next;
+      },
+      { replace: true }
+    );
     if (scrollContainerRef.current) {
       if (ws === 'summary') {
         requestAnimationFrame(() => {
@@ -171,7 +184,7 @@ export const HomeAnalyticsScreen: React.FC<HomeAnalyticsScreenProps> = (props) =
   };
 
   const { greeting, dateLabel } = getDohaGreetingAndDate();
-  const execName = props.executive?.name || 'Safwan Asif';
+  const execName = props.executive?.name || 'Field Executive';
   const execTerritory = props.executive?.territory || 'Qatar Modern Trade';
 
   const activeFilterCount =

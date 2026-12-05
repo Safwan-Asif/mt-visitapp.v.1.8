@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import {
   LayoutGrid,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import { useTheme } from '../ThemeContext';
+import { getRouteForAppTab } from '../routing/routeConfig';
 
 export type AppTab = 'home' | 'map' | 'pjp' | 'today' | 'more';
 
@@ -88,16 +90,14 @@ export const MobileBottomNav: React.FC<NavigationProps> = ({
               const isActive = activeTab === tab.id;
               const Icon = tab.icon;
               return (
-                <motion.button
+                <Link
                   key={tab.id}
-                  type="button"
+                  to={getRouteForAppTab(tab.id)}
                   onClick={() => onSelectTab(tab.id)}
-                  whileTap={shouldReduceMotion ? undefined : { scale: 0.92 }}
-                  transition={iconSpring}
                   aria-label={tab.label}
                   title={tab.label}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`relative min-h-[48px] px-[4px] py-[6px] flex flex-col items-center justify-center gap-[3px] rounded-[16px] transition-colors cursor-pointer ${
+                  className={`relative min-h-[48px] px-[4px] py-[6px] flex flex-col items-center justify-center gap-[3px] rounded-[16px] transition-[transform,color] active:scale-95 cursor-pointer ${
                     isActive
                       ? 'text-white'
                       : isDark
@@ -151,7 +151,7 @@ export const MobileBottomNav: React.FC<NavigationProps> = ({
                   >
                     {tab.label}
                   </span>
-                </motion.button>
+                </Link>
               );
             })}
           </div>
@@ -293,7 +293,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
                 MARVIZ AI
               </h1>
               <p className="text-[10px] font-medium truncate text-[var(--text-secondary)]">
-                Dev. by SF1
+                QFI Modern Trade
               </p>
             </div>
           )}
@@ -309,9 +309,9 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
             const Icon = item.icon;
 
             return (
-              <button
+              <Link
                 key={item.id}
-                type="button"
+                to={getRouteForAppTab(item.id)}
                 onClick={() => onSelectTab(item.id)}
                 aria-label={item.label}
                 aria-current={isActive ? 'page' : undefined}
@@ -414,7 +414,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
                     {item.label}
                   </span>
                 )}
-              </button>
+              </Link>
             );
           })}
         </nav>

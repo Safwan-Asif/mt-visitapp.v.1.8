@@ -46,6 +46,7 @@ export const SalesWorkspace: React.FC<{
         <div className="lg:col-span-5">
           <SignatureSalesGauge
             {...metrics.gauge}
+            hasData={metrics.hasSalesData}
             isDark={isDark}
             periodLabel={`${formatShortCalendarDate(fromDate)} – ${formatShortCalendarDate(
               toDate
@@ -61,10 +62,13 @@ export const SalesWorkspace: React.FC<{
                 <h3 className="text-sm font-bold text-[var(--text-primary)]">
                   Cumulative Sales vs Target Trajectory
                 </h3>
-                <ProvenanceInline label="· Simulated" tone="simulated" />
+                <ProvenanceInline
+                  label={metrics.hasSalesData ? 'ERP Live' : 'Pending ERP feed'}
+                  tone={metrics.hasSalesData ? 'live' : 'unavailable'}
+                />
               </div>
               <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                Drag or tap across points to inspect daily cumulative MTON and schedule variance
+                Daily cumulative MTON vs cycle target when ERP sales feed is connected
               </p>
             </div>
           </div>
@@ -87,7 +91,10 @@ export const SalesWorkspace: React.FC<{
             <h3 className="text-sm font-bold text-[var(--text-primary)]">
               Achievement by Sub-Category
             </h3>
-            <ProvenanceInline label="· Simulated" tone="simulated" />
+            <ProvenanceInline
+              label={metrics.hasSalesData ? 'ERP Live' : 'Pending ERP feed'}
+              tone={metrics.hasSalesData ? 'live' : 'unavailable'}
+            />
           </div>
           <span className="text-[11px] text-[var(--text-muted)]">
             Vertical tick = 100% target
@@ -109,21 +116,23 @@ export const SalesWorkspace: React.FC<{
                 className="flex-1 h-3.5 rounded-lg relative overflow-visible"
                 style={{ backgroundColor: palette.neutralTrack }}
               >
-                <div
-                  className="h-full rounded-lg transition-all duration-300"
-                  style={{
-                    width: `${row.widthPct}%`,
-                    backgroundColor: row.onPace ? palette.cyan : palette.amber
-                  }}
-                />
+                {row.hasData && (
+                  <div
+                    className="h-full rounded-lg transition-all duration-300"
+                    style={{
+                      width: `${row.widthPct}%`,
+                      backgroundColor: row.onPace ? palette.cyan : palette.amber
+                    }}
+                  />
+                )}
                 <div
                   className="absolute top-[-3px] w-0.5 h-5"
                   style={{ left: '83.3%', backgroundColor: palette.primaryInk }}
                   aria-hidden="true"
                 />
               </div>
-              <span className="w-11 text-right text-xs font-extrabold ov-tabular text-[var(--text-primary)]">
-                {row.pct}%
+              <span className="w-11 text-right text-xs font-extrabold ov-tabular text-[var(--text-muted)]">
+                {row.hasData ? `${row.pct}%` : 'N/A'}
               </span>
             </div>
           ))}
@@ -163,12 +172,17 @@ export const AccountsWorkspace: React.FC<{
           <div>
             <div className="flex items-baseline gap-2">
               <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                MTON Contribution Share
+                {metrics.hasSalesData
+                  ? 'MTON Contribution Share'
+                  : 'Territory Account Store Distribution'}
               </h3>
-              <ProvenanceInline label="· Simulated allocation" tone="simulated" />
+              <ProvenanceInline
+                label={metrics.hasSalesData ? 'ERP Live' : 'Assigned outlets'}
+                tone={metrics.hasSalesData ? 'live' : 'neutral'}
+              />
             </div>
             <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-              Hover or tap any chain segment to isolate territory volume share
+              Hover or tap any chain segment to inspect territory distribution
             </p>
           </div>
 
@@ -285,7 +299,11 @@ export const AccountsWorkspace: React.FC<{
                 fontWeight="800"
                 fill={isDark ? '#F5F7FA' : '#0B1D36'}
               >
-                {Math.round(activeSeg ? activeSeg.mton : metrics.totalMton)}
+                {metrics.hasSalesData
+                  ? Math.round(activeSeg ? activeSeg.mton : metrics.totalMton)
+                  : activeSeg
+                    ? activeSeg.outletCount ?? 0
+                    : analytics.scopedOutlets.length}
               </text>
               <text
                 x="60"
@@ -297,7 +315,9 @@ export const AccountsWorkspace: React.FC<{
               >
                 {activeSeg
                   ? `${activeSeg.sharePct}% share`
-                  : `${metrics.displayAccountGroups.length} chains · MTON`}
+                  : metrics.hasSalesData
+                    ? `${metrics.displayAccountGroups.length} chains · MTON`
+                    : `${metrics.displayAccountGroups.length} chains · stores`}
               </text>
             </svg>
           </div>
@@ -343,7 +363,9 @@ export const AccountsWorkspace: React.FC<{
                   </div>
 
                   <div className="text-[11px] font-medium text-[var(--text-secondary)] ov-tabular">
-                    {seg.mton} MTON sold
+                    {metrics.hasSalesData
+                      ? `${seg.mton} MTON sold`
+                      : `${seg.outletCount ?? 0} assigned stores`}
                   </div>
 
                   <div
@@ -446,20 +468,22 @@ export const AccountsWorkspace: React.FC<{
                           Metric Ton Sold
                         </span>
                         <span className="font-bold text-[var(--text-primary)]">
-                          {grp.mton} MTON
+                          {metrics.hasSalesData ? `${grp.mton} MTON` : 'N/A'}
                         </span>
                       </div>
                       <div
                         className="h-2 rounded-full overflow-hidden"
                         style={{ backgroundColor: palette.neutralTrack }}
                       >
-                        <div
-                          className="h-full rounded-full transition-all duration-300"
-                          style={{
-                            width: `${mtonPct.toFixed(1)}%`,
-                            background: 'linear-gradient(90deg, #0066FF 0%, #00C8FF 100%)'
-                          }}
-                        />
+                        {metrics.hasSalesData && (
+                          <div
+                            className="h-full rounded-full transition-all duration-300"
+                            style={{
+                              width: `${mtonPct.toFixed(1)}%`,
+                              background: 'linear-gradient(90deg, #0066FF 0%, #00C8FF 100%)'
+                            }}
+                          />
+                        )}
                       </div>
                     </div>
 
@@ -469,7 +493,7 @@ export const AccountsWorkspace: React.FC<{
                           SOS %
                         </span>
                         <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                          {grp.sosPct}%
+                          {grp.sosPct > 0 ? `${grp.sosPct}%` : 'N/A'}
                         </span>
                       </div>
                       <div
@@ -532,20 +556,22 @@ export const AccountsWorkspace: React.FC<{
                               <div className="flex items-center justify-between text-[10px] ov-tabular">
                                 <span className="text-[var(--text-muted)]">Metric Ton Sold</span>
                                 <span className="font-bold text-[var(--text-primary)]">
-                                  {child.filteredMton} MTON
+                                  {metrics.hasSalesData ? `${child.filteredMton} MTON` : 'N/A'}
                                 </span>
                               </div>
                               <div
                                 className="h-1.5 rounded-full overflow-hidden"
                                 style={{ backgroundColor: palette.neutralTrack }}
                               >
-                                <div
-                                  className="h-full rounded-full"
-                                  style={{
-                                    width: `${childMtonPct.toFixed(1)}%`,
-                                    background: 'linear-gradient(90deg, #0066FF 0%, #00C8FF 100%)'
-                                  }}
-                                />
+                                {metrics.hasSalesData && (
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${childMtonPct.toFixed(1)}%`,
+                                      background: 'linear-gradient(90deg, #0066FF 0%, #00C8FF 100%)'
+                                    }}
+                                  />
+                                )}
                               </div>
                             </div>
 
@@ -553,7 +579,7 @@ export const AccountsWorkspace: React.FC<{
                               <div className="flex items-center justify-between text-[10px] ov-tabular">
                                 <span className="text-[var(--text-muted)]">SOS %</span>
                                 <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                                  {child.filteredSos}%
+                                  {child.filteredSos > 0 ? `${child.filteredSos}%` : 'N/A'}
                                 </span>
                               </div>
                               <div
@@ -653,26 +679,35 @@ export const ShelfWorkspace: React.FC<{
                   <div className="text-[10px] text-[var(--text-muted)] ov-tabular">
                     {row.verifiedOutletsInCat > 0
                       ? `${row.verifiedOutletsInCat} audited`
-                      : 'Est. base'}
+                      : 'Pending'}
                   </div>
                 </div>
-                <div className="flex-1 h-5 rounded-md overflow-hidden flex">
+                {row.verifiedOutletsInCat > 0 ? (
+                  <div className="flex-1 h-5 rounded-md overflow-hidden flex">
+                    <div
+                      className="h-full flex items-center pl-2 transition-all duration-300"
+                      style={{
+                        width: `${Math.max(8, row.ownPct)}%`,
+                        backgroundColor: palette.cyan
+                      }}
+                    >
+                      <span className="text-[11px] font-bold text-white ov-tabular">
+                        {row.ownPct}%
+                      </span>
+                    </div>
+                    <div
+                      className="h-full flex-1 transition-all duration-300"
+                      style={{ backgroundColor: palette.competitorBar }}
+                    />
+                  </div>
+                ) : (
                   <div
-                    className="h-full flex items-center pl-2 transition-all duration-300"
-                    style={{
-                      width: `${Math.max(8, row.ownPct)}%`,
-                      backgroundColor: palette.cyan
-                    }}
+                    className="flex-1 h-5 rounded-md flex items-center px-2.5 text-[11px] font-semibold text-[var(--text-muted)]"
+                    style={{ backgroundColor: palette.neutralTrack }}
                   >
-                    <span className="text-[11px] font-bold text-white ov-tabular">
-                      {row.ownPct}%
-                    </span>
+                    N/A · No field audit yet
                   </div>
-                  <div
-                    className="h-full flex-1 transition-all duration-300"
-                    style={{ backgroundColor: palette.competitorBar }}
-                  />
-                </div>
+                )}
               </button>
             ))}
           </div>
@@ -688,12 +723,12 @@ export const ShelfWorkspace: React.FC<{
                 label={
                   metrics.sosTrendProvenance === 'historical_verified'
                     ? 'Sheet 2 Historical Observations'
-                    : 'Simulated baseline trend'
+                    : 'Pending historical observations'
                 }
                 tone={
                   metrics.sosTrendProvenance === 'historical_verified'
                     ? 'historical'
-                    : 'simulated'
+                    : 'unavailable'
                 }
               />
             </div>
@@ -1230,18 +1265,20 @@ export const ExecutionWorkspace: React.FC<{
                   className="flex-1 h-3 rounded-md overflow-hidden"
                   style={{ backgroundColor: palette.neutralTrack }}
                 >
-                  <div
-                    className="h-full rounded-md transition-all duration-300"
-                    style={{
-                      width: `${row.pct}%`,
-                      backgroundColor: row.pct >= 80 ? palette.cyan : palette.amber
-                    }}
-                  />
+                  {row.verifiedCount > 0 && (
+                    <div
+                      className="h-full rounded-md transition-all duration-300"
+                      style={{
+                        width: `${row.pct}%`,
+                        backgroundColor: row.pct >= 80 ? palette.cyan : palette.amber
+                      }}
+                    />
+                  )}
                 </div>
                 <span className="w-24 text-right text-xs font-bold ov-tabular text-[var(--text-primary)] shrink-0">
                   {row.verifiedCount > 0
                     ? `${row.pct}% (${row.presentCount}/${row.verifiedCount})`
-                    : `${row.pct}% est`}
+                    : 'N/A'}
                 </span>
               </button>
             );
@@ -1338,18 +1375,28 @@ export const ProductivityWorkspace: React.FC<{
             </h3>
             <ProvenanceInline
               label={
-                scheduleMeta.hasVerifiedSheet2Visits ? 'Sheet 2 Verified' : 'Simulated History'
+                scheduleMeta.hasVerifiedSheet2Visits
+                  ? 'Sheet 2 Verified'
+                  : metrics.pjpPlannedTotal > 0
+                  ? 'PJP Schedule'
+                  : 'Pending'
               }
-              tone={scheduleMeta.hasVerifiedSheet2Visits ? 'historical' : 'simulated'}
+              tone={
+                scheduleMeta.hasVerifiedSheet2Visits
+                  ? 'historical'
+                  : metrics.pjpPlannedTotal > 0
+                  ? 'neutral'
+                  : 'unavailable'
+              }
             />
           </div>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5 ov-tabular">
-            {executive?.name || 'Safwan Asif'} · {scheduleMetrics.workingDaysAll.length} working
+            {executive?.name || 'Field Executive'} · {scheduleMetrics.workingDaysAll.length} working
             days · {metrics.pjpCompletedTotal}/{metrics.pjpPlannedTotal || 0} stops in period
           </p>
         </div>
         <div className="font-heading text-4xl font-extrabold ov-tabular text-[#0066FF] dark:text-[#00C8FF]">
-          {metrics.pjpBase}%
+          {metrics.pjpPlannedTotal > 0 ? `${metrics.pjpBase}%` : 'N/A'}
         </div>
       </div>
 
@@ -1553,7 +1600,7 @@ export const WorkhoursWorkspace: React.FC<{
             <h3 className="text-sm font-bold text-[var(--text-primary)]">
               Field Activity Timeline
             </h3>
-            <ProvenanceInline label="· Simulated punch intervals" tone="simulated" />
+            <ProvenanceInline label="Timestamp logs pending" tone="unavailable" />
           </div>
           <Clock size={16} className="text-[#0066FF] dark:text-[#00C8FF]" />
         </div>
@@ -1561,25 +1608,25 @@ export const WorkhoursWorkspace: React.FC<{
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 ov-tabular">
           <div className="ov-glass-recessed rounded-2xl p-3">
             <div className="text-[10px] text-[var(--text-muted)]">First Activity</div>
-            <div className="font-heading text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
+            <div className="font-heading text-2xl font-extrabold text-[var(--text-muted)] mt-0.5">
               {scheduleMetrics.firstActivityLabel}
             </div>
           </div>
           <div className="ov-glass-recessed rounded-2xl p-3">
             <div className="text-[10px] text-[var(--text-muted)]">Last Activity</div>
-            <div className="font-heading text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
+            <div className="font-heading text-2xl font-extrabold text-[var(--text-muted)] mt-0.5">
               {scheduleMetrics.lastActivityLabel}
             </div>
           </div>
           <div className="ov-glass-recessed rounded-2xl p-3">
             <div className="text-[10px] text-[var(--text-muted)]">Recorded Span</div>
-            <div className="font-heading text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
+            <div className="font-heading text-2xl font-extrabold text-[var(--text-muted)] mt-0.5">
               {scheduleMetrics.recordedSpanLabel}
             </div>
           </div>
           <div className="ov-glass-recessed rounded-2xl p-3">
             <div className="text-[10px] text-[var(--text-muted)]">Audit Duration</div>
-            <div className="font-heading text-2xl font-extrabold text-[var(--text-primary)] mt-0.5">
+            <div className="font-heading text-2xl font-extrabold text-[var(--text-muted)] mt-0.5">
               {scheduleMetrics.auditDurationLabel}
             </div>
           </div>
@@ -1588,86 +1635,73 @@ export const WorkhoursWorkspace: React.FC<{
 
       {/* 5-Day Field Activity Gantt + Start-Time Consistency */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="ov-glass rounded-[24px] p-5 space-y-3">
+        <div className="ov-glass rounded-[24px] p-5 space-y-3 flex flex-col justify-between">
           <div>
             <h4 className="text-sm font-bold text-[var(--text-primary)]">
-              5-Day Store Activity Windows
+              Store Activity Windows
             </h4>
             <p className="text-[11px] text-[var(--text-muted)]">
-              Intervals between store blocks represent unobserved time (no continuous GPS tracking)
+              Check-in and check-out store duration blocks appear here when punch telemetry is enabled
             </p>
           </div>
 
-          <div className="overflow-x-auto pb-1">
-            <div className="min-w-[320px]">
-              <div className="relative h-4 ml-12 mb-1">
-                {[8, 10, 12, 14, 16, 18].map((h) => (
-                  <span
-                    key={h}
-                    className="absolute top-0 text-[10px] ov-tabular text-[var(--text-muted)] -translate-x-1/2"
-                    style={{ left: `${((h - 7) / 11) * 100}%` }}
-                  >
-                    {h}:00
-                  </span>
-                ))}
+          {scheduleMetrics.ganttDays.length === 0 ? (
+            <div className="ov-glass-recessed rounded-2xl p-6 text-center space-y-1 my-auto">
+              <div className="text-xs font-bold text-[var(--text-primary)]">
+                No Visit Timestamp Logs Recorded
               </div>
-
-              <div className="space-y-2.5">
-                {scheduleMetrics.ganttDays.map((row) => (
-                  <div key={row.day} className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDay(row.day)}
-                      className={`w-10 text-left text-[11px] ov-tabular shrink-0 cursor-pointer ${
-                        row.isSelected
-                          ? 'font-extrabold text-[#0066FF] dark:text-[#00C8FF]'
-                          : 'font-medium text-[var(--text-secondary)]'
-                      }`}
-                    >
-                      {row.label}
-                    </button>
-                    <div
-                      className="flex-1 relative h-7 rounded-lg ov-glass-recessed cursor-pointer"
-                      onClick={() => setSelectedDay(row.day)}
-                    >
-                      <div
-                        className="absolute top-[13px] h-0.5 rounded-full"
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Audit durations are currently unavailable from the field sync payload.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {scheduleMetrics.ganttDays.map((row) => (
+                <div key={row.day} className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDay(row.day)}
+                    className={`w-10 text-left text-[11px] ov-tabular shrink-0 cursor-pointer ${
+                      row.isSelected
+                        ? 'font-extrabold text-[#0066FF] dark:text-[#00C8FF]'
+                        : 'font-medium text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {row.label}
+                  </button>
+                  <div
+                    className="flex-1 relative h-7 rounded-lg ov-glass-recessed cursor-pointer"
+                    onClick={() => setSelectedDay(row.day)}
+                  >
+                    {row.blocks.map((block, bIdx) => (
+                      <button
+                        key={bIdx}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedDay(row.day);
+                          setSelectedBlock({
+                            dayLabel: row.label,
+                            outletHint: block.outletHint,
+                            startLabel: block.startLabel,
+                            endLabel: block.endLabel,
+                            durationMins: block.durationMins
+                          });
+                        }}
+                        title={block.title}
+                        className="absolute top-1.5 h-4 rounded cursor-pointer hover:brightness-110"
                         style={{
-                          left: `${row.spanLeftPct.toFixed(2)}%`,
-                          width: `${row.spanWidthPct.toFixed(2)}%`,
-                          backgroundColor: palette.competitorBar
+                          left: `${block.leftPct.toFixed(2)}%`,
+                          width: `${block.widthPct.toFixed(2)}%`,
+                          backgroundColor: palette.cyan
                         }}
                       />
-                      {row.blocks.map((block, bIdx) => (
-                        <button
-                          key={bIdx}
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedDay(row.day);
-                            setSelectedBlock({
-                              dayLabel: row.label,
-                              outletHint: block.outletHint,
-                              startLabel: block.startLabel,
-                              endLabel: block.endLabel,
-                              durationMins: block.durationMins
-                            });
-                          }}
-                          title={block.title}
-                          className="absolute top-1.5 h-4 rounded cursor-pointer hover:brightness-110"
-                          style={{
-                            left: `${block.leftPct.toFixed(2)}%`,
-                            width: `${block.widthPct.toFixed(2)}%`,
-                            backgroundColor: palette.cyan
-                          }}
-                        />
-                      ))}
-                    </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                </div>
+              ))}
             </div>
-          </div>
+          )}
 
           {selectedBlock && (
             <div className="ov-glass-recessed rounded-2xl p-3 flex items-center justify-between text-xs ov-tabular animate-fade-in">
@@ -1676,7 +1710,7 @@ export const WorkhoursWorkspace: React.FC<{
                   {selectedBlock.dayLabel} · {selectedBlock.outletHint}
                 </div>
                 <div className="text-[11px] text-[var(--text-secondary)]">
-                  {selectedBlock.startLabel} – {selectedBlock.endLabel} ({selectedBlock.durationMins} mins · Simulated)
+                  {selectedBlock.startLabel} – {selectedBlock.endLabel} ({selectedBlock.durationMins} mins)
                 </div>
               </div>
               <button
@@ -1697,49 +1731,42 @@ export const WorkhoursWorkspace: React.FC<{
               <h4 className="text-sm font-bold text-[var(--text-primary)]">
                 First-Activity Consistency
               </h4>
-              <ProvenanceInline label="· Simulated" tone="simulated" />
+              <ProvenanceInline label="Pending" tone="unavailable" />
             </div>
             <p className="text-[11px] text-[var(--text-muted)]">
-              Shaded zone indicates usual 7:30 – 8:30 AM first store audit window
+              First store check-in time distribution across active field days
             </p>
           </div>
 
-          <div>
-            <div className="relative h-14 rounded-2xl ov-glass-recessed overflow-hidden">
-              <div
-                aria-hidden="true"
-                className="absolute top-0 bottom-0 rounded-xl"
-                style={{
-                  left: '16.7%',
-                  width: '33.3%',
-                  backgroundColor: palette.cyanSoftBg
-                }}
-              />
-              {scheduleMetrics.startTimeDots.map((dot) => (
-                <button
-                  key={dot.day}
-                  type="button"
-                  onClick={() => setSelectedDay(dot.day)}
-                  title={`${dot.day} ${scheduleMeta.monthShort} · ${dot.timeStr}`}
-                  className="absolute w-3 h-3 rounded-full cursor-pointer transition-transform hover:scale-125"
-                  style={{
-                    left: `calc(${dot.leftPct.toFixed(2)}% - 6px)`,
-                    top: `${dot.topPx}px`,
-                    backgroundColor: dot.isLate ? palette.amber : palette.cyan,
-                    border: dot.isSelected
-                      ? `2px solid ${palette.primaryInk}`
-                      : `2px solid ${isDark ? '#020D1F' : '#FFFFFF'}`
-                  }}
-                />
-              ))}
+          {scheduleMetrics.startTimeDots.length === 0 ? (
+            <div className="ov-glass-recessed rounded-2xl p-6 text-center space-y-1">
+              <div className="text-xs font-bold text-[var(--text-primary)]">
+                No Check-In Times Logged
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Start-time consistency plots require recorded visit check-in timestamps.
+              </p>
             </div>
-            <div className="relative h-4 mt-1.5 text-[10px] ov-tabular text-[var(--text-muted)]">
-              <span className="absolute left-0">7:00</span>
-              <span className="absolute left-[33.3%] -translate-x-1/2">8:00</span>
-              <span className="absolute left-[66.6%] -translate-x-1/2">9:00</span>
-              <span className="absolute right-0">10:00</span>
+          ) : (
+            <div>
+              <div className="relative h-14 rounded-2xl ov-glass-recessed overflow-hidden">
+                {scheduleMetrics.startTimeDots.map((dot) => (
+                  <button
+                    key={dot.day}
+                    type="button"
+                    onClick={() => setSelectedDay(dot.day)}
+                    title={`${dot.day} ${scheduleMeta.monthShort} · ${dot.timeStr}`}
+                    className="absolute w-3 h-3 rounded-full cursor-pointer transition-transform hover:scale-125"
+                    style={{
+                      left: `calc(${dot.leftPct.toFixed(2)}% - 6px)`,
+                      top: `${dot.topPx}px`,
+                      backgroundColor: dot.isLate ? palette.amber : palette.cyan
+                    }}
+                  />
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           <p className="text-[11px] text-[var(--text-muted)]">
             Selected day: <strong className="text-[var(--text-primary)]">{getWeekdayShort(scheduleMeta.year, scheduleMeta.month, scheduleMetrics.activeCalDay)} {scheduleMetrics.activeCalDay} {scheduleMeta.monthShort}</strong> · {scheduleMetrics.daySummaryText}

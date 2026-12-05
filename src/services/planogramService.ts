@@ -48,12 +48,14 @@ function normalizePlanogramRecord(raw: any): PlanogramRecord | null {
 
   const rawBays = raw.bays_json ?? raw.bays;
   const rawBrandTotals = raw.brand_totals_json ?? raw.brandTotals ?? raw.brandSummary;
+  const rawSkuRequirements = raw.sku_requirements_json ?? raw.skuRequirements;
 
   const parsedBays = safeParseJson<PlanogramBay[]>(rawBays, []);
   const parsedBrandTotals = safeParseJson<Record<string, number>>(rawBrandTotals, {});
+  const parsedSkuRequirements = safeParseJson<any[]>(rawSkuRequirements, []);
 
-  const sapVal = raw.sap_code ?? raw.sap ?? '';
-  const custVal = raw.cust_name ?? raw.custName ?? '';
+  const sapVal = raw.sap_code ?? raw.sap ?? raw.outlet_id ?? '';
+  const custVal = raw.cust_name ?? raw.custName ?? raw.outlet_name ?? '';
   const idVal = raw.planogram_id ?? raw.id ?? `${sapVal || 'plan'}-${raw.category || 'cat'}-v${raw.version || 1}`;
 
   return {
@@ -61,8 +63,13 @@ function normalizePlanogramRecord(raw: any): PlanogramRecord | null {
     sap_code: sanitizeExternalText(sapVal, 60),
     cust_name: sanitizeExternalText(custVal, 200),
     category: normalizePlanogramCategory(raw.category),
-    version: Number(raw.version) || 1,
+    version: Number(String(raw.version || 1).replace(/^v/i, '')) || 1,
     status: sanitizeExternalText(raw.status || 'active', 30).toLowerCase(),
+    effective_from: raw.effective_from || raw.effectiveFrom ? String(raw.effective_from || raw.effectiveFrom) : undefined,
+    effective_to: raw.effective_to || raw.effectiveTo ? String(raw.effective_to || raw.effectiveTo) : undefined,
+    approved_by: raw.approved_by || raw.approvedBy ? sanitizeExternalText(raw.approved_by || raw.approvedBy, 120) : undefined,
+    approved_at: raw.approved_at || raw.approvedAt ? String(raw.approved_at || raw.approvedAt) : undefined,
+    change_request_id: raw.change_request_id || raw.changeRequestId ? sanitizeExternalText(raw.change_request_id || raw.changeRequestId, 80) : undefined,
     superseded_at: raw.superseded_at ? String(raw.superseded_at) : undefined,
     created_by: raw.created_by || raw.createdBy ? sanitizeExternalText(raw.created_by || raw.createdBy, 120) : undefined,
     created_at: raw.created_at || raw.createdAt ? String(raw.created_at || raw.createdAt) : undefined,
@@ -70,6 +77,7 @@ function normalizePlanogramRecord(raw: any): PlanogramRecord | null {
     updated_at: raw.updated_at || raw.updatedAt ? String(raw.updated_at || raw.updatedAt) : undefined,
     bays_json: Array.isArray(parsedBays) ? parsedBays : [],
     brand_totals_json: parsedBrandTotals && typeof parsedBrandTotals === 'object' ? parsedBrandTotals : {},
+    sku_requirements_json: Array.isArray(parsedSkuRequirements) ? parsedSkuRequirements : [],
     total_faces: Number(raw.total_faces ?? raw.totalFaces) || 0,
     rows_found: Number(raw.rows_found ?? raw.rowCount ?? raw.rowsFound) || 0,
     image_original_url:
@@ -102,57 +110,204 @@ function hydratePlanogramsFromLocalStorage(): PlanogramRecord[] {
   return [];
 }
 
+let inFlightPlanogramsPromise: Promise<PlanogramRecord[]> | null = null;
+
 /**
  * Fetches active planograms via /api/planograms proxy and retains the highest active version
- * per sap_code + category. Pass forceRefresh = true on outlet open to check for mid-day updates.
+ * per sap_code + category. Uses 5-minute TTL cache and coalesces concurrent in-flight requests.
  */
 export async function fetchActivePlanograms(forceRefresh: boolean = false): Promise<PlanogramRecord[]> {
   if (!forceRefresh && memoryPlanogramsCache.length > 0 && Date.now() - memoryCacheFetchedAt < 5 * 60 * 1000) {
     return memoryPlanogramsCache;
   }
 
-  try {
-    const url = forceRefresh ? '/api/planograms?force=1' : '/api/planograms';
-    const res = await apiFetch(url);
-    if (res.ok) {
-      const json = await res.json();
-      const rawList: any[] = Array.isArray(json?.planograms) ? json.planograms : [];
-      const activeOnly: PlanogramRecord[] = rawList
-        .map((item: any) => normalizePlanogramRecord(item))
-        .filter((p: PlanogramRecord | null): p is PlanogramRecord => Boolean(p && p.status === 'active'));
-
-      // Keep highest version if duplicate active rows exist for same outlet + category
-      const dedupMap = new Map<string, PlanogramRecord>();
-      activeOnly.forEach((p: PlanogramRecord) => {
-        const key = `${(p.sap_code || p.cust_name).toLowerCase()}|${p.category}`;
-        const prev = dedupMap.get(key);
-        if (!prev || p.version >= prev.version) {
-          dedupMap.set(key, p);
-        }
-      });
-
-      const normalizedList = Array.from(dedupMap.values());
-      if (normalizedList.length > 0 || rawList.length === 0) {
-        memoryPlanogramsCache = normalizedList;
-        memoryCacheFetchedAt = Date.now();
-        try {
-          localStorage.setItem(
-            PLANOGRAM_CACHE_STORAGE_KEY,
-            JSON.stringify({ planograms: normalizedList, fetchedAt: memoryCacheFetchedAt })
-          );
-        } catch {
-          // Ignore storage quota warnings
-        }
-      }
-      return memoryPlanogramsCache;
-    }
-  } catch (err) {
-    console.warn('[PlanogramService] Live planogram refresh failed, using cache:', err);
+  if (inFlightPlanogramsPromise) {
+    return inFlightPlanogramsPromise;
   }
 
-  return memoryPlanogramsCache.length > 0
-    ? memoryPlanogramsCache
-    : hydratePlanogramsFromLocalStorage();
+  const run = (async () => {
+    try {
+      const url = forceRefresh ? '/api/planograms?force=1' : '/api/planograms';
+      const res = await apiFetch(url);
+      if (res.ok) {
+        const json = await res.json();
+        const rawList: any[] = Array.isArray(json?.planograms) ? json.planograms : [];
+        const activeOnly: PlanogramRecord[] = rawList
+          .map((item: any) => normalizePlanogramRecord(item))
+          .filter((p: PlanogramRecord | null): p is PlanogramRecord => Boolean(p && p.status === 'active'));
+
+        // Keep highest version if duplicate active rows exist for same outlet + category
+        const dedupMap = new Map<string, PlanogramRecord>();
+        activeOnly.forEach((p: PlanogramRecord) => {
+          const key = `${(p.sap_code || p.cust_name).toLowerCase()}|${p.category}`;
+          const prev = dedupMap.get(key);
+          if (!prev || p.version >= prev.version) {
+            dedupMap.set(key, p);
+          }
+        });
+
+        const normalizedList = Array.from(dedupMap.values());
+        if (normalizedList.length > 0 || rawList.length === 0) {
+          memoryPlanogramsCache = normalizedList;
+          memoryCacheFetchedAt = Date.now();
+          try {
+            localStorage.setItem(
+              PLANOGRAM_CACHE_STORAGE_KEY,
+              JSON.stringify({ planograms: normalizedList, fetchedAt: memoryCacheFetchedAt })
+            );
+          } catch {
+            // Ignore storage quota warnings
+          }
+        }
+        return memoryPlanogramsCache;
+      }
+    } catch (err) {
+      console.warn('[PlanogramService] Live planogram refresh failed, using cache:', err);
+    }
+
+    return memoryPlanogramsCache.length > 0
+      ? memoryPlanogramsCache
+      : hydratePlanogramsFromLocalStorage();
+  })();
+
+  inFlightPlanogramsPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightPlanogramsPromise === run) {
+      inFlightPlanogramsPromise = null;
+    }
+  }
+}
+
+/**
+ * Fetches full planogram version history (supervisors see all 5 lifecycle states;
+ * executives see Active + Superseded historical versions).
+ */
+export async function fetchAllPlanograms(forceRefresh: boolean = false): Promise<{
+  ok: boolean;
+  planograms: PlanogramRecord[];
+  error?: string;
+}> {
+  try {
+    const qs = forceRefresh ? '?includeHistory=1&force=1' : '?includeHistory=1';
+    const res = await apiFetch(`/api/planograms${qs}`);
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json || json.ok !== true || !Array.isArray(json.planograms)) {
+      return {
+        ok: false,
+        planograms: getCachedActivePlanograms(),
+        error: (json && typeof json.error === 'string' && json.error) || `HTTP ${res.status}`
+      };
+    }
+    const normalized = json.planograms
+      .map((item: any) => normalizePlanogramRecord(item))
+      .filter((p: PlanogramRecord | null): p is PlanogramRecord => Boolean(p))
+      .sort((a: PlanogramRecord, b: PlanogramRecord) => {
+        const sapCmp = a.sap_code.localeCompare(b.sap_code);
+        if (sapCmp !== 0) return sapCmp;
+        const catCmp = a.category.localeCompare(b.category);
+        if (catCmp !== 0) return catCmp;
+        return b.version - a.version;
+      });
+    return { ok: true, planograms: normalized };
+  } catch (err: any) {
+    return {
+      ok: false,
+      planograms: getCachedActivePlanograms(),
+      error: err?.message || 'Unable to fetch planogram history.'
+    };
+  }
+}
+
+export interface CreatePlanogramInput {
+  sap_code: string;
+  cust_name: string;
+  category: CategoryType;
+  target_sos?: number | null;
+  bays_json: PlanogramBay[];
+  brand_totals_json: Record<string, number>;
+  sku_requirements_json?: Array<{
+    skuCode: string;
+    skuName?: string;
+    brand?: string;
+    targetFacings: number;
+    row?: number | null;
+    mandatory?: boolean;
+  }>;
+  total_faces: number;
+  rows_found: number;
+  effective_from?: string;
+  effective_to?: string;
+  change_request_id?: string;
+  notes?: string;
+  image_annotated_url?: string;
+}
+
+export async function createPlanogramVersion(input: CreatePlanogramInput): Promise<{
+  ok: boolean;
+  planogram?: PlanogramRecord;
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch('/api/planograms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input)
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json || json.ok !== true || !json.planogram) {
+      return {
+        ok: false,
+        error: (json && typeof json.error === 'string' && json.error) || `HTTP ${res.status}`
+      };
+    }
+    const normalized = normalizePlanogramRecord(json.planogram);
+    return { ok: true, planogram: normalized || undefined };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to create planogram version.' };
+  }
+}
+
+export async function transitionPlanogramStatus(
+  planogramId: string,
+  payload: {
+    currentStatus?: string;
+    nextStatus: 'Approved' | 'Scheduled' | 'Active' | 'Superseded';
+    effectiveFrom?: string;
+    effectiveTo?: string;
+    notes?: string;
+  }
+): Promise<{
+  ok: boolean;
+  planogram?: PlanogramRecord;
+  supersededIds?: string[];
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch(`/api/planograms/${encodeURIComponent(planogramId)}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json || json.ok !== true || !json.planogram) {
+      return {
+        ok: false,
+        error: (json && typeof json.error === 'string' && json.error) || `HTTP ${res.status}`
+      };
+    }
+    // Clear active cache when activating or superseding
+    memoryCacheFetchedAt = 0;
+    const normalized = normalizePlanogramRecord(json.planogram);
+    return {
+      ok: true,
+      planogram: normalized || undefined,
+      supersededIds: Array.isArray(json.supersededIds) ? json.supersededIds : []
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to update planogram lifecycle status.' };
+  }
 }
 
 export function getCachedActivePlanograms(): PlanogramRecord[] {

@@ -4,6 +4,7 @@ import { Outlet, PlanogramRecord } from '../types';
 import { useTheme } from '../ThemeContext';
 import { UNMAPPED_MASTER_OUTLETS, MasterOutletOption } from '../constants';
 import { normalizeSapCode } from '../services/planogramService';
+import { isSupervisorRole } from '../types';
 
 interface AddOutletModalProps {
   isOpen: boolean;
@@ -12,6 +13,7 @@ interface AddOutletModalProps {
   currentCount: number;
   existingOutlets?: Outlet[];
   executiveName?: string;
+  executiveRole?: string;
   liveMasterOutlets?: MasterOutletOption[];
   planograms?: PlanogramRecord[];
 }
@@ -22,7 +24,8 @@ export const AddOutletModal: React.FC<AddOutletModalProps> = ({
   onAdd,
   currentCount,
   existingOutlets = [],
-  executiveName = 'Safwan Asif',
+  executiveName = '',
+  executiveRole = '',
   liveMasterOutlets,
   planograms = []
 }) => {
@@ -43,7 +46,7 @@ export const AddOutletModal: React.FC<AddOutletModalProps> = ({
   }, [planograms]);
 
   const cleanExec = (executiveName || '').trim().toLowerCase();
-  const isSupervisor = cleanExec.includes('safwan');
+  const isSupervisor = isSupervisorRole(executiveRole);
   const sourceOutlets =
     liveMasterOutlets && liveMasterOutlets.length > 0 ? liveMasterOutlets : UNMAPPED_MASTER_OUTLETS;
 

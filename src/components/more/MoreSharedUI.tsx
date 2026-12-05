@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { toAlternativeDriveImageUrl, toDirectDriveImageUrl } from '../../services/googleSheetsService';
+import { extractGoogleDriveFileId } from '../../utils/driveImage';
 
 export interface MoreSubViewHeaderProps {
   eyebrow?: string;
@@ -58,16 +59,53 @@ export const ResilientDriveImage: React.FC<{
 }> = ({ src, alt, className = '', loading = 'lazy', fallbackNode }) => {
   const [attempt, setAttempt] = useState<number>(0);
 
-  const primary = toDirectDriveImageUrl(src);
-  const secondary = toAlternativeDriveImageUrl(src);
-  const candidates = [primary, secondary !== primary ? secondary : '', src].filter(Boolean);
+  useEffect(() => {
+    setAttempt(0);
+  }, [src]);
+
+  const candidates = useMemo(() => {
+    const trimmed = String(src || '').trim();
+    if (!trimmed) return [];
+    const list: string[] = [];
+    const pushUnique = (u: string) => {
+      if (u && !list.includes(u)) list.push(u);
+    };
+
+    if (trimmed.startsWith('/api/drive/image?')) {
+      pushUnique(trimmed);
+      try {
+        const parsed = new URL(trimmed, 'https://placeholder.local');
+        const id = parsed.searchParams.get('id') || '';
+        if (id) {
+          pushUnique(toDirectDriveImageUrl(id));
+          pushUnique(toAlternativeDriveImageUrl(id));
+        }
+      } catch {
+        // ignore URL parse error
+      }
+      return list;
+    }
+
+    const driveId = extractGoogleDriveFileId(trimmed);
+    if (driveId) {
+      pushUnique(`/api/drive/image?id=${encodeURIComponent(driveId)}`);
+      pushUnique(toDirectDriveImageUrl(driveId));
+      pushUnique(toAlternativeDriveImageUrl(driveId));
+    } else {
+      pushUnique(toDirectDriveImageUrl(trimmed));
+      pushUnique(toAlternativeDriveImageUrl(trimmed));
+      pushUnique(trimmed);
+    }
+    return list;
+  }, [src]);
+
   const activeSrc = candidates[attempt] || '';
 
   if (!activeSrc) {
     return (
       <>
         {fallbackNode || (
-          <div className="w-full h-full flex items-center justify-center bg-[#061C35]/40 text-[10px] text-[var(--text-muted)]">
+          <div className="w-full h-full flex items-center justify-center bg-[#EBF1FA]/75 dark:bg-[#061C35]/40 text-[10px] text-[var(--text-muted)]">
             No preview
           </div>
         )}

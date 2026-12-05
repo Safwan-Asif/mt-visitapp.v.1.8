@@ -147,30 +147,6 @@ export interface Sheet2SosObservation {
   provenance: DataProvenance;
 }
 
-function stableHash(input: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return Math.abs(h);
-}
-
-const ACCOUNT_WEIGHT: Record<string, number> = {
-  Lulu: 1.45,
-  'Al Meera': 1.25,
-  C4: 1.35,
-  Carrefour: 1.35,
-  FFC: 1.15,
-  Family: 1.1,
-  Monoprix: 1.05,
-  Safari: 1.12,
-  Grand: 1.08,
-  Rawabi: 1.0,
-  Saudia: 0.96,
-  MEGAMART: 1.02
-};
-
 export function normalizeAccountLabel(raw?: string, outletName?: string): string {
   const candidate = (raw || '').trim();
   if (candidate) {
@@ -364,28 +340,13 @@ export function buildExecutivePjpScheduleMeta(
         if (s2Match && s2Match.visitStatus.toLowerCase() === 'missed') {
           return { ...st, verifiedStatus: 'missed' };
         }
-        return { ...st, verifiedStatus: hasVerifiedSheet2Visits ? 'missed' : 'simulated' };
+        return { ...st, verifiedStatus: hasVerifiedSheet2Visits ? 'missed' : 'planned' };
       });
 
-      if (hasVerifiedSheet2Visits || verifiedCount > 0) {
-        entry.verifiedCompletedCount = verifiedCount;
-        entry.completedCount = verifiedCount;
-        entry.simulatedCompletedCount = 0;
-        entry.isSimulatedCompletion = false;
-      } else {
-        // Simulated adherence fallback clearly flagged so UI never misrepresents it
-        const h = stableHash(`${executiveName}-${year}-${month}-${d}`);
-        const missed = h % 5 === 0 ? 1 : h % 9 === 0 ? Math.min(2, entry.plannedCount - 1) : 0;
-        const simDone = Math.max(1, entry.plannedCount - missed);
-        entry.verifiedCompletedCount = 0;
-        entry.simulatedCompletedCount = simDone;
-        entry.completedCount = simDone;
-        entry.isSimulatedCompletion = true;
-        entry.outlets = entry.outlets.map((st, idx) => ({
-          ...st,
-          verifiedStatus: idx < simDone ? 'simulated' : 'missed'
-        }));
-      }
+      entry.verifiedCompletedCount = verifiedCount;
+      entry.completedCount = verifiedCount;
+      entry.simulatedCompletedCount = 0;
+      entry.isSimulatedCompletion = false;
     });
 
     return {
@@ -401,56 +362,7 @@ export function buildExecutivePjpScheduleMeta(
     };
   }
 
-  // Fallback for supervisor / executive with 0 PJP sheet rows (e.g. Safwan Asif)
-  const cutoffDay = Math.min(daysInMonth, dohaToday.day);
-  const fallbackPool =
-    execOutlets.length > 0
-      ? execOutlets
-      : [
-          {
-            id: 'f-1',
-            name: 'Lulu — Al Wakra Main',
-            account: 'Lulu',
-            branch: 'Al Wakra Main',
-            code: ''
-          } as MasterOutletMetrics
-        ];
-
-  for (let d = 1; d <= daysInMonth; d++) {
-    const dow = new Date(year, month - 1, d).getDay();
-    if (dow === 5) continue; // Friday off
-    const count = 4 + ((d + fallbackPool.length) % 3); // 4..6 stores
-    const slice: ExecutiveDaySchedule['outlets'] = [];
-    for (let i = 0; i < count; i++) {
-      const store = fallbackPool[(d * 3 + i) % fallbackPool.length];
-      slice.push({
-        name: store.name,
-        account: store.account,
-        area: store.branch,
-        code: store.code
-      });
-    }
-    const h = stableHash(`${executiveName}-fallback-${d}`);
-    const missed = d <= cutoffDay ? (h % 4 === 0 ? 1 : 0) : slice.length;
-    const simDone = d <= cutoffDay ? Math.max(1, slice.length - missed) : 0;
-    const isoDate = `${year}-${pad(month)}-${pad(d)}`;
-    scheduleByDay[d] = {
-      day: d,
-      dateStr: `${d} ${monthShort}`,
-      isoDate,
-      plannedCount: slice.length,
-      completedCount: simDone,
-      verifiedCompletedCount: 0,
-      simulatedCompletedCount: simDone,
-      isSimulatedCompletion: d <= cutoffDay,
-      outlets: slice.map((st, idx) => ({
-        ...st,
-        verifiedStatus:
-          d > cutoffDay ? 'planned' : idx < simDone ? 'simulated' : 'missed'
-      }))
-    };
-  }
-
+  // Zero PJP schedule rows for this executive — return honest empty calendar without fabrication
   return {
     year,
     month,
@@ -458,8 +370,8 @@ export function buildExecutivePjpScheduleMeta(
     monthShort,
     daysInMonth,
     firstWeekdayOffset,
-    cutoffDay,
-    scheduleByDay,
+    cutoffDay: Math.min(daysInMonth, dohaToday.day),
+    scheduleByDay: {},
     hasVerifiedSheet2Visits: false
   };
 }
@@ -575,10 +487,6 @@ export function buildExecutivePjpAnalytics(
       return;
     }
 
-    const h = stableHash(`${account}-${branch || rawName}-${code || id}`);
-    const weight =
-      ACCOUNT_WEIGHT[rawAccount || account] || ACCOUNT_WEIGHT[account] || 0.85;
-
     const liveByCat: Partial<Record<CategoryType, CategoryAuditRecord>> = {};
     const liveAuditsForOutlet: CategoryAuditRecord[] = [];
     CATEGORIES.forEach((cat) => {
@@ -596,35 +504,20 @@ export function buildExecutivePjpAnalytics(
       }
     });
 
-    const mtonFlour = Number(((5.2 + (h % 65) / 10) * weight * periodScale).toFixed(1));
-    const mtonOil = Number(
-      ((3.1 + ((h >> 3) % 45) / 10) * weight * periodScale).toFixed(1)
-    );
-    const mtonPasta = Number(
-      ((2.0 + ((h >> 5) % 30) / 10) * weight * periodScale).toFixed(1)
-    );
-
-    const baseSosOffset = (h % 13) - 6;
-    const defaultSos: Record<CategoryType, number> = {
-      Flour: Math.max(18, Math.min(62, Math.round(38 * (0.9 + weight * 0.08) + baseSosOffset))),
-      'Edible Oil': Math.max(14, Math.min(58, Math.round(31 * (0.9 + weight * 0.08) + baseSosOffset))),
-      Pasta: Math.max(12, Math.min(54, Math.round(29 * (0.9 + weight * 0.08) + baseSosOffset)))
-    };
-
     const sosByCategory: Record<CategoryType, number> = {
-      Flour: defaultSos.Flour,
-      'Edible Oil': defaultSos['Edible Oil'],
-      Pasta: defaultSos.Pasta
+      Flour: 0,
+      'Edible Oil': 0,
+      Pasta: 0
     };
     const sosProvenanceByCategory: Record<CategoryType, DataProvenance> = {
-      Flour: 'simulated',
-      'Edible Oil': 'simulated',
-      Pasta: 'simulated'
+      Flour: 'unavailable',
+      'Edible Oil': 'unavailable',
+      Pasta: 'unavailable'
     };
     const oosByCategory: Record<CategoryType, number> = {
-      Flour: h % 4 === 0 ? 3 : h % 3,
-      'Edible Oil': (h >> 2) % 5 === 0 ? 4 : (h >> 2) % 3,
-      Pasta: (h >> 4) % 4 === 0 ? 2 : (h >> 4) % 2
+      Flour: 0,
+      'Edible Oil': 0,
+      Pasta: 0
     };
     const oosProvenanceByCategory: Record<CategoryType, DataProvenance> = {
       Flour: 'unavailable',
@@ -743,10 +636,10 @@ export function buildExecutivePjpAnalytics(
           priceTag: liveAuditsForOutlet.every((a) => a.priceTagOk)
         }
       : {
-          shelfStrips: h % 10 !== 0,
-          wobblers: (h >> 1) % 8 !== 0,
-          gondola: (h >> 2) % 4 !== 0,
-          priceTag: (h >> 3) % 6 !== 0
+          shelfStrips: false,
+          wobblers: false,
+          gondola: false,
+          priceTag: false
         };
 
     const evalGondolaState = (): PosmEvalState => {
@@ -790,18 +683,11 @@ export function buildExecutivePjpAnalytics(
             source: 'live' as const
           }
         : {
-            evaluated: isRouteOutlet || h % 3 === 0,
-            passed: h % 7 !== 0,
-            note:
-              h % 7 !== 0
-                ? '0 expired stock verified on last visit'
-                : 'Damaged/near-expiry pack flagged',
+            evaluated: false,
+            passed: false,
+            note: 'Not yet evaluated in field audit',
             source: 'schedule' as const
           };
-
-    const flyerActive = 56 + (h % 30);
-    const flyerMissing = Math.max(5, 90 - flyerActive);
-    const flyerNa = 10;
 
     // Preserve shelfPhotoUrl strictly if any live audit exists (never fallback to stock)
     const latestLivePhoto = liveAuditsForOutlet
@@ -815,20 +701,16 @@ export function buildExecutivePjpAnalytics(
       .sort()
       .pop();
 
-    const lastDay = 10 + (h % 7);
-    const lastHour = 9 + (h % 7);
-    const lastMin = ['05', '15', '20', '35', '45'][h % 5];
-
     const lastVisit =
       liveAuditsForOutlet[0]?.timestamp ||
       s2LatestDate ||
-      `${lastDay} Oct, ${lastHour}:${lastMin}`;
+      'No visit recorded';
     const lastVisitProvenance: DataProvenance =
       liveAuditsForOutlet.length > 0
         ? 'live_verified'
         : s2LatestDate
         ? 'historical_verified'
-        : 'simulated';
+        : 'unavailable';
 
     bucket.set(dedupKey, {
       id: existing?.id || id,
@@ -840,9 +722,9 @@ export function buildExecutivePjpAnalytics(
       hasLiveAudit: liveAuditsForOutlet.length > 0,
       hasSheet2Audit,
       mtonByCategory: {
-        Flour: mtonFlour,
-        'Edible Oil': mtonOil,
-        Pasta: mtonPasta
+        Flour: 0,
+        'Edible Oil': 0,
+        Pasta: 0
       },
       sosByCategory,
       sosProvenanceByCategory,
@@ -853,17 +735,14 @@ export function buildExecutivePjpAnalytics(
       shelfEvidenceByCategory,
       posmStatus,
       posmStates,
-      posmProvenance: hasLivePosm ? 'live_verified' : 'simulated',
+      posmProvenance: hasLivePosm ? 'live_verified' : 'unavailable',
       flyerStatus: {
-        activePct: flyerActive,
-        missingPct: flyerMissing,
-        naPct: flyerNa,
-        presentItemsPct: 58 + (h % 25),
-        missingItemsPct: 12 + ((h >> 2) % 18),
-        wrongPricePct: Math.max(
-          4,
-          100 - (58 + (h % 25)) - (12 + ((h >> 2) % 18))
-        )
+        activePct: 0,
+        missingPct: 0,
+        naPct: 0,
+        presentItemsPct: 0,
+        missingItemsPct: 0,
+        wrongPricePct: 0
       },
       freshness,
       lastVisit,
@@ -935,7 +814,7 @@ export function buildExecutivePjpAnalytics(
     liveAuditDatesBySap
   );
 
-  // Build Competitor Promos strictly distinguishing live questionnaire entries from synthetic demo spots
+  // Build Competitor Promos strictly from live questionnaire submissions (no synthetic demo entries)
   const promoSpots: CompetitorPromoSpot[] = [];
   routeOutlets.forEach((o) => {
     const account = normalizeAccountLabel(o.account, o.name);
@@ -963,42 +842,6 @@ export function buildExecutivePjpAnalytics(
           provenance: 'live_verified'
         });
       }
-    });
-  });
-
-  // Synthetic competitor promos clearly flagged as simulated demo data
-  const brandPoolByCategory: Record<CategoryType, Array<{ brand: string; offer: string }>> = {
-    Flour: [
-      { brand: 'KFM', offer: 'Endcap stack · 5kg Chakki Atta QAR 3.50 off + shelf talker' },
-      { brand: 'KFM', offer: 'Flyer feature · Twin-pack 2×2kg bundle at QAR 16.00' },
-      { brand: 'Other', offer: 'Front-aisle promotional display with yellow price tag' }
-    ],
-    'Edible Oil': [
-      { brand: 'Noor', offer: 'Gondola end · 1.5L×2 Corn Oil twin sleeve promo (20% off)' },
-      { brand: 'Afia', offer: 'Weekend flyer discount QAR 4.00 off 2.9L bottle' }
-    ],
-    Pasta: [
-      { brand: 'Barilla', offer: 'Buy 2 Get 1 Free · Front aisle clip strip & QAR 5.25 cut' },
-      { brand: 'De Cecco', offer: 'Imported artisanal pasta island display with wobblers' }
-    ]
-  };
-
-  allOutlets.slice(0, 6).forEach((o, idx) => {
-    const cat = CATEGORIES[idx % CATEGORIES.length];
-    const h = stableHash(`promo-${o.id}-${cat}`);
-    const pick =
-      brandPoolByCategory[cat][h % brandPoolByCategory[cat].length];
-    promoSpots.push({
-      id: `exec-cp-${o.id}-${cat}`,
-      account: o.account,
-      outletName: o.name,
-      category: cat,
-      brand: pick.brand,
-      offerDetails: pick.offer,
-      spottedDate: o.lastVisit,
-      count: 2 + (h % 6),
-      isLive: false,
-      provenance: 'simulated'
     });
   });
 

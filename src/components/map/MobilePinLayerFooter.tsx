@@ -96,7 +96,7 @@ export const MobilePinLayerFooter: React.FC<MobilePinLayerFooterProps> = ({
               className={`min-h-[26px] px-2.5 rounded-full text-[10px] sm:text-[10.5px] font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 transition-all cursor-pointer active:scale-95 border ${
                 selected
                   ? 'btn-electric-blue border-[#00C8FF]/75 text-white shadow-[0_2px_10px_rgba(0,122,255,0.45)]'
-                  : 'ov-glass-recessed text-[#A5B8D5] hover:text-[#F1F5FF] hover:border-[#00C8FF]/45'
+                  : 'ov-glass-recessed text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[#008DFF]/50'
               }`}
             >
               <span

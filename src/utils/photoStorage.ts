@@ -342,3 +342,50 @@ export async function resolveQuestionnairePhotoUrlsForPayload(
     errors
   };
 }
+
+export function buildRequestAttachmentIdbKey(usernameSlug: string, clientRequestId: string): string {
+  return `req_att__${usernameSlug}__${clientRequestId}`;
+}
+
+export async function saveRequestAttachmentToIndexedDB(
+  key: string,
+  dataUrl: string
+): Promise<boolean> {
+  if (!key || !dataUrl || typeof window === 'undefined' || !('indexedDB' in window)) {
+    return false;
+  }
+  try {
+    const db = await openPhotoDb();
+    return await new Promise<boolean>((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const record: StoredPhotoRecord = {
+        id: key,
+        visitId: 'field_request_outbox',
+        dataUrl,
+        uploaded: false,
+        timestamp: Date.now()
+      };
+      const req = store.put(record);
+      req.onsuccess = () => resolve(true);
+      req.onerror = () => resolve(false);
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function getRequestAttachmentFromIndexedDB(key: string): Promise<string | null> {
+  if (!key || typeof window === 'undefined' || !('indexedDB' in window)) {
+    return null;
+  }
+  return getPhotoFromIndexedDB(key);
+}
+
+export async function deleteRequestAttachmentFromIndexedDB(key: string): Promise<void> {
+  if (!key || typeof window === 'undefined' || !('indexedDB' in window)) {
+    return;
+  }
+  await deletePhotoFromIndexedDB(key);
+}
+

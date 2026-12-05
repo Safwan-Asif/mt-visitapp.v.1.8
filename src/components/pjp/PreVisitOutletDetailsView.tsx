@@ -19,12 +19,19 @@ import {
 import { CATEGORIES } from '../../constants';
 import {
   LivePjpDataset,
+  PjpStopLifecycleInfo,
   resolveOutletCoordinates
 } from '../../services/pjpService';
 import {
   findActivePlanogramForOutlet,
   normalizeSapCode
 } from '../../services/planogramService';
+import { useAuditPersistence } from '../../context/AuditPersistenceContext';
+import {
+  formatKpiNumber,
+  isConfirmedCategoryAudit
+} from '../../services/auditPersistenceService';
+import { normalizePlanogramCategory } from '../../config/planogramConfig';
 import { CategoryMonogramBadge } from './PjpPrimitives';
 
 interface PreVisitOutletDetailsViewProps {
@@ -34,6 +41,7 @@ interface PreVisitOutletDetailsViewProps {
   audits: Record<string, CategoryAuditRecord>;
   livePjpDataset: LivePjpDataset;
   planograms: PlanogramRecord[];
+  lifecycleInfo?: PjpStopLifecycleInfo;
   onBack: () => void;
   onStartStoreAudit: (outlet: Outlet) => void;
 }
@@ -45,10 +53,12 @@ export const PreVisitOutletDetailsView: React.FC<PreVisitOutletDetailsViewProps>
   audits,
   livePjpDataset,
   planograms,
+  lifecycleInfo,
   onBack,
   onStartStoreAudit
 }) => {
   const shouldReduceMotion = useReducedMotion();
+  const persistence = useAuditPersistence();
 
   const defaultCat = useMemo<CategoryType>(() => {
     const firstPending = CATEGORIES.find((c) => outlet.progress[c] !== 'Completed');
@@ -62,6 +72,7 @@ export const PreVisitOutletDetailsView: React.FC<PreVisitOutletDetailsViewProps>
     () => normalizeSapCode(outlet.code || (outlet.id.startsWith('out-sap-') ? outlet.id.replace('out-sap-', '') : '')),
     [outlet.code, outlet.id]
   );
+  const outletNameLower = useMemo(() => outlet.name.trim().toLowerCase(), [outlet.name]);
 
   const coords = useMemo(
     () => resolveOutletCoordinates(outlet, Math.max(0, stopNumber - 1)),
@@ -78,13 +89,39 @@ export const PreVisitOutletDetailsView: React.FC<PreVisitOutletDetailsViewProps>
     );
   }, [livePjpDataset.customerMaster, sap]);
 
-  // Verified Last Visit lookup from local audits or Sheet 2 visits
+  // Verified Last Visit lookup from Sheets V2 persistence first, then Sheet 2 fallback
   const lastVisitLabel = useMemo(() => {
-    const localAuditTimestamps = CATEGORIES.map(
-      (cat) => audits[`${outlet.id}_${cat}`]?.timestamp
+    const confirmedToday = CATEGORIES.map(
+      (cat) =>
+        persistence.confirmedTodayAuditsByKey[`${outlet.id}_${cat}`] ||
+        (sap ? persistence.confirmedTodayAuditsByKey[`out-sap-${sap}_${cat}`] : undefined) ||
+        (sap ? persistence.confirmedTodayAuditsByKey[`${sap}_${cat}`] : undefined)
     ).filter(Boolean);
-    if (localAuditTimestamps.length > 0) {
-      return `Today (${localAuditTimestamps[localAuditTimestamps.length - 1]})`;
+    if (confirmedToday.length > 0) {
+      return `Today (${confirmedToday[confirmedToday.length - 1]!.timestamp || 'Synced'})`;
+    }
+
+    const matchingPersistedVisits = (persistence.visits || [])
+      .filter((v) => {
+        const vSap = normalizeSapCode(v.sapCode);
+        if (sap && vSap) return vSap === sap;
+        return Boolean(outletNameLower && v.outletName.trim().toLowerCase() === outletNameLower);
+      })
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    if (matchingPersistedVisits.length > 0 && matchingPersistedVisits[0].date) {
+      return `Last Visit (${matchingPersistedVisits[0].date})`;
+    }
+
+    const matchingPersistedAudits = (persistence.historicalAudits || [])
+      .filter((a) => {
+        if (!isConfirmedCategoryAudit(a, persistence.unsyncedDrafts)) return false;
+        const aSap = normalizeSapCode(a.sapCode);
+        if (sap && aSap) return aSap === sap;
+        return Boolean(outletNameLower && a.outletName.trim().toLowerCase() === outletNameLower);
+      })
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    if (matchingPersistedAudits.length > 0 && matchingPersistedAudits[0].date) {
+      return `Last Visit (${matchingPersistedAudits[0].date})`;
     }
 
     const matchingVisits = (livePjpDataset.sheet2Visits || [])
@@ -101,35 +138,116 @@ export const PreVisitOutletDetailsView: React.FC<PreVisitOutletDetailsViewProps>
       return `Last Visit (${matchingS2Audits[0].date})`;
     }
 
+    const hasDraftToday = CATEGORIES.some((cat) => {
+      const rec = audits[`${outlet.id}_${cat}`] || (sap ? audits[`out-sap-${sap}_${cat}`] : undefined);
+      return Boolean(rec);
+    });
+    if (hasDraftToday) {
+      return 'Today (Pending Sync)';
+    }
+
     return 'No prior visit logged';
-  }, [audits, outlet.id, livePjpDataset.sheet2Visits, livePjpDataset.sheet2Audits, sap]);
+  }, [
+    audits,
+    outlet.id,
+    outletNameLower,
+    persistence.confirmedTodayAuditsByKey,
+    persistence.visits,
+    persistence.historicalAudits,
+    persistence.unsyncedDrafts,
+    livePjpDataset.sheet2Visits,
+    livePjpDataset.sheet2Audits,
+    sap
+  ]);
 
-  // Real category intelligence metrics from current session audit or Sheet 2 history
+  // Real category intelligence metrics from confirmed today audit -> Sheets V2 history -> Sheet 2 fallback -> No History
   const categoryIntel = useMemo(() => {
-    const localAudit =
-      audits[`${outlet.id}_${selectedCategory}`] ||
-      (sap ? audits[`out-sap-${sap}_${selectedCategory}`] : undefined);
-
     const matchedPlanogram = findActivePlanogramForOutlet(
       outlet,
       selectedCategory,
       planograms
     );
 
-    if (localAudit) {
-      const sos = Math.round(localAudit.shareOfShelfPct ?? localAudit.primarySharePct ?? 0);
-      const plano = localAudit.planogramCompliance?.hasPlanogram
-        ? Math.round(localAudit.planogramCompliance.overallScore)
+    const confirmedTodayAudit =
+      persistence.confirmedTodayAuditsByKey[`${outlet.id}_${selectedCategory}`] ||
+      (sap ? persistence.confirmedTodayAuditsByKey[`out-sap-${sap}_${selectedCategory}`] : undefined) ||
+      (sap ? persistence.confirmedTodayAuditsByKey[`${sap}_${selectedCategory}`] : undefined);
+
+    const localAudit =
+      audits[`${outlet.id}_${selectedCategory}`] ||
+      (sap ? audits[`out-sap-${sap}_${selectedCategory}`] : undefined);
+
+    const activeToday =
+      confirmedTodayAudit ||
+      (localAudit && isConfirmedCategoryAudit(localAudit, persistence.unsyncedDrafts)
+        ? localAudit
+        : undefined);
+
+    if (activeToday) {
+      const sos = Math.round(activeToday.shareOfShelfPct ?? activeToday.primarySharePct ?? 0);
+      const plano = activeToday.planogramCompliance?.hasPlanogram
+        ? Math.round(activeToday.planogramCompliance.overallScore)
         : null;
-      const oos = localAudit.planogramCompliance?.missingOwnBrands?.length ?? 0;
+      const anyActive = activeToday as CategoryAuditRecord & { oosSkuCount?: number | null };
+      const hasDetections =
+        (activeToday.totalFacings || 0) > 0 ||
+        Object.values(activeToday.counts || {}).some((v) => (v || 0) > 0);
+      const oos: number | null =
+        typeof anyActive.oosSkuCount === 'number' && Number.isFinite(anyActive.oosSkuCount)
+          ? anyActive.oosSkuCount
+          : activeToday.planogramCompliance?.hasPlanogram && hasDetections
+          ? activeToday.planogramCompliance.missingOwnBrands?.length ?? 0
+          : null;
       return {
         source: 'Current Audit' as const,
         sosValue: `${sos}%`,
         sosSub: 'Today',
-        planoValue: plano !== null ? `${plano}%` : '—',
+        planoValue: formatKpiNumber(plano, '%'),
         planoSub: plano !== null ? 'Compliant score' : 'No planogram',
-        oosValue: `${oos}`,
-        oosSub: oos === 0 ? 'In stock' : 'SKUs missing'
+        oosValue: formatKpiNumber(oos),
+        oosSub: oos === null ? 'Not evaluated' : oos === 0 ? 'In stock' : 'SKUs missing'
+      };
+    }
+
+    const persistedHistoryMatch = (persistence.historicalAudits || [])
+      .filter((a) => {
+        if (!isConfirmedCategoryAudit(a, persistence.unsyncedDrafts)) return false;
+        if (normalizePlanogramCategory(a.category) !== selectedCategory) return false;
+        const aSap = normalizeSapCode(a.sapCode);
+        if (sap && aSap) return aSap === sap;
+        return Boolean(outletNameLower && a.outletName.trim().toLowerCase() === outletNameLower);
+      })
+      .sort((a, b) => {
+        const ka = `${a.date || ''}|${a.syncedAt || a.timestamp || ''}`;
+        const kb = `${b.date || ''}|${b.syncedAt || b.timestamp || ''}`;
+        return kb.localeCompare(ka);
+      })[0];
+
+    if (persistedHistoryMatch) {
+      const sos = Math.round(
+        persistedHistoryMatch.shareOfShelfPct ?? persistedHistoryMatch.primarySharePct ?? 0
+      );
+      const plano = persistedHistoryMatch.planogramCompliance?.hasPlanogram
+        ? Math.round(persistedHistoryMatch.planogramCompliance.overallScore)
+        : null;
+      const oos =
+        typeof persistedHistoryMatch.oosSkuCount === 'number' &&
+        Number.isFinite(persistedHistoryMatch.oosSkuCount)
+          ? persistedHistoryMatch.oosSkuCount
+          : null;
+      return {
+        source: 'Prior Visit' as const,
+        sosValue: `${sos}%`,
+        sosSub: persistedHistoryMatch.date || 'Last visit',
+        planoValue: formatKpiNumber(plano, '%'),
+        planoSub:
+          plano !== null
+            ? matchedPlanogram
+              ? `Target v${matchedPlanogram.version}`
+              : 'Historical'
+            : 'No planogram',
+        oosValue: formatKpiNumber(oos),
+        oosSub: oos === null ? 'Not evaluated' : oos === 0 ? 'All in stock' : 'OOS logged'
       };
     }
 
@@ -145,36 +263,69 @@ export const PreVisitOutletDetailsView: React.FC<PreVisitOutletDetailsViewProps>
       .sort((a, b) => (a.date < b.date ? 1 : -1))[0];
 
     if (s2Match) {
+      const plano =
+        Number.isFinite(s2Match.planogramCompliancePct) && s2Match.planogramCompliancePct > 0
+          ? Math.round(s2Match.planogramCompliancePct)
+          : null;
+      const oos = Number.isFinite(s2Match.oosSkuCount) ? s2Match.oosSkuCount : null;
       return {
         source: 'Prior Visit' as const,
-        sosValue: `${Math.round(s2Match.shareOfShelfPct)}%`,
+        sosValue: Number.isFinite(s2Match.shareOfShelfPct)
+          ? `${Math.round(s2Match.shareOfShelfPct)}%`
+          : 'N/A',
         sosSub: s2Match.date || 'Last visit',
-        planoValue:
-          s2Match.planogramCompliancePct > 0
-            ? `${Math.round(s2Match.planogramCompliancePct)}%`
-            : '—',
+        planoValue: formatKpiNumber(plano, '%'),
         planoSub: matchedPlanogram ? `Target v${matchedPlanogram.version}` : 'Historical',
-        oosValue: `${s2Match.oosSkuCount}`,
-        oosSub: s2Match.oosSkuCount === 0 ? 'All in stock' : 'OOS logged'
+        oosValue: formatKpiNumber(oos),
+        oosSub: oos === null ? 'Not evaluated' : oos === 0 ? 'All in stock' : 'OOS logged'
+      };
+    }
+
+    if (localAudit) {
+      const sos = Math.round(localAudit.shareOfShelfPct ?? localAudit.primarySharePct ?? 0);
+      const plano = localAudit.planogramCompliance?.hasPlanogram
+        ? Math.round(localAudit.planogramCompliance.overallScore)
+        : null;
+      return {
+        source: 'Draft (Unsynced)' as const,
+        sosValue: `${sos}%`,
+        sosSub: 'Pending sync',
+        planoValue: formatKpiNumber(plano, '%'),
+        planoSub: plano !== null ? 'Pending sync' : 'No planogram',
+        oosValue: 'N/A',
+        oosSub: 'Pending sync'
       };
     }
 
     return {
       source: 'No History' as const,
-      sosValue: '—',
+      sosValue: 'N/A',
       sosSub: 'No prior data',
-      planoValue: matchedPlanogram ? `v${matchedPlanogram.version}` : '—',
+      planoValue: 'N/A',
       planoSub: matchedPlanogram
         ? matchedPlanogram.target_sos
-          ? `SOS goal ${matchedPlanogram.target_sos}%`
-          : 'Planogram active'
-        : 'No prior data',
-      oosValue: '—',
+          ? `Target v${matchedPlanogram.version} · SOS ${matchedPlanogram.target_sos}%`
+          : `Target v${matchedPlanogram.version} active`
+        : 'No planogram',
+      oosValue: 'N/A',
       oosSub: 'Pending check'
     };
-  }, [audits, outlet, selectedCategory, planograms, livePjpDataset.sheet2Audits, sap]);
+  }, [
+    audits,
+    outlet,
+    outletNameLower,
+    selectedCategory,
+    planograms,
+    persistence.confirmedTodayAuditsByKey,
+    persistence.historicalAudits,
+    persistence.unsyncedDrafts,
+    livePjpDataset.sheet2Audits,
+    sap
+  ]);
 
-  const doneCount = CATEGORIES.filter((c) => outlet.progress[c] === 'Completed').length;
+  const doneCount = lifecycleInfo
+    ? lifecycleInfo.confirmedCategoriesCount
+    : CATEGORIES.filter((c) => outlet.progress[c] === 'Completed').length;
 
   return (
     <motion.div
@@ -198,6 +349,7 @@ export const PreVisitOutletDetailsView: React.FC<PreVisitOutletDetailsViewProps>
           <span className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-secondary)] tabular-nums">
             Outlet {String(Math.max(1, stopNumber)).padStart(2, '0')} of{' '}
             {String(Math.max(1, totalStops)).padStart(2, '0')}
+            {lifecycleInfo ? ` · ${lifecycleInfo.status}` : ''}
           </span>
 
           <div className="w-10" />
@@ -205,25 +357,25 @@ export const PreVisitOutletDetailsView: React.FC<PreVisitOutletDetailsViewProps>
 
         {/* Storefront Hero Identity Card */}
         <div className="glass-panel rounded-3xl overflow-hidden">
-          <div className="relative h-24 px-4 py-3 flex flex-col justify-between bg-gradient-to-br from-[#062042] via-[#0B2D59] to-[#04152B] border-b border-[#104878]/60">
+          <div className="relative h-24 px-4 py-3 flex flex-col justify-between bg-gradient-to-br from-[#DCE9FB] via-[#ECF3FD] to-[#D2E3FA] dark:from-[#062042] dark:via-[#0B2D59] dark:to-[#04152B] border-b border-[var(--border-glass)] dark:border-[#104878]/60">
             <div className="flex items-center justify-between">
-              <span className="px-2.5 py-0.5 rounded-full bg-[#008DFF]/25 border border-[#00C8FF]/45 text-[10px] font-extrabold uppercase tracking-wider text-[#00C8FF]">
+              <span className="px-2.5 py-0.5 rounded-full bg-[#0066FF]/12 dark:bg-[#008DFF]/25 border border-[#0066FF]/30 dark:border-[#00C8FF]/45 text-[10px] font-extrabold uppercase tracking-wider text-[#0066FF] dark:text-[#00C8FF]">
                 {customerMeta?.channel || 'Modern Trade'}
               </span>
-              <span className="text-[10px] font-mono text-[#A5B8D5] tabular-nums">
+              <span className="text-[10px] font-mono text-[var(--text-secondary)] dark:text-[#A5B8D5] tabular-nums">
                 {coords.lat.toFixed(4)}, {coords.lng.toFixed(4)}
               </span>
             </div>
 
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-white/10 border border-white/15 flex items-center justify-center text-[#00C8FF] shrink-0">
+              <div className="w-9 h-9 rounded-xl bg-white/75 dark:bg-white/10 border border-[#0066FF]/20 dark:border-white/15 flex items-center justify-center text-[#0066FF] dark:text-[#00C8FF] shrink-0">
                 <Store size={17} />
               </div>
               <div className="min-w-0">
-                <p className="text-xs font-bold text-white truncate">
+                <p className="text-xs font-bold text-[var(--text-primary)] dark:text-white truncate">
                   {outlet.account || customerMeta?.account || outlet.branch}
                 </p>
-                <p className="text-[10.5px] text-[#A5B8D5] truncate">
+                <p className="text-[10.5px] text-[var(--text-secondary)] dark:text-[#A5B8D5] truncate">
                   {outlet.address || `${outlet.branch}, Qatar`}
                 </p>
               </div>

@@ -54,6 +54,11 @@ export const signInWithGoogleWorkspace = async (): Promise<{ user: User; accessT
     }
 
     cachedAccessToken = credential.accessToken;
+    try {
+      sessionStorage.setItem('marviz_google_workspace_active', '1');
+    } catch {
+      // Ignore storage access restriction
+    }
     return { user: result.user, accessToken: cachedAccessToken };
   } catch (error: any) {
     console.error('[GoogleAuth] Sign in error:', error);
@@ -70,6 +75,11 @@ export const getGoogleAccessToken = (): string | null => {
 export const logoutGoogleWorkspace = async () => {
   await signOut(auth);
   cachedAccessToken = null;
+  try {
+    sessionStorage.removeItem('marviz_google_workspace_active');
+  } catch {
+    // Ignore storage access restriction
+  }
 };
 
 /**

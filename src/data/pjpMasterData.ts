@@ -52,7 +52,7 @@ export const ALL_EXECUTIVE_PROFILES: ExecutiveProfile[] = [
   {
     "name": "Safwan Asif",
     "username": "safwan_asif",
-    "repId": "#9",
+    "repId": "#19",
     "territory": "Qatar Modern Trade",
     "role": "Senior Merchandiser Executive"
   },
@@ -13698,11 +13698,9 @@ export const PJP_SCHEDULE_VISITS: PjpVisitRow[] = [
 export function getMasterOutletsForExecutive(execName: string): MasterOutletRecord[] {
   if (!execName) return [];
   const cleanName = execName.trim().toLowerCase();
-  const directMatches = MASTER_PJP_OUTLETS.filter(
+  return MASTER_PJP_OUTLETS.filter(
     (o) => o.executive.trim().toLowerCase() === cleanName
   );
-  if (directMatches.length > 0) return directMatches;
-  return MASTER_PJP_OUTLETS.filter((o) => o.executive === 'Safwan Asif');
 }
 
 /**

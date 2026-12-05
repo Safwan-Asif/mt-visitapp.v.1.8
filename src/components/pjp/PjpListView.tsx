@@ -11,7 +11,12 @@ import {
   SlidersHorizontal
 } from 'lucide-react';
 import { Outlet } from '../../types';
-import { OptimizedRouteLeg } from '../../services/pjpService';
+import {
+  OptimizedRouteLeg,
+  PjpScheduleOverdueStop,
+  PjpStopLifecycleInfo,
+  PjpStopLifecycleStatus
+} from '../../services/pjpService';
 import { SegmentedPillSwitch } from './PjpPrimitives';
 
 interface PjpListViewProps {
@@ -32,6 +37,26 @@ interface PjpListViewProps {
   totalDurationSeconds: number;
   savedToast?: string | null;
   hideTopControls?: boolean;
+  lifecycleByOutletId?: Record<string, PjpStopLifecycleInfo>;
+  overdueStops?: PjpScheduleOverdueStop[];
+}
+
+function getLifecycleBadgeClass(status: PjpStopLifecycleStatus): string {
+  switch (status) {
+    case 'Completed':
+      return 'bg-[#22C55E]/20 text-[#15803D] dark:text-[#4ADE80] border border-[#22C55E]/40';
+    case 'In Progress':
+      return 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/40';
+    case 'Delayed':
+      return 'bg-sky-500/20 text-sky-700 dark:text-sky-300 border border-sky-500/40';
+    case 'Missed':
+      return 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/40';
+    case 'Non-Planned':
+      return 'bg-purple-500/20 text-purple-700 dark:text-purple-300 border border-purple-500/40';
+    case 'Planned':
+    default:
+      return 'glass-subtle text-[var(--text-secondary)] border border-[var(--border-glass)]';
+  }
 }
 
 function formatKm(meters: number): string {
@@ -65,7 +90,9 @@ export const PjpListView: React.FC<PjpListViewProps> = ({
   totalDistanceMeters,
   totalDurationSeconds,
   savedToast,
-  hideTopControls = false
+  hideTopControls = false,
+  lifecycleByOutletId,
+  overdueStops = []
 }) => {
   const shouldReduceMotion = useReducedMotion();
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -82,9 +109,14 @@ export const PjpListView: React.FC<PjpListViewProps> = ({
   }, [selectedOutletId, shouldReduceMotion]);
 
   const firstPendingId = outlets.find((o) => {
+    const info = lifecycleByOutletId?.[o.id];
+    if (info) return info.status !== 'Completed';
     const vals = Object.values(o.progress);
     return !vals.every((s) => s === 'Completed');
   })?.id;
+
+  const missedCount = overdueStops.filter((s) => s.status === 'Missed').length;
+  const delayedCount = overdueStops.filter((s) => s.status === 'Delayed').length;
 
   return (
     <motion.div
@@ -194,6 +226,21 @@ export const PjpListView: React.FC<PjpListViewProps> = ({
         </span>
       </div>
 
+      {/* Cycle Overdue (Missed / Delayed) Summary Strip */}
+      {(missedCount > 0 || delayedCount > 0) && (
+        <div className="mb-2.5 px-3 py-1.5 rounded-xl glass-subtle border border-[var(--border-glass)] flex items-center justify-between gap-2 text-[10.5px] font-semibold text-[var(--text-secondary)] shrink-0 tabular-nums">
+          <span>Prior Cycle Schedule</span>
+          <div className="flex items-center gap-2">
+            {delayedCount > 0 && (
+              <span className="text-sky-600 dark:text-sky-300 font-bold">{delayedCount} Delayed</span>
+            )}
+            {missedCount > 0 && (
+              <span className="text-rose-600 dark:text-rose-300 font-bold">{missedCount} Missed</span>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Optimise Toast */}
       {!hideTopControls && savedToast && (
         <div className="mb-2 px-3.5 py-2 rounded-2xl bg-[#22C55E]/15 border border-[#22C55E]/40 text-xs font-bold text-[#15803D] dark:text-[#4ADE80] shrink-0">
@@ -214,11 +261,23 @@ export const PjpListView: React.FC<PjpListViewProps> = ({
           </div>
         ) : (
           outlets.map((outlet, idx) => {
-            const doneCount = Object.values(outlet.progress).filter(
+            const lifecycle = lifecycleByOutletId?.[outlet.id];
+            const progressDoneCount = Object.values(outlet.progress).filter(
               (s) => s === 'Completed'
             ).length;
-            const isDone = doneCount === 3;
-            const isPartial = doneCount > 0 && doneCount < 3;
+            const lifecycleStatus: PjpStopLifecycleStatus =
+              lifecycle?.status ||
+              (outlet.isUnmapped || outlet.sequence === 'Ad-Hoc'
+                ? 'Non-Planned'
+                : progressDoneCount === 3
+                ? 'Completed'
+                : progressDoneCount > 0
+                ? 'In Progress'
+                : 'Planned');
+            const isDone =
+              lifecycleStatus === 'Completed' ||
+              (lifecycleStatus === 'Non-Planned' && (lifecycle?.confirmedCategoriesCount ?? 0) >= 3);
+            const isPartial = lifecycleStatus === 'In Progress';
             const isNext = outlet.id === firstPendingId;
             const isSelected = outlet.id === selectedOutletId;
             const leg = legByOutletId[outlet.id];
@@ -272,9 +331,16 @@ export const PjpListView: React.FC<PjpListViewProps> = ({
                   }`}
                 >
                   <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center gap-1.5 min-w-0">
+                    <div className="flex items-center justify-between gap-1.5 min-w-0">
                       <span className="text-[13.5px] font-bold text-[var(--text-primary)] truncate">
                         {outlet.name}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold uppercase tracking-wider shrink-0 ${getLifecycleBadgeClass(
+                          lifecycleStatus
+                        )}`}
+                      >
+                        {lifecycleStatus}
                       </span>
                     </div>
 

@@ -23,7 +23,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
   const [pin, setPin] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [demoEnabled, setDemoEnabled] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -31,9 +30,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data) return;
-        if (typeof data.demoEnabled === 'boolean') {
-          setDemoEnabled(data.demoEnabled);
-        }
         const liveExecs: SyncedExecutiveProfile[] = Array.isArray(data.executives)
           ? data.executives
           : [];
@@ -53,9 +49,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
   const activeExecutive =
     executives.find((p) => p.username === selectedExecutiveUsername) || executives[0];
 
-  const attemptLogin = async (userStr: string, pinStr: string, useDemo = false) => {
+  const attemptLogin = async (userStr: string, pinStr: string) => {
     if (isSubmitting) return;
-    if (!useDemo && pinStr.length !== 4) {
+    if (pinStr.length !== 4) {
       setError('PIN must be 4 digits');
       return;
     }
@@ -65,11 +61,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
       const res = await apiFetch('/api/pjp/verify-pin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          useDemo
-            ? { username: userStr, useDemo: true }
-            : { username: userStr, pin: pinStr }
-        )
+        body: JSON.stringify({ username: userStr, pin: pinStr })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || !data?.profile) {
@@ -119,27 +111,26 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
     setError(null);
   };
 
+  const keyDownHandlerRef = React.useRef<(e: KeyboardEvent) => void>(() => {});
+  keyDownHandlerRef.current = (e: KeyboardEvent) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || isSubmitting) return;
+    if (/^[0-9]$/.test(e.key)) {
+      e.preventDefault();
+      handleKeyPress(e.key);
+    } else if (e.key === 'Backspace') {
+      e.preventDefault();
+      handleDelete();
+    } else if (e.key === 'Enter' && pin.length === 4) {
+      e.preventDefault();
+      void attemptLogin(selectedExecutiveUsername, pin);
+    }
+  };
+
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || isSubmitting) return;
-      if (/^[0-9]$/.test(e.key)) {
-        e.preventDefault();
-        handleKeyPress(e.key);
-      } else if (e.key === 'Backspace') {
-        e.preventDefault();
-        handleDelete();
-      } else if (e.key === 'Enter' && pin.length === 4) {
-        e.preventDefault();
-        void attemptLogin(selectedExecutiveUsername, pin);
-      }
-    };
+    const onKeyDown = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
-
-  const handleQuickDemo = () => {
-    void attemptLogin(selectedExecutiveUsername, '', true);
-  };
+  }, []);
 
   return (
     <div className="ov-scope flex-1 w-full h-full overflow-y-auto flex flex-col justify-between md:justify-center p-4 md:p-8 select-none ov-atmospheric-canvas">
@@ -191,7 +182,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                   QFI
                 </span>
                 <span className="text-[8px] font-bold uppercase tracking-widest opacity-85 mt-0.5">
-                  MT v1
+                  MT
                 </span>
               </div>
               <div>
@@ -313,23 +304,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                 </button>
               ))}
 
-              {demoEnabled ? (
-                <button
-                  type="button"
-                  onClick={handleQuickDemo}
-                  disabled={isSubmitting}
-                  className={`h-12 rounded-2xl text-[11px] font-bold ov-tabular transition-[transform,opacity,background-color,border-color,color] duration-150 flex items-center justify-center text-center leading-tight px-1 active:scale-95 cursor-pointer border disabled:opacity-60 ${
-                    isDark
-                      ? 'bg-[#0066FF]/20 hover:bg-[#0066FF]/30 border-[#008DFF]/50 text-[#00C8FF]'
-                      : 'bg-[#0066FF]/10 hover:bg-[#0066FF]/15 border-[#0066FF]/25 text-[#0066FF]'
-                  }`}
-                  title="Sign in with Demo Session"
-                >
-                  Quick Demo
-                </button>
-              ) : (
-                <div className="h-12 rounded-2xl ov-glass-recessed opacity-40" aria-hidden="true" />
-              )}
+              <div className="h-12 rounded-2xl ov-glass-recessed opacity-40" aria-hidden="true" />
 
               <button
                 type="button"

@@ -101,6 +101,8 @@ import {
 } from '../services/seamAlignment';
 import { useTheme } from '../ThemeContext';
 import { LiveLocationBadge } from './LiveLocationBadge';
+import { useAuditPersistence } from '../context/AuditPersistenceContext';
+import { normalizeCategoryFromBackend } from '../services/auditPersistenceService';
 
 /**
  * Formats a clear, scannable discrepancy log describing exact AI vs User modifications.
@@ -744,90 +746,95 @@ export async function stitchBayPanorama(
 
     // Render on offscreen HTMLCanvasElement
     const canvas = document.createElement('canvas');
-    canvas.width = totalWidth;
-    canvas.height = totalHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas 2D context not available');
+    try {
+      canvas.width = totalWidth;
+      canvas.height = totalHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D context not available');
 
-    // Fill dark background
-    ctx.fillStyle = '#0B120E';
-    ctx.fillRect(0, 0, totalWidth, totalHeight);
+      // Fill dark background
+      ctx.fillStyle = '#0B120E';
+      ctx.fillRect(0, 0, totalWidth, totalHeight);
 
-    // Draw each bay segment left-to-right in aisle order
-    let currentX = 0;
-    scaledSegments.forEach((seg, index) => {
-      const srcX = seg.crop.start * seg.width;
-      const srcW = (seg.crop.end - seg.crop.start) * seg.width;
-      ctx.drawImage(seg.img, srcX, 0, srcW, seg.height, currentX, 0, seg.scaledWidth, seg.scaledHeight);
+      // Draw each bay segment left-to-right in aisle order
+      let currentX = 0;
+      scaledSegments.forEach((seg, index) => {
+        const srcX = seg.crop.start * seg.width;
+        const srcW = (seg.crop.end - seg.crop.start) * seg.width;
+        ctx.drawImage(seg.img, srcX, 0, srcW, seg.height, currentX, 0, seg.scaledWidth, seg.scaledHeight);
 
-      // Draw thin vertical dashed dividers at each seam
-      if (index > 0) {
+        // Draw thin vertical dashed dividers at each seam
+        if (index > 0) {
+          ctx.save();
+          ctx.setLineDash([8, 6]);
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = 'rgba(34, 197, 94, 0.9)'; // emerald green
+          ctx.beginPath();
+          ctx.moveTo(currentX, 0);
+          ctx.lineTo(currentX, totalHeight);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Draw small "Bay N" label above each segment
+        const badgePaddingX = 10;
+        const labelText = seg.bay.label;
+
         ctx.save();
-        ctx.setLineDash([8, 6]);
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = 'rgba(34, 197, 94, 0.9)'; // emerald green
-        ctx.beginPath();
-        ctx.moveTo(currentX, 0);
-        ctx.lineTo(currentX, totalHeight);
-        ctx.stroke();
-        ctx.restore();
-      }
+        ctx.font = 'bold 16px "Plus Jakarta Sans", system-ui, sans-serif';
+        const textWidth = ctx.measureText(labelText).width;
+        const badgeWidth = textWidth + badgePaddingX * 2;
+        const badgeHeight = 28;
+        const badgeX = currentX + 12;
+        const badgeY = 12;
 
-      // Draw small "Bay N" label above each segment
-      const badgePaddingX = 10;
-      const labelText = seg.bay.label;
-
-      ctx.save();
-      ctx.font = 'bold 16px "Plus Jakarta Sans", system-ui, sans-serif';
-      const textWidth = ctx.measureText(labelText).width;
-      const badgeWidth = textWidth + badgePaddingX * 2;
-      const badgeHeight = 28;
-      const badgeX = currentX + 12;
-      const badgeY = 12;
-
-      // Badge background
-      ctx.fillStyle = 'rgba(11, 18, 14, 0.88)';
-      ctx.strokeStyle = 'rgba(16, 185, 129, 0.7)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      if (ctx.roundRect) {
-        ctx.roundRect(badgeX, badgeY, badgeWidth, badgeHeight, 8);
-      } else {
-        ctx.rect(badgeX, badgeY, badgeWidth, badgeHeight);
-      }
-      ctx.fill();
-      ctx.stroke();
-
-      // Badge text
-      ctx.fillStyle = '#F0FDF4';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(labelText, badgeX + badgePaddingX, badgeY + badgeHeight / 2);
-
-      // If unannotated, draw small "RAW" pill next to bay label
-      if (seg.isRaw) {
-        const rawText = 'RAW';
-        ctx.font = 'bold 12px "Plus Jakarta Sans", system-ui, sans-serif';
-        const rawWidth = ctx.measureText(rawText).width + 12;
-        const rawX = badgeX + badgeWidth + 6;
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.9)';
+        // Badge background
+        ctx.fillStyle = 'rgba(11, 18, 14, 0.88)';
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.7)';
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
         if (ctx.roundRect) {
-          ctx.roundRect(rawX, badgeY, rawWidth, badgeHeight, 8);
+          ctx.roundRect(badgeX, badgeY, badgeWidth, badgeHeight, 8);
         } else {
-          ctx.rect(rawX, badgeY, rawWidth, badgeHeight);
+          ctx.rect(badgeX, badgeY, badgeWidth, badgeHeight);
         }
         ctx.fill();
+        ctx.stroke();
 
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillText(rawText, rawX + 6, badgeY + badgeHeight / 2);
-      }
+        // Badge text
+        ctx.fillStyle = '#F0FDF4';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(labelText, badgeX + badgePaddingX, badgeY + badgeHeight / 2);
 
-      ctx.restore();
+        // If unannotated, draw small "RAW" pill next to bay label
+        if (seg.isRaw) {
+          const rawText = 'RAW';
+          ctx.font = 'bold 12px "Plus Jakarta Sans", system-ui, sans-serif';
+          const rawWidth = ctx.measureText(rawText).width + 12;
+          const rawX = badgeX + badgeWidth + 6;
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.9)';
+          ctx.beginPath();
+          if (ctx.roundRect) {
+            ctx.roundRect(rawX, badgeY, rawWidth, badgeHeight, 8);
+          } else {
+            ctx.rect(rawX, badgeY, rawWidth, badgeHeight);
+          }
+          ctx.fill();
 
-      currentX += seg.scaledWidth;
-    });
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillText(rawText, rawX + 6, badgeY + badgeHeight / 2);
+        }
 
-    return canvas.toDataURL('image/jpeg', 0.88);
+        ctx.restore();
+
+        currentX += seg.scaledWidth;
+      });
+
+      return canvas.toDataURL('image/jpeg', 0.88);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   } catch (err) {
     console.warn('Panorama canvas build failed, falling back to first bay:', err);
     const primary = validBays[0];
@@ -989,9 +996,25 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     () => outlet.visitId || `visit_${outlet.id}_${getDohaCompactDateKey()}`,
     [outlet]
   );
-  const activeSessionStorageKey = useMemo(
+  const persistence = useAuditPersistence();
+  const persistenceRef = useRef(persistence);
+  persistenceRef.current = persistence;
+
+  const userScopeToken = useMemo(
+    () =>
+      String(userProfile?.username || 'anon')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '_'),
+    [userProfile?.username]
+  );
+  const legacyActiveSessionStorageKey = useMemo(
     () => `mta_active_vision_session_${visitId}_${outlet.id}_${category}`,
     [visitId, outlet.id, category]
+  );
+  const activeSessionStorageKey = useMemo(
+    () => `mta_active_vision_session_${userScopeToken}_${visitId}_${outlet.id}_${category}`,
+    [userScopeToken, visitId, outlet.id, category]
   );
   const confirmSubmittingRef = useRef<boolean>(false);
   const [isConfirmingUpload, setIsConfirmingUpload] = useState<boolean>(false);
@@ -1195,14 +1218,37 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       .catch((err) => console.warn('Geolocation capture note:', err));
   }, [outlet]);
 
-  // Start WebRTC camera stream targeting Back Facing Camera (Environment) with comprehensive error logging & constraint validation
-  const startCameraStream = useCallback(async () => {
-    console.group('📷 WebRTC Camera Initialization Debug Log');
+  const stopCameraTracks = useCallback(() => {
+    if (videoRef.current && videoRef.current.srcObject) {
+      const existing = videoRef.current.srcObject as MediaStream;
+      existing.getTracks().forEach((track) => track.stop());
+      videoRef.current.srcObject = null;
+    }
+    setCameraStreamActive(false);
+    setTorchEnabled(false);
+  }, []);
+
+  // Start WebRTC camera stream targeting Back Facing Camera (Environment)
+  const startCameraStream = useCallback(async (isCancelled?: () => boolean) => {
+    const debugCam =
+      typeof window !== 'undefined' &&
+      (new URLSearchParams(window.location.search).has('debug') ||
+        window.location.hash.includes('debug'));
+    const logInfo = (...args: any[]) => {
+      if (debugCam) console.info(...args);
+    };
+    const logWarn = (...args: any[]) => {
+      if (debugCam) console.warn(...args);
+    };
+
+    if (debugCam) console.group('📷 WebRTC Camera Initialization Debug Log');
 
     if (!navigator.mediaDevices?.getUserMedia) {
       const errorMsg = 'WebRTC camera API (navigator.mediaDevices.getUserMedia) is not supported in this browser environment or iframe context.';
-      console.error('❌ Camera Init Error:', errorMsg);
-      console.groupEnd();
+      if (debugCam) {
+        console.error('❌ Camera Init Error:', errorMsg);
+        console.groupEnd();
+      }
       setCameraStreamActive(false);
       setCameraErrorNotice(errorMsg);
       return;
@@ -1210,15 +1256,15 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
     // Check supported constraints by browser
     const supportedConstraints = navigator.mediaDevices.getSupportedConstraints?.() || {};
-    console.info('ℹ️ Browser Supported Media Constraints:', supportedConstraints);
+    logInfo('ℹ️ Browser Supported Media Constraints:', supportedConstraints);
 
     // Check camera permission status if query API is available
     if (typeof navigator.permissions?.query === 'function') {
       try {
         const permStatus = await navigator.permissions.query({ name: 'camera' as any });
-        console.info(`ℹ️ Camera Permission State: [${permStatus.state}]`);
+        logInfo(`ℹ️ Camera Permission State: [${permStatus.state}]`);
       } catch (pErr) {
-        console.warn('Note: Permissions query API not supported for camera on this browser:', pErr);
+        logWarn('Note: Permissions query API not supported for camera on this browser:', pErr);
       }
     }
 
@@ -1234,9 +1280,9 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     // Intelligent device scoring to pinpoint 1x main back camera (strictly avoiding 0.5x ultra-wide lenses)
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
-      console.info('ℹ️ Available Input Devices:', devices);
+      logInfo('ℹ️ Available Input Devices:', devices);
       const videoInputs = devices.filter((d) => d.kind === 'videoinput');
-      console.info(`ℹ️ Found ${videoInputs.length} video input device(s):`, videoInputs);
+      logInfo(`ℹ️ Found ${videoInputs.length} video input device(s):`, videoInputs);
 
       // Score devices: prioritize 1x standard/main back camera and heavily penalize 0.5x ultra-wide, telephoto & front cameras
       const scoredDevices = videoInputs.map((d) => {
@@ -1282,12 +1328,12 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       });
 
       scoredDevices.sort((a, b) => b.score - a.score);
-      console.info('📊 Ranked camera devices (top is preferred 1x lens):', scoredDevices);
+      logInfo('📊 Ranked camera devices (top is preferred 1x lens):', scoredDevices);
 
       const bestBackDevice = scoredDevices[0] && scoredDevices[0].score > -100 ? scoredDevices[0].device : null;
 
       if (bestBackDevice && bestBackDevice.deviceId) {
-        console.info('✅ Pinpointed 1x main rear camera:', bestBackDevice.label, bestBackDevice.deviceId);
+        logInfo('✅ Pinpointed 1x main rear camera:', bestBackDevice.label, bestBackDevice.deviceId);
         constraintTiers.push(
           {
             video: {
@@ -1314,7 +1360,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         );
       }
     } catch (enumErr) {
-      console.warn('Device enumeration note:', enumErr);
+      logWarn('Device enumeration note:', enumErr);
     }
 
     // High-clarity 1x environment camera fallbacks (requests full HD / 4K resolution)
@@ -1340,7 +1386,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         { video: { facingMode: 'environment' }, audio: false }
       );
     } else {
-      console.warn('facingMode constraint is not listed in supportedConstraints by this browser.');
+      logWarn('facingMode constraint is not listed in supportedConstraints by this browser.');
     }
 
     // Basic fallback constraint
@@ -1350,17 +1396,26 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     let lastError: any = null;
 
     for (let i = 0; i < constraintTiers.length; i++) {
+      if (isCancelled?.() || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        if (debugCam) console.groupEnd();
+        return;
+      }
       const constraints = constraintTiers[i];
-      console.info(`Attempting constraint tier #${i + 1}:`, constraints);
+      logInfo(`Attempting constraint tier #${i + 1}:`, constraints);
       try {
         activeStream = await navigator.mediaDevices.getUserMedia(constraints);
         if (activeStream) {
-          console.info(`✅ Successfully obtained MediaStream on tier #${i + 1}:`, activeStream);
+          if (isCancelled?.() || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+            activeStream.getTracks().forEach((t) => t.stop());
+            if (debugCam) console.groupEnd();
+            return;
+          }
+          logInfo(`✅ Successfully obtained MediaStream on tier #${i + 1}:`, activeStream);
           break;
         }
       } catch (err: any) {
         lastError = err;
-        console.warn(`⚠️ Constraint tier #${i + 1} failed:`, {
+        logWarn(`⚠️ Constraint tier #${i + 1} failed:`, {
           name: err?.name,
           message: err?.message,
           constraint: err?.constraint,
@@ -1383,79 +1438,79 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           const advancedSettings: any = {};
 
           // Enforce 1.0x standard zoom (bypass 0.5x ultra-wide default on multi-camera devices)
-          if (capabilities.zoom) {
-            const minZ = capabilities.zoom.min ?? 1;
-            const maxZ = capabilities.zoom.max ?? 1;
-            const targetZ = Math.min(Math.max(1.0, minZ), maxZ);
-            advancedSettings.zoom = targetZ;
-            console.info(`🔍 Enforcing 1x zoom on camera track: ${targetZ} (device range: ${minZ}-${maxZ})`);
-          }
+            if (capabilities.zoom) {
+              const minZ = capabilities.zoom.min ?? 1;
+              const maxZ = capabilities.zoom.max ?? 1;
+              const targetZ = Math.min(Math.max(1.0, minZ), maxZ);
+              advancedSettings.zoom = targetZ;
+              logInfo(`🔍 Enforcing 1x zoom on camera track: ${targetZ} (device range: ${minZ}-${maxZ})`);
+            }
 
-          // Check hardware torch support for Screen 07 flash pill
-          setTorchSupported(Boolean(capabilities.torch));
-          setTorchEnabled(false);
+            // Check hardware torch support for Screen 07 flash pill
+            setTorchSupported(Boolean(capabilities.torch));
+            setTorchEnabled(false);
 
-          // Enforce continuous autofocus for clear, crisp shelf details
-          if (capabilities.focusMode && Array.isArray(capabilities.focusMode) && capabilities.focusMode.includes('continuous')) {
-            advancedSettings.focusMode = 'continuous';
-          }
+            // Enforce continuous autofocus for clear, crisp shelf details
+            if (capabilities.focusMode && Array.isArray(capabilities.focusMode) && capabilities.focusMode.includes('continuous')) {
+              advancedSettings.focusMode = 'continuous';
+            }
 
-          // Enforce continuous auto exposure
-          if (capabilities.exposureMode && Array.isArray(capabilities.exposureMode) && capabilities.exposureMode.includes('continuous')) {
-            advancedSettings.exposureMode = 'continuous';
-          }
+            // Enforce continuous auto exposure
+            if (capabilities.exposureMode && Array.isArray(capabilities.exposureMode) && capabilities.exposureMode.includes('continuous')) {
+              advancedSettings.exposureMode = 'continuous';
+            }
 
-          if (Object.keys(advancedSettings).length > 0) {
-            await track.applyConstraints({ advanced: [advancedSettings] });
-            console.info('✅ Applied optimal camera hardware constraints (1x zoom & continuous focus):', advancedSettings);
-          }
+            if (Object.keys(advancedSettings).length > 0) {
+              await track.applyConstraints({ advanced: [advancedSettings] });
+              logInfo('✅ Applied optimal camera hardware constraints (1x zoom & continuous focus):', advancedSettings);
+            }
 
-          // If the initially assigned track happens to be an ultra-wide lens, re-enumerate now that labels are unlocked and switch to 1x main
-          const trackLabel = (track.label || '').toLowerCase();
-          if (trackLabel.includes('ultra') || trackLabel.includes('0.5')) {
-            console.warn('Initial camera track selected 0.5x ultra-wide lens. Switching to 1x main camera...');
-            try {
-              const freshDevices = await navigator.mediaDevices.enumerateDevices();
-              const freshInputs = freshDevices.filter((d) => d.kind === 'videoinput');
-              const main1xDevice = freshInputs.find((d) => {
-                const l = (d.label || '').toLowerCase();
-                return !l.includes('front') && !l.includes('ultra') && !l.includes('0.5') && !l.includes('tele') && (l.includes('back') || l.includes('main') || l.includes('wide'));
-              });
-              if (main1xDevice && main1xDevice.deviceId && main1xDevice.deviceId !== track.getSettings?.().deviceId) {
-                console.info('Switching from 0.5x ultra-wide to 1x main camera:', main1xDevice.label);
-                const betterStream = await navigator.mediaDevices.getUserMedia({
-                  video: {
-                    deviceId: { exact: main1xDevice.deviceId },
-                    width: { ideal: 3840, min: 1920 },
-                    height: { ideal: 2160, min: 1080 }
-                  },
-                  audio: false
+            // If the initially assigned track happens to be an ultra-wide lens, re-enumerate now that labels are unlocked and switch to 1x main
+            const trackLabel = (track.label || '').toLowerCase();
+            if (trackLabel.includes('ultra') || trackLabel.includes('0.5')) {
+              logWarn('Initial camera track selected 0.5x ultra-wide lens. Switching to 1x main camera...');
+              try {
+                const freshDevices = await navigator.mediaDevices.enumerateDevices();
+                const freshInputs = freshDevices.filter((d) => d.kind === 'videoinput');
+                const main1xDevice = freshInputs.find((d) => {
+                  const l = (d.label || '').toLowerCase();
+                  return !l.includes('front') && !l.includes('ultra') && !l.includes('0.5') && !l.includes('tele') && (l.includes('back') || l.includes('main') || l.includes('wide'));
                 });
-                track.stop();
-                activeStream = betterStream;
-                videoRef.current.srcObject = betterStream;
+                if (main1xDevice && main1xDevice.deviceId && main1xDevice.deviceId !== track.getSettings?.().deviceId) {
+                  logInfo('Switching from 0.5x ultra-wide to 1x main camera:', main1xDevice.label);
+                  const betterStream = await navigator.mediaDevices.getUserMedia({
+                    video: {
+                      deviceId: { exact: main1xDevice.deviceId },
+                      width: { ideal: 3840, min: 1920 },
+                      height: { ideal: 2160, min: 1080 }
+                    },
+                    audio: false
+                  });
+                  track.stop();
+                  activeStream = betterStream;
+                  videoRef.current.srcObject = betterStream;
+                }
+              } catch (switchErr) {
+                logWarn('Lens switch note:', switchErr);
               }
-            } catch (switchErr) {
-              console.warn('Lens switch note:', switchErr);
             }
           }
+        } catch (optErr) {
+          logWarn('Track hardware optimization note:', optErr);
         }
-      } catch (optErr) {
-        console.warn('Track hardware optimization note:', optErr);
-      }
 
       try {
         await videoRef.current.play();
-        console.info('▶️ Video stream playing successfully at 1x zoom');
+        logInfo('▶️ Video stream playing successfully at 1x zoom');
       } catch (playErr) {
-        console.warn('Mobile video play deferred:', playErr);
+        logWarn('Mobile video play deferred:', playErr);
       }
       setCameraStreamActive(true);
       setCameraErrorNotice(null);
-      console.groupEnd();
+      if (debugCam) console.groupEnd();
     } else {
-      console.warn('Live WebRTC camera stream note:', lastError?.message || lastError);
-      console.groupEnd();
+      logWarn('Live WebRTC camera stream note:', lastError?.message || lastError);
+      if (debugCam) console.groupEnd();
       setCameraStreamActive(false);
       setTorchSupported(false);
       setTorchEnabled(false);
@@ -1495,28 +1550,31 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
   useEffect(() => {
     if (step !== 'CAPTURE') {
-      if (videoRef.current && videoRef.current.srcObject) {
-        const stream = videoRef.current.srcObject as MediaStream;
-        stream.getTracks().forEach((track) => track.stop());
-        videoRef.current.srcObject = null;
-      }
-      setCameraStreamActive(false);
-      setTorchEnabled(false);
+      stopCameraTracks();
       return;
     }
 
-    startCameraStream();
+    let cancelled = false;
+    const isCancelled = () => cancelled;
+    void startCameraStream(isCancelled);
+
+    const handleVisibilityChange = () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'hidden') {
+        stopCameraTracks();
+      } else if (document.visibilityState === 'visible') {
+        void startCameraStream(isCancelled);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
-      if (videoRef.current && videoRef.current.srcObject) {
-        const stream = videoRef.current.srcObject as MediaStream;
-        stream.getTracks().forEach((track) => track.stop());
-        videoRef.current.srcObject = null;
-      }
-      setCameraStreamActive(false);
-      setTorchEnabled(false);
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      stopCameraTracks();
     };
-  }, [step, currentAisle, startCameraStream]);
+  }, [step, currentAisle, startCameraStream, stopCameraTracks]);
 
   // Motion & Orientation sensors for Level line & Auto-Capture
   useEffect(() => {
@@ -1765,38 +1823,59 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     return `${baySig}|${duplicateReviewStatus}`;
   }, [capturedBaySessions, duplicateReviewStatus]);
 
+  const panoramaAttemptedKeyRef = useRef<string>('');
+
   // Clear cached panoramas when leaving RESULTS step
   useEffect(() => {
     if (step !== 'RESULTS') {
-      if (panoramaCache.signature || panoramaCache.annotatedUrl || panoramaCache.rawUrl) {
-        setPanoramaCache({ signature: '', annotatedUrl: null, rawUrl: null });
-      }
+      panoramaAttemptedKeyRef.current = '';
+      setPanoramaCache((prev) =>
+        prev.signature || prev.annotatedUrl || prev.rawUrl
+          ? { signature: '', annotatedUrl: null, rawUrl: null }
+          : prev
+      );
     }
-  }, [step, panoramaCache.signature, panoramaCache.annotatedUrl, panoramaCache.rawUrl]);
+  }, [step]);
 
   // Build and cache the requested comparison variant (Raw vs Annotated) independently
   useEffect(() => {
     if (step !== 'RESULTS') return;
 
-    const currentEntry = panoramaCache.signature === panoramaSignature ? panoramaCache : null;
-    const desiredCached = showRawPhotoComparison
-      ? currentEntry?.rawUrl
-      : currentEntry?.annotatedUrl;
-
-    if (desiredCached) return;
+    const attemptKey = `${panoramaSignature}|${showRawPhotoComparison ? 'raw' : 'ann'}`;
+    if (panoramaAttemptedKeyRef.current === attemptKey) return;
+    panoramaAttemptedKeyRef.current = attemptKey;
 
     if (capturedBaySessions.length <= 1) {
       const single = capturedBaySessions[0];
       const url = showRawPhotoComparison
         ? single?.capturedPhotoUrl || single?.annotatedPhotoUrl || null
         : single?.annotatedPhotoUrl || single?.capturedPhotoUrl || null;
-      setPanoramaCache((prev) => ({
-        signature: panoramaSignature,
-        annotatedUrl:
-          prev.signature === panoramaSignature && showRawPhotoComparison ? prev.annotatedUrl : !showRawPhotoComparison ? url : prev.annotatedUrl,
-        rawUrl:
-          prev.signature === panoramaSignature && !showRawPhotoComparison ? prev.rawUrl : showRawPhotoComparison ? url : prev.rawUrl
-      }));
+      setPanoramaCache((prev) => {
+        const nextAnnotated =
+          prev.signature === panoramaSignature && showRawPhotoComparison
+            ? prev.annotatedUrl
+            : !showRawPhotoComparison
+            ? url
+            : prev.annotatedUrl;
+        const nextRaw =
+          prev.signature === panoramaSignature && !showRawPhotoComparison
+            ? prev.rawUrl
+            : showRawPhotoComparison
+            ? url
+            : prev.rawUrl;
+        if (
+          prev.signature === panoramaSignature &&
+          prev.annotatedUrl === nextAnnotated &&
+          prev.rawUrl === nextRaw
+        ) {
+          return prev;
+        }
+        return {
+          signature: panoramaSignature,
+          annotatedUrl: nextAnnotated,
+          rawUrl: nextRaw
+        };
+      });
       return;
     }
 
@@ -1862,7 +1941,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [step, capturedBaySessions, panoramaCache, panoramaSignature, showRawPhotoComparison, duplicateReviewStatus]);
+  }, [step, capturedBaySessions, panoramaSignature, showRawPhotoComparison, duplicateReviewStatus]);
 
   // Live preview of Planogram Compliance & OOS count for Screen 14 KPI tiles
   const livePlanogramMetrics = useMemo(() => {
@@ -2029,11 +2108,15 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
   // Persist active multi-bay audit state (without bulky base64) so page refreshes resume without re-submitting photos
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    if (step === 'CATEGORY_COMPLETE' || step === 'SCORECARD') return;
+    if (step === 'CATEGORY_COMPLETE') return;
     const activeBays = Object.values(aisleSessions);
-    const hasMeaningfulState = activeBays.some(
-      (s) => Boolean(s.auditId) || s.status !== 'idle' || Boolean(s.capturedPhotoUrl)
-    );
+    const hasMeaningfulState =
+      step !== 'SETUP' ||
+      Object.keys(questionnaireAnswers).length > 0 ||
+      questionnaireNewProducts.length > 0 ||
+      activeBays.some(
+        (s) => Boolean(s.auditId) || s.status !== 'idle' || Boolean(s.capturedPhotoUrl)
+      );
     if (!hasMeaningfulState) return;
 
     try {
@@ -2041,8 +2124,17 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         savedAt: Date.now(),
         step,
         aisleMode,
+        captureOrientation,
         currentAisle,
         posmActiveBayKey,
+        questionnaireAnswers,
+        questionnaireNewProducts,
+        priceTagOk,
+        posmShelfSticker,
+        posmWobblers,
+        duplicateReviewStatus,
+        removedDuplicateBoxIds: Array.from(removedDuplicateBoxIds),
+        scorecardResult: step === 'SCORECARD' ? scorecardResult : null,
         bays: activeBays.map((s) => ({
           key: s.key,
           label: s.label,
@@ -2084,7 +2176,23 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     } catch {
       // Ignore storage quota issues; raw captures live in IndexedDB
     }
-  }, [activeSessionStorageKey, step, aisleMode, currentAisle, posmActiveBayKey, aisleSessions]);
+  }, [
+    activeSessionStorageKey,
+    step,
+    aisleMode,
+    captureOrientation,
+    currentAisle,
+    posmActiveBayKey,
+    questionnaireAnswers,
+    questionnaireNewProducts,
+    priceTagOk,
+    posmShelfSticker,
+    posmWobblers,
+    duplicateReviewStatus,
+    removedDuplicateBoxIds,
+    scorecardResult,
+    aisleSessions
+  ]);
 
   // Reconnect to existing backend vision job by auditId without re-uploading any photograph
   const handleReconnectAuditStatus = useCallback(
@@ -2212,7 +2320,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     [hydrateBayFromJob]
   );
 
-  // Restore saved in-flight/interrupted/completed session on page refresh without resubmitting photos
+  // Restore saved in-flight/interrupted/completed session (or backend activeVisionJobs) on page refresh without resubmitting photos
   const restoredSessionKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (typeof window === 'undefined' || existingAudit) return;
@@ -2220,82 +2328,169 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     restoredSessionKeyRef.current = activeSessionStorageKey;
 
     try {
-      const raw = localStorage.getItem(activeSessionStorageKey);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (!parsed || !Array.isArray(parsed.bays) || parsed.bays.length === 0) return;
-
+      const raw =
+        localStorage.getItem(activeSessionStorageKey) ||
+        localStorage.getItem(legacyActiveSessionStorageKey);
+      const parsed = raw ? JSON.parse(raw) : null;
       const restoredSessions: Record<string, AisleSession> = {};
       const baysToReconnect: string[] = [];
 
-      for (const b of parsed.bays) {
-        if (!b || !b.key) continue;
-        const wasRunning = b.status === 'analysing' || b.status === 'uploading';
-        const needsResume = Boolean(
-          b.auditId &&
-            (wasRunning ||
-              b.isNetworkInterrupted ||
-              b.jobStatus === 'submitted' ||
-              b.jobStatus === 'processing')
-        );
-        if (needsResume) baysToReconnect.push(b.key);
+      if (parsed && Array.isArray(parsed.bays) && parsed.bays.length > 0) {
+        for (const b of parsed.bays) {
+          if (!b || !b.key) continue;
+          const wasRunning = b.status === 'analysing' || b.status === 'uploading';
+          const needsResume = Boolean(
+            b.auditId &&
+              (wasRunning ||
+                b.isNetworkInterrupted ||
+                b.jobStatus === 'submitted' ||
+                b.jobStatus === 'processing')
+          );
+          if (needsResume) baysToReconnect.push(b.key);
 
-        restoredSessions[b.key] = {
-          key: b.key,
-          label: b.label || b.key,
-          status: needsResume ? 'error' : b.status || 'idle',
-          auditId: b.auditId,
-          jobStatus: b.jobStatus,
-          processingStage: needsResume ? 'interrupted' : b.processingStage,
-          driveId: b.driveId,
-          driveUrl: b.driveUrl,
-          isNetworkInterrupted: needsResume,
-          isManualFallback: Boolean(b.isManualFallback),
-          errorMessage: needsResume
-            ? 'Session resumed after page reload — checking existing Vision AI audit.'
-            : b.errorMessage,
-          capturedFile: null,
-          capturedPhotoUrl: b.capturedPhotoUrl || null,
-          capturedFileName: b.capturedFileName || null,
-          naturalDimensions: b.naturalDimensions || { width: 800, height: 800 },
-          annotatedPhotoUrl: b.annotatedPhotoUrl || b.driveUrl || null,
-          rawCounts: b.rawCounts || {},
-          counts: b.counts || {},
-          originalAiCounts: b.originalAiCounts || {},
-          totalFacings: b.totalFacings ?? null,
-          boxes: b.boxes || [],
-          rawBoxes: b.rawBoxes || [],
-          planRows: b.planRows,
-          rowsFound: b.rowsFound,
-          unmappedBrands: b.unmappedBrands,
-          seam: b.seam || null,
-          shotWithGuide: Boolean(b.shotWithGuide),
-          n8nStatus: null,
-          analysisStartTime: b.analysisStartTime || null,
-          analysisDurationSeconds: b.analysisDurationSeconds || 0
-        };
+          restoredSessions[b.key] = {
+            key: b.key,
+            label: b.label || b.key,
+            status: needsResume ? 'error' : b.status || 'idle',
+            auditId: b.auditId,
+            jobStatus: b.jobStatus,
+            processingStage: needsResume ? 'interrupted' : b.processingStage,
+            driveId: b.driveId,
+            driveUrl: b.driveUrl,
+            isNetworkInterrupted: needsResume,
+            isManualFallback: Boolean(b.isManualFallback),
+            errorMessage: needsResume
+              ? 'Session resumed after page reload — checking existing Vision AI audit.'
+              : b.errorMessage,
+            capturedFile: null,
+            capturedPhotoUrl: b.capturedPhotoUrl || null,
+            capturedFileName: b.capturedFileName || null,
+            naturalDimensions: b.naturalDimensions || { width: 800, height: 800 },
+            annotatedPhotoUrl: b.annotatedPhotoUrl || b.driveUrl || null,
+            rawCounts: b.rawCounts || {},
+            counts: b.counts || {},
+            originalAiCounts: b.originalAiCounts || {},
+            totalFacings: b.totalFacings ?? null,
+            boxes: b.boxes || [],
+            rawBoxes: b.rawBoxes || [],
+            planRows: b.planRows,
+            rowsFound: b.rowsFound,
+            unmappedBrands: b.unmappedBrands,
+            seam: b.seam || null,
+            shotWithGuide: Boolean(b.shotWithGuide),
+            n8nStatus: null,
+            analysisStartTime: b.analysisStartTime || null,
+            analysisDurationSeconds: b.analysisDurationSeconds || 0
+          };
+        }
       }
 
-      if (Object.keys(restoredSessions).length === 0) return;
+      // Also inspect backend activeVisionJobs so cross-refresh/interrupted jobs reconnect cleanly without duplicate uploads
+      const matchingBackendJobs = (persistenceRef.current.activeVisionJobs || []).filter((j) => {
+        const jCat = normalizeCategoryFromBackend(j.category);
+        if (jCat !== category) return false;
+        return (
+          j.visit_id === visitId ||
+          j.outlet_id === outlet.id ||
+          (outlet.code && j.outlet_id === `out-sap-${outlet.code}`)
+        );
+      });
+
+      for (const job of matchingBackendJobs) {
+        const bayKey = job.bay_key || 'bay_1';
+        if (!restoredSessions[bayKey]) {
+          restoredSessions[bayKey] = {
+            key: bayKey,
+            label: bayKey.replace('_', ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+            status: 'error',
+            auditId: job.audit_id,
+            jobStatus: (job.status as VisionJobStatus) || 'processing',
+            processingStage: 'interrupted',
+            driveId: job.drive_id,
+            driveUrl: job.drive_url,
+            isNetworkInterrupted: true,
+            errorMessage:
+              'Reconnected to active Vision AI job without re-uploading photo.',
+            capturedFile: null,
+            capturedPhotoUrl: null,
+            capturedFileName: null,
+            naturalDimensions: { width: 800, height: 800 },
+            annotatedPhotoUrl: job.drive_url || null,
+            rawCounts: {},
+            counts: {},
+            originalAiCounts: {},
+            totalFacings: null,
+            boxes: [],
+            rawBoxes: [],
+            n8nStatus: null,
+            analysisStartTime: Date.now(),
+            analysisDurationSeconds: 0
+          };
+          baysToReconnect.push(bayKey);
+        }
+      }
+
+      if (parsed?.captureOrientation === 'vertical' || parsed?.captureOrientation === 'horizontal') {
+        setCaptureOrientation(parsed.captureOrientation);
+      }
+      if (parsed?.questionnaireAnswers && typeof parsed.questionnaireAnswers === 'object') {
+        setQuestionnaireAnswers(parsed.questionnaireAnswers);
+      }
+      if (Array.isArray(parsed?.questionnaireNewProducts)) {
+        setQuestionnaireNewProducts(parsed.questionnaireNewProducts);
+      }
+      if (typeof parsed?.priceTagOk === 'boolean') setPriceTagOk(parsed.priceTagOk);
+      if (typeof parsed?.posmShelfSticker === 'boolean') setPosmShelfSticker(parsed.posmShelfSticker);
+      if (typeof parsed?.posmWobblers === 'boolean') setPosmWobblers(parsed.posmWobblers);
+      if (
+        parsed?.duplicateReviewStatus === 'pending' ||
+        parsed?.duplicateReviewStatus === 'removed' ||
+        parsed?.duplicateReviewStatus === 'kept'
+      ) {
+        setDuplicateReviewStatus(parsed.duplicateReviewStatus);
+      }
+      if (Array.isArray(parsed?.removedDuplicateBoxIds)) {
+        setRemovedDuplicateBoxIds(
+          new Set(parsed.removedDuplicateBoxIds.filter((id: unknown): id is string => typeof id === 'string'))
+        );
+      }
+      if (parsed?.scorecardResult && typeof parsed.scorecardResult === 'object') {
+        setScorecardResult(parsed.scorecardResult);
+      }
+
+      if (Object.keys(restoredSessions).length === 0) {
+        if (parsed?.step === 'CAPTURE' || parsed?.step === 'POSM') {
+          setStep(parsed.step);
+        }
+        return;
+      }
 
       setAisleSessions(restoredSessions);
-      if (parsed.aisleMode === 'multi' || parsed.aisleMode === 'single') {
+      if (parsed?.aisleMode === 'multi' || parsed?.aisleMode === 'single') {
         setAisleMode(parsed.aisleMode);
+      } else if (Object.keys(restoredSessions).length > 1) {
+        setAisleMode('multi');
       }
-      if (parsed.currentAisle && restoredSessions[parsed.currentAisle]) {
+      if (parsed?.currentAisle && restoredSessions[parsed.currentAisle]) {
         setCurrentAisle(parsed.currentAisle);
       }
-      if (parsed.posmActiveBayKey && restoredSessions[parsed.posmActiveBayKey]) {
+      if (parsed?.posmActiveBayKey && restoredSessions[parsed.posmActiveBayKey]) {
         setPosmActiveBayKey(parsed.posmActiveBayKey);
       }
-      if (parsed.step === 'POSM' || parsed.step === 'RESULTS') {
+      if (parsed?.step === 'SCORECARD' && parsed?.scorecardResult) {
+        setStep('SCORECARD');
+      } else if (
+        parsed?.step === 'CAPTURE' ||
+        parsed?.step === 'POSM' ||
+        parsed?.step === 'RESULTS'
+      ) {
         setStep(parsed.step);
-      } else if (parsed.step === 'CAPTURE' && baysToReconnect.length > 0) {
+      } else if (baysToReconnect.length > 0) {
         setStep('POSM');
       }
 
       // Reload captured image previews from IndexedDB & poll existing backend job status
-      for (const b of parsed.bays) {
+      for (const b of Object.values(restoredSessions)) {
         if (b?.auditId) {
           getPhotoFromIndexedDB(`bay_${b.auditId}`)
             .then((storedDataUrl) => {
@@ -2311,8 +2506,9 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       }
 
       if (baysToReconnect.length > 0) {
+        const uniqueReconnect = Array.from(new Set(baysToReconnect));
         setTimeout(() => {
-          baysToReconnect.forEach((bk) => {
+          uniqueReconnect.forEach((bk) => {
             void handleReconnectAuditStatus(bk);
           });
         }, 120);
@@ -2320,7 +2516,16 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     } catch {
       // Ignore corrupt session snapshots
     }
-  }, [activeSessionStorageKey, existingAudit, handleReconnectAuditStatus]);
+  }, [
+    activeSessionStorageKey,
+    legacyActiveSessionStorageKey,
+    existingAudit,
+    handleReconnectAuditStatus,
+    category,
+    visitId,
+    outlet.id,
+    outlet.code
+  ]);
 
   // 2. Single-flight Async Upload & Analysis Handler (Protected by auditId idempotency & generation token)
   const startAsyncBayAnalysis = useCallback(
@@ -2415,8 +2620,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
             category,
             aisle: targetAisle,
             aisleLabel: latestLabel,
-            repName: userProfile?.name || 'Safwan Asif',
-            repId: userProfile?.repId || '#9',
+            repName: userProfile?.name || '',
+            repId: userProfile?.repId || '',
             totalFacings: 0,
             primarySharePct: 0,
             shareOfShelfPct: 0,
@@ -3089,6 +3294,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       canvas.height = h;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
+        canvas.width = 0;
+        canvas.height = 0;
         cameraInputRef.current?.click();
         return;
       }
@@ -3096,8 +3303,11 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(video, 0, 0, w, h);
       const dataUrl = canvas.toDataURL('image/jpeg', 0.98);
+      const capturedDims = { width: w, height: h };
+      canvas.width = 0;
+      canvas.height = 0;
 
-      beginBayPreview(currentAisle, null, dataUrl, { width: canvas.width, height: canvas.height });
+      beginBayPreview(currentAisle, null, dataUrl, capturedDims);
     } catch (err) {
       console.warn('Auto-capture canvas snapshot note, falling back to system camera:', err);
       cameraInputRef.current?.click();
@@ -3135,11 +3345,6 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     };
     reader.readAsDataURL(file);
     e.target.value = '';
-  };
-
-  // Debug Demo Sample Shelf
-  const handleUseDemoSample = () => {
-    beginBayPreview(currentAisle, null, fallbackShelfPhoto, null);
   };
 
   // Flexible Dynamic Bay Addition (Transmits confirmed bay to n8n if still idle, then adds next bay)
@@ -3776,7 +3981,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     const transformContext = {
       visitId,
       outletName: outlet.name,
-      repIdOrName: userProfile?.repId || userProfile?.name || '#9',
+      repIdOrName: userProfile?.repId || userProfile?.name || '',
       category,
       latitude: coords.latitude,
       longitude: coords.longitude,
@@ -3798,8 +4003,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       accountName: outlet.account || outlet.name.split(' - ')[0] || outlet.name,
       outletCode: outlet.code || outlet.id,
       category,
-      repId: userProfile?.repId || '#9',
-      repName: userProfile?.name || 'Safwan Asif',
+      repId: userProfile?.repId || '',
+      repName: userProfile?.name || '',
       totalFacings: combinedTotalFacings,
       shareOfShelfPct: primarySharePct,
       shareOfShelfLabel: primaryLabel,
@@ -3821,7 +4026,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
     const visitMetadata = {
       date: dohaDate,
-      rep: userProfile?.name || 'Safwan Asif',
+      rep: userProfile?.name || '',
       outlet: outlet.name,
       gps_lat: coords.latitude,
       gps_lng: coords.longitude,
@@ -3839,8 +4044,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       accountName: outlet.account || outlet.name.split(' - ')[0] || outlet.name,
       outletCode: outlet.code || outlet.id,
       category,
-      repId: userProfile?.repId || '#9',
-      repName: userProfile?.name || 'Safwan Asif',
+      repId: userProfile?.repId || '',
+      repName: userProfile?.name || '',
       totalFacings: combinedTotalFacings,
       shareOfShelfPct: primarySharePct,
       shareOfShelfLabel: primaryLabel,
@@ -3876,24 +4081,65 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     lastSyncParamsRef.current = syncParams;
     setSyncError(null);
 
+    // Protect against browser refresh mid-sync: persist recoverable draft immediately until Sheets V2 confirms
+    persistenceRef.current.registerUnsyncedDraft({
+      auditId,
+      visitId,
+      outletId: outlet.id,
+      sapCode: outlet.code,
+      outletName: outlet.name,
+      category,
+      record,
+      syncParams,
+      failedTargets: ['apps_script', 'sheet_write']
+    });
+
     // 1. Single authoritative background sync orchestration (resolves Drive photos + Apps Script + mt-sheet-write + server log)
     orchestrateAuditSaveSync(syncParams)
       .then((res) => {
         lastFailedSyncTargetsRef.current = res.failedTargets;
         if (!res.success) {
           setSyncError(res.message || 'Auto-sync failed');
+          persistenceRef.current.registerUnsyncedDraft({
+            auditId,
+            visitId,
+            outletId: outlet.id,
+            sapCode: outlet.code,
+            outletName: outlet.name,
+            category,
+            record,
+            syncParams,
+            failedTargets: res.failedTargets,
+            failedPhotoIds: res.failedPhotoIds,
+            lastError: res.message || 'Auto-sync failed'
+          });
         } else {
           setSyncError(null);
+          void persistenceRef.current.markDraftSynced(auditId);
         }
       })
       .catch((err) => {
         console.warn('Background sheet auto-save note:', err);
-        setSyncError(err?.message || 'Auto-sync network error');
+        const errMsg = err?.message || 'Auto-sync network error';
+        setSyncError(errMsg);
+        persistenceRef.current.registerUnsyncedDraft({
+          auditId,
+          visitId,
+          outletId: outlet.id,
+          sapCode: outlet.code,
+          outletName: outlet.name,
+          category,
+          record,
+          syncParams,
+          failedTargets: ['apps_script', 'sheet_write'],
+          lastError: errMsg
+        });
       });
 
     if (typeof window !== 'undefined') {
       try {
         localStorage.removeItem(activeSessionStorageKey);
+        localStorage.removeItem(legacyActiveSessionStorageKey);
       } catch {
         // Ignore cleanup errors
       }
@@ -3926,6 +4172,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         lastFailedSyncTargetsRef.current = res.failedTargets;
         if (!res.success) {
           setSyncError(res.message || 'Retry failed');
+        } else {
+          void persistenceRef.current.markDraftSynced(savedParams.auditId);
         }
         return;
       }
@@ -3958,7 +4206,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         transformContext: {
           visitId,
           outletName: outlet.name,
-          repIdOrName: userProfile?.repId || userProfile?.name || '#9',
+          repIdOrName: userProfile?.repId || userProfile?.name || '',
           category,
           latitude: coords?.latitude ?? outlet.latitude ?? 25.2854,
           longitude: coords?.longitude ?? outlet.longitude ?? 51.5310,
@@ -3979,8 +4227,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           accountName: outlet.account || outlet.name.split(' - ')[0] || outlet.name,
           outletCode: outlet.code || outlet.id,
           category,
-          repId: userProfile?.repId || '#9',
-          repName: userProfile?.name || 'Safwan Asif',
+          repId: userProfile?.repId || '',
+          repName: userProfile?.name || '',
           totalFacings: combinedTotalFacings,
           shareOfShelfPct: primarySharePct,
           shareOfShelfLabel: primaryLabel,
@@ -3998,7 +4246,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         },
         visitMetadata: {
           date: getDohaDateKey(),
-          rep: userProfile?.name || 'Safwan Asif',
+          rep: userProfile?.name || '',
           outlet: outlet.name,
           gps_lat: coords?.latitude ?? outlet.latitude ?? 25.2854,
           gps_lng: coords?.longitude ?? outlet.longitude ?? 51.5310,
@@ -4014,8 +4262,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           outletName: outlet.name,
           accountName: outlet.name.split(' - ')[0] || outlet.name,
           category,
-          repId: userProfile?.repId || '#9',
-          repName: userProfile?.name || 'Safwan Asif',
+          repId: userProfile?.repId || '',
+          repName: userProfile?.name || '',
           totalFacings: combinedTotalFacings,
           shareOfShelfPct: primarySharePct,
           shareOfShelfLabel: primaryLabel,
@@ -4039,6 +4287,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       lastFailedSyncTargetsRef.current = res.failedTargets;
       if (!res.success) {
         setSyncError(res.message || 'Retry failed');
+      } else {
+        void persistenceRef.current.markDraftSynced(auditId);
       }
     } catch (err: any) {
       setSyncError(err?.message || 'Retry error');
@@ -5628,7 +5878,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                 outletName: outlet.name,
                 sapCode: outlet.code,
                 category,
-                rep: userProfile?.name || userProfile?.repId || '#9',
+                rep: userProfile?.name || userProfile?.repId || '',
                 compliance: scorecardResult,
                 executiveNote
               });

@@ -10,6 +10,11 @@ import {
   Sparkles
 } from 'lucide-react';
 import { Outlet, UserProfile } from '../../types';
+import {
+  PjpScheduleOverdueStop,
+  PjpStopLifecycleInfo,
+  PjpStopLifecycleStatus
+} from '../../services/pjpService';
 import { HeroProgressRing, DohaDatePill } from './PjpPrimitives';
 import { useTheme } from '../../ThemeContext';
 
@@ -21,6 +26,9 @@ interface PjpLandingViewProps {
   onStartRoute: () => void;
   onSelectOutletDetails: (outlet: Outlet) => void;
   onViewDailySummary?: () => void;
+  lifecycleByOutletId?: Record<string, PjpStopLifecycleInfo>;
+  lifecycleCounts?: Record<PjpStopLifecycleStatus, number>;
+  overdueStops?: PjpScheduleOverdueStop[];
 }
 
 export const PjpLandingView: React.FC<PjpLandingViewProps> = ({
@@ -30,24 +38,38 @@ export const PjpLandingView: React.FC<PjpLandingViewProps> = ({
   onRefreshSync,
   onStartRoute,
   onSelectOutletDetails,
-  onViewDailySummary
+  onViewDailySummary,
+  lifecycleByOutletId,
+  lifecycleCounts: _lifecycleCounts,
+  overdueStops = []
 }) => {
   const { isDark } = useTheme();
   const shouldReduceMotion = useReducedMotion();
 
-  const totalCount = outlets.length;
-  const doneCount = outlets.filter((o) => {
+  const isOutletCompleted = (o: Outlet): boolean => {
+    const info = lifecycleByOutletId?.[o.id];
+    if (info) {
+      return info.status === 'Completed' || (info.status === 'Non-Planned' && info.confirmedCategoriesCount >= 3);
+    }
     const cats = Object.values(o.progress);
     return cats.length === 3 && cats.every((c) => c === 'Completed');
+  };
+
+  const totalCount = outlets.length;
+  const doneCount = outlets.filter(isOutletCompleted).length;
+  const inProgressCount = outlets.filter((o) => {
+    const info = lifecycleByOutletId?.[o.id];
+    if (info) return info.status === 'In Progress';
+    const doneCats = Object.values(o.progress).filter((c) => c === 'Completed').length;
+    return doneCats > 0 && doneCats < 3;
   }).length;
   const pendingCount = Math.max(0, totalCount - doneCount);
   const allCompleted = totalCount > 0 && doneCount === totalCount;
-  const inProgress = doneCount > 0 && doneCount < totalCount;
+  const inProgress = (doneCount > 0 || inProgressCount > 0) && doneCount < totalCount;
+  const missedCount = overdueStops.filter((s) => s.status === 'Missed').length;
+  const delayedCount = overdueStops.filter((s) => s.status === 'Delayed').length;
 
-  const nextOutlet = outlets.find((o) => {
-    const cats = Object.values(o.progress);
-    return !cats.every((c) => c === 'Completed');
-  });
+  const nextOutlet = outlets.find((o) => !isOutletCompleted(o));
 
   const isEmpty = totalCount === 0;
 
@@ -161,6 +183,26 @@ export const PjpLandingView: React.FC<PjpLandingViewProps> = ({
             </div>
           </div>
         </div>
+
+        {(inProgressCount > 0 || missedCount > 0 || delayedCount > 0) && (
+          <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] font-semibold text-[var(--text-secondary)] tabular-nums">
+            {inProgressCount > 0 && (
+              <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-600 dark:text-amber-300">
+                {inProgressCount} In Progress
+              </span>
+            )}
+            {delayedCount > 0 && (
+              <span className="px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-700 dark:text-sky-300">
+                {delayedCount} Delayed (Cycle)
+              </span>
+            )}
+            {missedCount > 0 && (
+              <span className="px-2.5 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/35 text-rose-700 dark:text-rose-300">
+                {missedCount} Missed (Cycle)
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Dynamic State 17: Next Stop Preview Card */}
         {inProgress && nextOutlet && (

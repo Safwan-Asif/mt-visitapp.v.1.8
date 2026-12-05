@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   MapPin,
   ArrowRight,
@@ -17,11 +18,13 @@ import {
   UserProfile
 } from '../types';
 import { useTheme } from '../ThemeContext';
+import { useAuditPersistence } from '../context/AuditPersistenceContext';
 import {
   LivePjpDataset,
   OLD_DOHA_PORT_FALLBACK,
   OptimizedPjpRouteResult,
   OptimizedRouteLeg,
+  derivePjpScheduleLifecycle,
   getCachedLivePjpData,
   loadTodayBaselinePjpRoute,
   loadTodayCustomPjpRoute,
@@ -72,6 +75,10 @@ interface PJPScreenProps {
     value: 'ALL' | 'PENDING' | 'PLANOGRAM' | 'DONE';
     nonce: number;
   } | null;
+  routeStage?: 'landing' | 'route';
+  routeId?: string;
+  onStartRoute?: () => void;
+  onBackToLanding?: () => void;
 }
 
 function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
@@ -249,13 +256,30 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
   planograms = [],
   isSyncingMatch = false,
   onRefreshMatch,
-  requestedFilter
+  requestedFilter,
+  routeStage,
+  routeId: _routeId,
+  onStartRoute,
+  onBackToLanding
 }) => {
   const { isDark } = useTheme();
-  const [stage, setStage] = useState<PjpStage>(() =>
-    requestedFilter?.value === 'PENDING' ? 'route' : 'landing'
-  );
+  const persistence = useAuditPersistence();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlStopId = (searchParams.get('stop') || '').trim();
+  const urlViewParam = searchParams.get('view');
+  const urlFilterParam = (searchParams.get('filter') || '').toUpperCase();
+
+  const [stage, setStage] = useState<PjpStage>(() => {
+    if (routeStage === 'route') {
+      return urlStopId ? 'details' : 'route';
+    }
+    if (routeStage === 'landing') {
+      return urlStopId ? 'details' : 'landing';
+    }
+    return requestedFilter?.value === 'PENDING' || urlFilterParam === 'PENDING' ? 'route' : 'landing';
+  });
   const [viewMode, setViewMode] = useState<PjpViewMode>(() => {
+    if (urlViewParam === 'list' || urlViewParam === 'map') return urlViewParam;
     try {
       const saved = localStorage.getItem(VIEW_MODE_KEY);
       if (saved === 'list' || saved === 'map') return saved;
@@ -263,19 +287,60 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
     return 'list';
   });
 
-  const handleChangeViewMode = useCallback((mode: PjpViewMode) => {
-    setViewMode(mode);
-    try {
-      localStorage.setItem(VIEW_MODE_KEY, mode);
-    } catch {}
-  }, []);
+  useEffect(() => {
+    if (!routeStage) return;
+    if (urlStopId) {
+      setStage('details');
+    } else {
+      setStage(routeStage);
+    }
+  }, [routeStage, urlStopId]);
+
+  const handleChangeViewMode = useCallback(
+    (mode: PjpViewMode) => {
+      setViewMode((prev) => (prev === mode ? prev : mode));
+      try {
+        localStorage.setItem(VIEW_MODE_KEY, mode);
+      } catch {}
+      const currentView = searchParams.get('view');
+      const needsParamUpdate =
+        mode === 'list' ? currentView !== null : currentView !== mode;
+      if (needsParamUpdate) {
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            if (mode === 'list') next.delete('view');
+            else next.set('view', mode);
+            return next;
+          },
+          { replace: true }
+        );
+      }
+    },
+    [searchParams, setSearchParams]
+  );
 
   useEffect(() => {
-    if (requestedFilter?.value === 'PENDING') {
-      setStage('route');
-      handleChangeViewMode('list');
+    if (urlViewParam === 'list' || urlViewParam === 'map') {
+      setViewMode((prev) => (prev === urlViewParam ? prev : urlViewParam));
     }
-  }, [requestedFilter, handleChangeViewMode]);
+  }, [urlViewParam]);
+
+  const lastAppliedFilterKeyRef = useRef<string | null>(null);
+  const requestedFilterValue = requestedFilter?.value || null;
+  const requestedFilterNonce = requestedFilter?.nonce ?? 0;
+
+  useEffect(() => {
+    if (requestedFilterValue !== 'PENDING') {
+      lastAppliedFilterKeyRef.current = null;
+      return;
+    }
+    const key = `${requestedFilterValue}:${requestedFilterNonce}`;
+    if (lastAppliedFilterKeyRef.current === key) return;
+    lastAppliedFilterKeyRef.current = key;
+    setStage((prev) => (prev === 'route' ? prev : 'route'));
+    handleChangeViewMode('list');
+  }, [requestedFilterValue, requestedFilterNonce, handleChangeViewMode]);
 
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
@@ -338,9 +403,15 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
   }, [outlets, assignedPool, isCustomRoute]);
 
   const [routeIds, setRouteIds] = useState<string[]>(() => fixedOutlets.map((o) => o.id));
-  const [activeDetailOutletId, setActiveDetailOutletId] = useState<string | null>(() =>
-    pickInitialOutletId(fixedOutlets)
+  const [activeDetailOutletId, setActiveDetailOutletId] = useState<string | null>(
+    () => urlStopId || pickInitialOutletId(fixedOutlets)
   );
+
+  useEffect(() => {
+    if (urlStopId) {
+      setActiveDetailOutletId((prev) => (prev === urlStopId ? prev : urlStopId));
+    }
+  }, [urlStopId]);
 
   const fixedSignature = useMemo(() => fixedOutlets.map((o) => o.id).join('|'), [fixedOutlets]);
   useEffect(() => {
@@ -764,10 +835,43 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
 
   const activeDataset = livePjpDataset || getCachedLivePjpData();
 
-  const openOutletDetails = useCallback((outlet: Outlet) => {
-    setActiveDetailOutletId(outlet.id);
-    setStage('details');
-  }, []);
+  const pjpLifecycle = useMemo(
+    () =>
+      derivePjpScheduleLifecycle({
+        executive: executive || null,
+        dataset: activeDataset,
+        outlets: scheduledRouteOutlets,
+        persistedVisits: persistence.visits,
+        persistedAudits: persistence.historicalAudits,
+        confirmedTodayAudits: persistence.confirmedTodayAuditsByKey,
+        unsyncedDrafts: persistence.unsyncedDrafts
+      }),
+    [
+      executive,
+      activeDataset,
+      scheduledRouteOutlets,
+      persistence.visits,
+      persistence.historicalAudits,
+      persistence.confirmedTodayAuditsByKey,
+      persistence.unsyncedDrafts
+    ]
+  );
+
+  const openOutletDetails = useCallback(
+    (outlet: Outlet) => {
+      setActiveDetailOutletId(outlet.id);
+      setStage('details');
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set('stop', outlet.id);
+          return next;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
 
   const isDetailsStageOpen = stage === 'details' && Boolean(activeDetailOutlet);
 
@@ -781,10 +885,16 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
     };
   }, [onOutletDetailOpenChange]);
 
-  const activeDoneCount = activeDetailOutlet
+  const activeLifecycle = activeDetailOutlet ? pjpLifecycle.byOutletId[activeDetailOutlet.id] : undefined;
+  const activeDoneCount = activeLifecycle
+    ? activeLifecycle.confirmedCategoriesCount
+    : activeDetailOutlet
     ? Object.values(activeDetailOutlet.progress).filter((s) => s === 'Completed').length
     : 0;
-  const activeIsDone = activeDoneCount === 3;
+  const activeLifecycleStatus = activeLifecycle?.status || (activeDoneCount === 3 ? 'Completed' : activeDoneCount > 0 ? 'In Progress' : 'Planned');
+  const activeIsDone =
+    activeLifecycleStatus === 'Completed' ||
+    (activeLifecycleStatus === 'Non-Planned' && activeDoneCount >= 3);
   const activeStopIndex = activeDetailOutlet
     ? Math.max(1, scheduledRouteOutlets.findIndex((o) => o.id === activeDetailOutlet.id) + 1)
     : 1;
@@ -816,9 +926,18 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
               executive={executive}
               isSyncingMatch={isSyncingMatch}
               onRefreshSync={onRefreshMatch}
-              onStartRoute={() => setStage('route')}
+              onStartRoute={() => {
+                if (onStartRoute) {
+                  onStartRoute();
+                } else {
+                  setStage('route');
+                }
+              }}
               onSelectOutletDetails={openOutletDetails}
               onViewDailySummary={onViewDailySummary}
+              lifecycleByOutletId={pjpLifecycle.byOutletId}
+              lifecycleCounts={pjpLifecycle.counts}
+              overdueStops={pjpLifecycle.overdueStops}
             />
           )}
 
@@ -830,7 +949,13 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
                   <div className="flex items-center gap-1.5 min-w-0">
                     <button
                       type="button"
-                      onClick={() => setStage('landing')}
+                      onClick={() => {
+                        if (onBackToLanding) {
+                          onBackToLanding();
+                        } else {
+                          setStage('landing');
+                        }
+                      }}
                       aria-label="Back to PJP Landing"
                       className="w-10 h-10 rounded-full glass-panel flex items-center justify-center text-[var(--text-primary)] hover:border-[#008DFF] transition-colors cursor-pointer active:scale-95 shrink-0"
                     >
@@ -916,6 +1041,8 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
                   totalDistanceMeters={displayDistanceMeters}
                   totalDurationSeconds={displayDurationSeconds}
                   hideTopControls={true}
+                  lifecycleByOutletId={pjpLifecycle.byOutletId}
+                  overdueStops={pjpLifecycle.overdueStops}
                 />
               </div>
 
@@ -935,6 +1062,7 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
                     onRequestRefreshOrigin={handleRefreshOrigin}
                     legByOutletId={legByOutletId}
                     estimatedLegsById={estimatedLegsById}
+                    lifecycleByOutletId={pjpLifecycle.byOutletId}
                   />
                 </div>
               )}
@@ -949,7 +1077,18 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
               audits={audits}
               livePjpDataset={activeDataset}
               planograms={planograms}
-              onBack={() => setStage('route')}
+              lifecycleInfo={activeLifecycle}
+              onBack={() => {
+                setSearchParams(
+                  (prev) => {
+                    const next = new URLSearchParams(prev);
+                    next.delete('stop');
+                    return next;
+                  },
+                  { replace: true }
+                );
+                setStage(routeStage || 'route');
+              }}
               onStartStoreAudit={onSelectOutlet}
             />
           )}
@@ -966,16 +1105,18 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
                       className={`px-2.5 py-0.5 rounded-full tabular-nums ${
                         activeIsDone
                           ? 'bg-[#22C55E] text-white'
+                          : activeLifecycleStatus === 'Missed'
+                          ? 'bg-rose-500 text-white'
+                          : activeLifecycleStatus === 'In Progress'
+                          ? 'bg-amber-500 text-slate-950'
                           : activeIsNext
                           ? 'btn-electric-blue text-white'
                           : 'glass-subtle text-[var(--text-primary)]'
                       }`}
                     >
-                      {activeIsDone
-                        ? 'COMPLETED'
-                        : activeIsNext
-                        ? 'NEXT STOP'
-                        : 'SELECTED STOP'}{' '}
+                      {activeLifecycleStatus === 'Planned' && activeIsNext
+                        ? 'PLANNED · NEXT'
+                        : activeLifecycleStatus.toUpperCase()}{' '}
                       · {activeStopIndex}/{scheduledRouteOutlets.length}
                     </span>
                     {activeDetailOutlet.code && (

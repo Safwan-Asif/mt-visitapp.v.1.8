@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { X, Sun, Moon, Info, Route, LogOut } from 'lucide-react';
 import { CategoryAuditRecord, Outlet, UserProfile } from '../../types';
 import { useTheme } from '../../ThemeContext';
+import { useAuditPersistence } from '../../context/AuditPersistenceContext';
 import {
   DEFAULT_EXECUTIVE_LOCATION,
   ExecutiveLocation,
@@ -64,6 +66,9 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
   focusedOutletRequest
 }) => {
   const { isDark, toggleTheme } = useTheme();
+  const persistence = useAuditPersistence();
+  const [searchParams] = useSearchParams();
+  const urlOutletParam = (searchParams.get('outlet') || '').trim();
 
   const [dataset, setDataset] = useState<LivePjpDataset>(
     () => livePjpDataset || getCachedLivePjpData()
@@ -221,7 +226,7 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
     };
   }, []);
 
-  // Build live executive MapOutlets joined from Customer_Master + Executive_Assignments + PJP_Schedule + live audits + optional Sheet 2
+  // Build live executive MapOutlets joined from Customer_Master + Executive_Assignments + PJP_Schedule + verified Sheets V2 persistence
   const outlets = useMemo<MapOutlet[]>(
     () =>
       buildGeoIntelMapOutlets({
@@ -229,9 +234,23 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
         dataset,
         appOutlets,
         audits,
+        persistedVisits: persistence.visits,
+        persistedAudits: persistence.historicalAudits,
+        confirmedTodayAudits: persistence.confirmedTodayAuditsByKey,
+        unsyncedDrafts: persistence.unsyncedDrafts,
         useCustomAppRoute
       }),
-    [executive, dataset, appOutlets, audits, useCustomAppRoute]
+    [
+      executive,
+      dataset,
+      appOutlets,
+      audits,
+      persistence.visits,
+      persistence.historicalAudits,
+      persistence.confirmedTodayAuditsByKey,
+      persistence.unsyncedDrafts,
+      useCustomAppRoute
+    ]
   );
 
   // Default-select Stop #1 on desktop screens so the right detail card opens on a live outlet
@@ -251,14 +270,26 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
     }
   }, [outlets, selectedOutletId]);
 
-  const lastHandledFocusNonceRef = React.useRef<number | null>(null);
+  const lastHandledFocusKeyRef = React.useRef<string | null>(null);
   useEffect(() => {
-    if (!focusedOutletRequest?.nonce || outlets.length === 0) return;
-    if (lastHandledFocusNonceRef.current === focusedOutletRequest.nonce) return;
+    const focusKey = focusedOutletRequest?.nonce
+      ? `nonce:${focusedOutletRequest.nonce}`
+      : urlOutletParam
+      ? `url:${urlOutletParam}`
+      : '';
+    if (!focusKey || outlets.length === 0) return;
+    if (lastHandledFocusKeyRef.current === focusKey) return;
 
-    const reqSap = String(focusedOutletRequest.sapCode || '').trim().toLowerCase();
-    const reqId = String(focusedOutletRequest.id || '').trim().toLowerCase();
-    const reqName = String(focusedOutletRequest.name || '').trim().toLowerCase();
+    const rawUrl = urlOutletParam.toLowerCase();
+    const rawUrlSap = rawUrl.startsWith('out-sap-')
+      ? rawUrl.slice('out-sap-'.length)
+      : rawUrl.startsWith('sap-')
+      ? rawUrl.slice('sap-'.length)
+      : rawUrl;
+
+    const reqSap = String(focusedOutletRequest?.sapCode || rawUrlSap || '').trim().toLowerCase();
+    const reqId = String(focusedOutletRequest?.id || rawUrl || '').trim().toLowerCase();
+    const reqName = String(focusedOutletRequest?.name || '').trim().toLowerCase();
 
     const match =
       (reqSap && outlets.find((o) => String(o.sapCode || '').trim().toLowerCase() === reqSap)) ||
@@ -273,14 +304,14 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
       null;
 
     if (match) {
-      lastHandledFocusNonceRef.current = focusedOutletRequest.nonce;
+      lastHandledFocusKeyRef.current = focusKey;
       setActiveQuickFilters([]);
       setActiveFilter('all');
       setSelectedOutletId(match.id);
       setSheetState('peek');
       setIsLayersOpen(false);
     }
-  }, [focusedOutletRequest?.nonce, focusedOutletRequest, outlets]);
+  }, [focusedOutletRequest?.nonce, focusedOutletRequest, urlOutletParam, outlets]);
 
   const plannedStops = useMemo(
     () =>
@@ -494,7 +525,7 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
       : 'bottom-[calc(78px+env(safe-area-inset-bottom,0px))]';
 
   return (
-    <div className="dark ov-scope relative w-full h-full flex flex-col overflow-hidden ov-atmospheric-canvas select-none">
+    <div className="ov-scope relative w-full h-full flex flex-col overflow-hidden ov-atmospheric-canvas select-none">
       {/* DESKTOP COMMAND CENTER HEADER BAR (md+) */}
       <DesktopTopBar
         metrics={journeyMetrics}
@@ -537,7 +568,7 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
         {/* Loading Banner */}
         {(isLoadingOutlets || isSyncingPjp) && outlets.length === 0 && (
           <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 z-[440] flex justify-center pointer-events-none">
-            <div className="ov-panel px-4 py-2 rounded-xl text-xs font-semibold text-sky-200">
+            <div className="ov-panel px-4 py-2 rounded-xl text-xs font-semibold text-[#0066FF] dark:text-sky-200">
               Syncing live territory pins…
             </div>
           </div>
@@ -638,9 +669,9 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
           <div
             role="dialog"
             aria-label="GeoIntel Settings"
-            className="md:hidden fixed inset-x-3 bottom-[calc(76px+env(safe-area-inset-bottom,0px))] z-[475] max-w-sm mx-auto ov-panel-elevated rounded-2xl p-4 text-[#F1F5FF] animate-fade-in"
+            className="md:hidden fixed inset-x-3 bottom-[calc(76px+env(safe-area-inset-bottom,0px))] z-[475] max-w-sm mx-auto ov-panel-elevated rounded-2xl p-4 text-[var(--text-primary)] animate-fade-in"
           >
-            <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.10]">
+            <div className="flex items-center justify-between pb-2.5 border-b border-black/10 dark:border-white/[0.10]">
               <span className="font-heading text-sm font-bold uppercase tracking-wider">
                 GeoIntel Settings
               </span>
@@ -648,7 +679,7 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
                 type="button"
                 onClick={() => setIsSettingsOpen(false)}
                 aria-label="Close map settings"
-                className="w-9 h-9 rounded-xl flex items-center justify-center text-[#A5B8D5] hover:text-[#F1F5FF] hover:bg-white/10 cursor-pointer"
+                className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
               >
                 <X size={16} />
               </button>
@@ -658,13 +689,13 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
               <button
                 type="button"
                 onClick={() => setShowJourneyPlan((prev) => !prev)}
-                className="w-full min-h-[44px] px-3 rounded-xl ov-glass-recessed hover:border-[#00C8FF]/45 flex items-center justify-between text-xs font-semibold cursor-pointer transition-colors"
+                className="w-full min-h-[44px] px-3 rounded-xl ov-glass-recessed hover:border-[#008DFF]/50 flex items-center justify-between text-xs font-semibold cursor-pointer transition-colors"
               >
                 <span className="flex items-center gap-2">
-                  <Route size={15} className="text-[#00C8FF]" />
+                  <Route size={15} className="text-[#0066FF] dark:text-[#00C8FF]" />
                   Planned Journey Overlay
                 </span>
-                <span className={showJourneyPlan ? 'text-[#00C8FF] font-bold' : 'text-[#647D9E]'}>
+                <span className={showJourneyPlan ? 'text-[#0066FF] dark:text-[#00C8FF] font-bold' : 'text-[var(--text-muted)]'}>
                   {showJourneyPlan ? 'ON' : 'OFF'}
                 </span>
               </button>
@@ -672,17 +703,17 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
               <button
                 type="button"
                 onClick={toggleTheme}
-                className="w-full min-h-[44px] px-3 rounded-xl ov-glass-recessed hover:border-[#00C8FF]/45 flex items-center justify-between text-xs font-semibold cursor-pointer transition-colors"
+                className="w-full min-h-[44px] px-3 rounded-xl ov-glass-recessed hover:border-[#008DFF]/50 flex items-center justify-between text-xs font-semibold cursor-pointer transition-colors"
               >
                 <span className="flex items-center gap-2">
-                  {isDark ? <Sun size={15} className="text-[#FFB800]" /> : <Moon size={15} className="text-[#00C8FF]" />}
+                  {isDark ? <Sun size={15} className="text-[#FFB800]" /> : <Moon size={15} className="text-[#0066FF]" />}
                   App Theme
                 </span>
-                <span className="text-[#A5B8D5]">{isDark ? 'Deep Navy' : 'Light'}</span>
+                <span className="text-[var(--text-secondary)]">{isDark ? 'Deep Navy' : 'Light'}</span>
               </button>
 
-              <div className="rounded-xl ov-chart-well p-2.5 flex items-start gap-2 text-[11px] text-[#A5B8D5] leading-snug">
-                <Info size={14} className="text-[#00C8FF] shrink-0 mt-0.5" />
+              <div className="rounded-xl ov-chart-well p-2.5 flex items-start gap-2 text-[11px] text-[var(--text-secondary)] leading-snug">
+                <Info size={14} className="text-[#0066FF] dark:text-[#00C8FF] shrink-0 mt-0.5" />
                 <span>
                   Live PJP outlet positions from Customer Master paired with browser GPS location tracking. Satellite imagery &copy; Esri.
                 </span>
@@ -692,10 +723,10 @@ export const MobileMapScreen: React.FC<MobileMapScreenProps> = ({
                 <button
                   type="button"
                   onClick={onLogout}
-                  className="w-full min-h-[44px] px-3 rounded-xl bg-[#EF4444]/15 hover:bg-[#EF4444]/25 border border-[#EF4444]/40 flex items-center justify-center gap-2 text-xs font-bold text-[#FCA5A5] cursor-pointer transition-colors"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-rose-500/12 hover:bg-rose-500/20 border border-rose-500/35 flex items-center justify-center gap-2 text-xs font-bold text-rose-600 dark:text-[#FCA5A5] cursor-pointer transition-colors"
                 >
                   <LogOut size={15} />
-                  Sign Out ({executive?.name || 'Safwan Asif'})
+                  Sign Out ({executive?.name || 'Account'})
                 </button>
               )}
             </div>

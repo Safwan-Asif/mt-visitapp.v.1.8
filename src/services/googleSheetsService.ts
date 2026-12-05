@@ -1,8 +1,3 @@
-import {
-  getGoogleAccessToken,
-  uploadImageToGoogleDrive,
-  appendRowToGoogleSheetDirect
-} from './googleAuthService';
 import { sendAuditToSheetWriteN8n, validateHttpsDriveUrl } from './n8nService';
 import { PlanogramComplianceResult } from '../types';
 import { getDohaDateKey, getDohaTimeKey } from '../utils/dohaTime';
@@ -15,9 +10,9 @@ export const TARGET_SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/1Z
 export const TARGET_DRIVE_FOLDER_ID = '19gOKo7bgAMoB4zu_DBSbodeEr_wMGJCL';
 export const TARGET_DRIVE_FOLDER_URL = 'https://drive.google.com/drive/folders/19gOKo7bgAMoB4zu_DBSbodeEr_wMGJCL?usp=sharing';
 
-// Master PJP Journey Plan Google Sheet provided by user
-export const PJP_SPREADSHEET_ID = '19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94';
-export const PJP_SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94/edit?usp=sharing';
+// Master PJP Journey Plan Google Sheet (canonical unified ID)
+export const PJP_SPREADSHEET_ID = '1utP_XvGTmAmduJOujPZO31BWVnd9kRV1lez-8Wh5FTI';
+export const PJP_SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/1utP_XvGTmAmduJOujPZO31BWVnd9kRV1lez-8Wh5FTI/edit?usp=sharing';
 
 import {
   toDirectDriveImageUrl,
@@ -129,7 +124,7 @@ export async function sendAuditToAppsScriptProxy(
 ): Promise<AppsScriptProxyResult> {
   const payload: AppsScriptAuditPayload = {
     Timestamp: auditInput.timestamp || new Date().toISOString(),
-    RepId: auditInput.repId || '#9',
+    RepId: auditInput.repId || '',
     OutletId: auditInput.outletId,
     OutletName: auditInput.outletName || '',
     AccountName: auditInput.accountName || '',
@@ -165,15 +160,15 @@ export async function sendAuditToAppsScriptProxy(
     const resData = await response.json();
     return {
       success: true,
-      message: resData.message || '✓ Audit data sent to Google Apps Script proxy',
+      message: resData.message || 'Audit record synchronized to Google Sheets',
       payloadSent: payload,
       endpointUrl: appsScriptEndpointUrl
     };
   } catch (err: any) {
-    console.error('[googleSheetsService] Apps Script Proxy send error:', err);
+    console.error('[googleSheetsService] Cloud sheet sync error:', err);
     return {
       success: false,
-      message: `Failed to dispatch Apps Script proxy: ${err?.message || 'Network error'}`,
+      message: `Unable to sync audit record: ${err?.message || 'Network error'}`,
       payloadSent: payload,
       endpointUrl: appsScriptEndpointUrl,
       error: err?.message
@@ -202,14 +197,26 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
   let directDriveSuccess = false;
   let directSheetsSuccess = false;
 
-  const accessToken = getGoogleAccessToken();
+  let googleWorkspaceMod: typeof import('./googleAuthService') | null = null;
+  let accessToken: string | null = null;
+  try {
+    const hasWorkspaceSession =
+      typeof sessionStorage !== 'undefined' &&
+      sessionStorage.getItem('marviz_google_workspace_active') === '1';
+    if (hasWorkspaceSession) {
+      googleWorkspaceMod = await import('./googleAuthService');
+      accessToken = googleWorkspaceMod.getGoogleAccessToken();
+    }
+  } catch {
+    accessToken = null;
+  }
 
   // Only upload directly if user has Workspace token AND no confirmed HTTPS Drive URL exists yet
-  if (accessToken) {
+  if (accessToken && googleWorkspaceMod) {
     try {
       if (!safeHttpsPhotoUrl && rawPhotoCandidate.startsWith('data:image')) {
         const fileName = `Audit_${outletCode}_${auditData.category.replace(/\s+/g, '_')}_${Date.now()}.png`;
-        const uploadResult = await uploadImageToGoogleDrive(
+        const uploadResult = await googleWorkspaceMod.uploadImageToGoogleDrive(
           accessToken,
           rawPhotoCandidate,
           fileName,
@@ -227,8 +234,8 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
 
       const rowValues = [
         timestampStr,
-        auditData.repId || '#9',
-        auditData.repName || 'Safwan Asif',
+        auditData.repId || '',
+        auditData.repName || '',
         auditData.accountName || '',
         outletCode,
         auditData.outletName,
@@ -247,7 +254,7 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
         safeHttpsPhotoUrl || 'No Photo Link'
       ];
 
-      await appendRowToGoogleSheetDirect(
+      await googleWorkspaceMod.appendRowToGoogleSheetDirect(
         accessToken,
         TARGET_SPREADSHEET_ID,
         'A:Z',
@@ -272,8 +279,8 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
       accountName: auditData.accountName || '',
       outletCode: outletCode,
       category: auditData.category as any,
-      repName: auditData.repName || 'Safwan Asif',
-      repId: auditData.repId || '#9',
+      repName: auditData.repName || '',
+      repId: auditData.repId || '',
       totalFacings: auditData.totalFacings,
       primarySharePct: auditData.shareOfShelfPct,
       shareOfShelfPct: auditData.shareOfShelfPct,
@@ -310,8 +317,8 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
     accountName: auditData.accountName || '',
     outletCode: outletCode,
     category: auditData.category,
-    repId: auditData.repId || '#9',
-    repName: auditData.repName || 'Safwan Asif',
+    repId: auditData.repId || '',
+    repName: auditData.repName || '',
     totalFacings: auditData.totalFacings,
     shareOfShelfPct: auditData.shareOfShelfPct,
     shareOfShelfLabel: auditData.shareOfShelfLabel,
@@ -518,17 +525,23 @@ export interface VisitRow {
   start_time: string;
   end_time: string;
   rep: string;
+  rep_id?: string;
   outlet: string;
+  sap_code?: string;
   gps_lat: number | null;
   gps_lng: number | null;
   data_confidence: string;
   categories_completed: string;
+  visit_status?: string;
   app_version: string;
   synced_at?: string;
 }
 
 export interface CategoryAuditRow {
   row_key: string;
+  audit_id?: string;
+  visit_id?: string;
+  date?: string;
   timestamp: string;
   rep_id: string;
   rep_name: string;
@@ -548,6 +561,10 @@ export interface CategoryAuditRow {
   posm_wobbler: string;
   needs_review: string;
   annotated_drive_photo_url: string;
+  annotated_drive_id?: string;
+  oos_sku_count?: number | null;
+  original_photo_drive_url?: string;
+  focus_sku_compliance_pct?: number | null;
   overall_score?: number | null;
   compliance_status?: string;
   brand_wise_pct?: number | null;
@@ -870,11 +887,15 @@ export async function syncFieldIntelToGoogleSheets(
   try {
     if (auditRecord) {
       const compliance: PlanogramComplianceResult | undefined = auditRecord.planogramCompliance;
+      const resolvedAuditId = options?.auditId || auditRecord.auditId || `${visitId}|${category}`;
       const catAuditRow: CategoryAuditRow = {
         row_key: `${visitId}|${category}|category_audits|0`,
+        audit_id: resolvedAuditId,
+        visit_id: visitId,
+        date: visitMetadata?.date || getDohaDateKey(),
         timestamp: auditRecord.timestamp || new Date().toISOString(),
-        rep_id: auditRecord.repId || '#9',
-        rep_name: auditRecord.repName || 'Safwan Asif',
+        rep_id: auditRecord.repId || '',
+        rep_name: auditRecord.repName || '',
         account_name: auditRecord.accountName || '',
         outlet_code: auditRecord.sapCode || auditRecord.outletCode || '',
         outlet_name: auditRecord.outletName || outletId,
@@ -893,6 +914,9 @@ export async function syncFieldIntelToGoogleSheets(
         annotated_drive_photo_url: validateHttpsDriveUrl(
           auditRecord.driveUrl || auditRecord.annotatedImage || auditRecord.photoUrl || ''
         ),
+        annotated_drive_id: auditRecord.driveId || '',
+        oos_sku_count:
+          typeof auditRecord.oosSkuCount === 'number' ? auditRecord.oosSkuCount : null,
         overall_score: compliance?.hasPlanogram ? compliance.overallScore : null,
         compliance_status: compliance?.hasPlanogram ? compliance.overallStatus : 'NO_PLANOGRAM',
         brand_wise_pct: compliance?.hasPlanogram ? compliance.brandWisePct : null,
@@ -921,7 +945,7 @@ export async function syncFieldIntelToGoogleSheets(
                 visit_id: visitId,
                 date: dateStr,
                 time: timeStr,
-                rep: auditRecord.repName || auditRecord.repId || '#9',
+                rep: auditRecord.repName || auditRecord.repId || '',
                 sap_code: compliance.sapCode || auditRecord.sapCode || '',
                 outlet: auditRecord.outletName || outletId,
                 category,
@@ -957,12 +981,15 @@ export async function syncFieldIntelToGoogleSheets(
         date: visitMetadata.date || getDohaDateKey(),
         start_time: visitMetadata.start_time || '09:00',
         end_time: visitMetadata.end_time || '09:30',
-        rep: visitMetadata.rep || 'Safwan Asif',
+        rep: visitMetadata.rep || '',
+        rep_id: visitMetadata.rep_id || auditRecord?.repId || '',
         outlet: visitMetadata.outlet || outletId,
+        sap_code: visitMetadata.sap_code || auditRecord?.sapCode || auditRecord?.outletCode || '',
         gps_lat: visitMetadata.gps_lat || null,
         gps_lng: visitMetadata.gps_lng || null,
         data_confidence: visitMetadata.data_confidence || 'High',
         categories_completed: visitMetadata.categories_completed || category,
+        visit_status: visitMetadata.visit_status || 'partial',
         app_version: '2.0.0'
       } : undefined,
       tables: multiTablePayload
@@ -1327,8 +1354,8 @@ export function getAppsScriptTemplateCode(): string {
 
     sheet.appendRow([
       data.timestamp || new Date().toLocaleString(),
-      data.repId || "#9",
-      data.repName || "Safwan Asif",
+      data.repId || "",
+      data.repName || "",
       data.accountName || "",
       data.outletCode || data.outletId || "",
       data.outletName || "",

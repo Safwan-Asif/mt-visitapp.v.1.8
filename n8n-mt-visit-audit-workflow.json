@@ -30,7 +30,11 @@
               },
               {
                 "name": "Access-Control-Allow-Origin",
-                "value": "*"
+                "value": "={{ ['https://mt-visitapp-v-1-8.vercel.app', 'http://localhost:3000', 'http://127.0.0.1:3000'].includes($json.headers?.origin) || /^https:\\/\\/[a-z0-9-]+\\.[a-z0-9-]+\\.run\\.app$/i.test($json.headers?.origin || '') ? $json.headers.origin : 'https://mt-visitapp-v-1-8.vercel.app' }}"
+              },
+              {
+                "name": "Vary",
+                "value": "Origin"
               }
             ]
           }
@@ -316,7 +320,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "https://mt-app-v-sf1.vercel.app/api/audits/jobs/callback",
+        "url": "https://mt-visitapp-v-1-8.vercel.app/api/audits/jobs/callback",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -346,7 +350,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "https://mt-app-v-sf1.vercel.app/api/audits/jobs/callback",
+        "url": "https://mt-visitapp-v-1-8.vercel.app/api/audits/jobs/callback",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,

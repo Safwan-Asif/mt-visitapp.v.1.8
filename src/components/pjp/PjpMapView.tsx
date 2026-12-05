@@ -3,7 +3,12 @@ import { motion, useReducedMotion } from 'motion/react';
 import { ChevronLeft, ChevronRight, Navigation, Check } from 'lucide-react';
 import { Outlet } from '../../types';
 import { PjpGoogleMap, PjpMapOutletItem } from '../PjpGoogleMap';
-import { OptimizedRouteLeg, resolveOutletCoordinates } from '../../services/pjpService';
+import {
+  OptimizedRouteLeg,
+  PjpStopLifecycleInfo,
+  PjpStopLifecycleStatus,
+  resolveOutletCoordinates
+} from '../../services/pjpService';
 
 interface PjpMapViewProps {
   outlets: Outlet[];
@@ -19,6 +24,7 @@ interface PjpMapViewProps {
   onRequestRefreshOrigin?: () => void;
   legByOutletId: Record<string, OptimizedRouteLeg>;
   estimatedLegsById: Record<string, OptimizedRouteLeg>;
+  lifecycleByOutletId?: Record<string, PjpStopLifecycleInfo>;
 }
 
 function formatKm(meters?: number): string {
@@ -48,12 +54,17 @@ export const PjpMapView: React.FC<PjpMapViewProps> = ({
   isDark,
   onRequestRefreshOrigin,
   legByOutletId,
-  estimatedLegsById
+  estimatedLegsById,
+  lifecycleByOutletId
 }) => {
   const shouldReduceMotion = useReducedMotion();
 
   const firstPendingOutletId =
-    outlets.find((o) => !Object.values(o.progress).every((s) => s === 'Completed'))?.id || null;
+    outlets.find((o) => {
+      const info = lifecycleByOutletId?.[o.id];
+      if (info) return info.status !== 'Completed';
+      return !Object.values(o.progress).every((s) => s === 'Completed');
+    })?.id || null;
 
   const focusOutlet =
     outlets.find((o) => o.id === selectedOutletId) ||
@@ -73,31 +84,50 @@ export const PjpMapView: React.FC<PjpMapViewProps> = ({
     ? focusItem?.coords || resolveOutletCoordinates(focusOutlet, Math.max(0, focusIdx))
     : null;
 
-  const doneCount = focusOutlet
+  const focusLifecycle = focusOutlet ? lifecycleByOutletId?.[focusOutlet.id] : undefined;
+  const progressDoneCount = focusOutlet
     ? Object.values(focusOutlet.progress).filter((s) => s === 'Completed').length
     : 0;
-  const isDone = doneCount === 3;
-  const isPartial = doneCount > 0 && doneCount < 3;
+  const doneCount = focusLifecycle ? focusLifecycle.confirmedCategoriesCount : progressDoneCount;
+  const lifecycleStatus: PjpStopLifecycleStatus =
+    focusLifecycle?.status ||
+    (focusOutlet?.isUnmapped || focusOutlet?.sequence === 'Ad-Hoc'
+      ? 'Non-Planned'
+      : doneCount >= 3
+      ? 'Completed'
+      : doneCount > 0
+      ? 'In Progress'
+      : 'Planned');
+  const isDone =
+    lifecycleStatus === 'Completed' ||
+    (lifecycleStatus === 'Non-Planned' && doneCount >= 3);
+  const isPartial = lifecycleStatus === 'In Progress';
   const isNextStop = Boolean(focusOutlet && focusOutlet.id === firstPendingOutletId);
 
-  const statusEyebrow = isDone
-    ? 'COMPLETED'
-    : isNextStop
-    ? 'NEXT STOP'
-    : isPartial
-    ? 'IN PROGRESS'
-    : 'SELECTED STOP';
+  const statusEyebrow =
+    lifecycleStatus === 'Planned' && isNextStop
+      ? 'PLANNED · NEXT'
+      : lifecycleStatus.toUpperCase();
 
-  const statusToneClass = isDone
-    ? 'text-[#16A34A] dark:text-[#4ADE80]'
-    : isNextStop
-    ? 'text-[#0066FF] dark:text-[#00C8FF]'
-    : isPartial
-    ? 'text-amber-600 dark:text-amber-400'
-    : 'text-[var(--text-secondary)]';
+  const statusToneClass =
+    lifecycleStatus === 'Completed'
+      ? 'text-[#16A34A] dark:text-[#4ADE80]'
+      : lifecycleStatus === 'Missed'
+      ? 'text-rose-600 dark:text-rose-400'
+      : lifecycleStatus === 'Delayed'
+      ? 'text-sky-600 dark:text-sky-300'
+      : lifecycleStatus === 'Non-Planned'
+      ? 'text-purple-600 dark:text-purple-300'
+      : isNextStop
+      ? 'text-[#0066FF] dark:text-[#00C8FF]'
+      : isPartial
+      ? 'text-amber-600 dark:text-amber-400'
+      : 'text-[var(--text-secondary)]';
 
   const badgeToneClass = isDone
     ? 'bg-[#22C55E] text-white shadow-[0_0_12px_rgba(34,197,94,0.4)]'
+    : lifecycleStatus === 'Missed'
+    ? 'bg-rose-500 text-white'
     : isNextStop
     ? 'btn-electric-blue text-white'
     : isPartial

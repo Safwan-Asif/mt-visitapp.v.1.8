@@ -122,6 +122,7 @@ export interface AccountGroupSummary {
 export interface AccountDonutSegment {
   label: string;
   mton: number;
+  outletCount?: number;
   sharePct: number;
   color: string;
   dash: string;

@@ -98,9 +98,8 @@ export function provenanceMetaLabel(prov: DataProvenance): {
     case 'cached':
       return { text: 'Cached snapshot', tone: 'neutral' };
     case 'simulated':
-      return { text: 'Simulated', tone: 'simulated' };
     default:
-      return { text: 'No audit data', tone: 'unavailable' };
+      return { text: 'Not evaluated', tone: 'unavailable' };
   }
 }
 
@@ -148,6 +147,7 @@ export const SignatureSalesGauge: React.FC<{
   ty1: string;
   tx2: string;
   ty2: string;
+  hasData?: boolean;
   isDark: boolean;
   periodLabel: string;
   onInspectSales?: () => void;
@@ -164,6 +164,7 @@ export const SignatureSalesGauge: React.FC<{
   ty1,
   tx2,
   ty2,
+  hasData = false,
   isDark,
   periodLabel,
   onInspectSales,
@@ -299,27 +300,33 @@ export const SignatureSalesGauge: React.FC<{
         {/* Centered Hero Numerical Readout */}
         <div className="absolute inset-x-0 bottom-[6px] flex flex-col items-center justify-end pointer-events-none">
           <div
-            className={`font-heading font-extrabold leading-[0.88] tracking-tight text-[var(--text-primary)] ${
-              compact ? 'text-[52px] sm:text-[56px]' : 'text-[58px] sm:text-[62px]'
-            }`}
+            className={`font-heading font-extrabold leading-[0.88] tracking-tight ${
+              hasData ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
+            } ${compact ? 'text-[52px] sm:text-[56px]' : 'text-[58px] sm:text-[62px]'}`}
           >
-            <AnimatedNumber value={pct} suffix="%" />
+            {hasData ? <AnimatedNumber value={pct} suffix="%" /> : 'N/A'}
           </div>
           <div className="mt-1.5 flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)] ov-tabular">
-            <span>
-              <strong className="font-semibold text-[var(--text-primary)]">{mtd}</strong> /{' '}
-              {target} MTON
-            </span>
-            <span className="text-[var(--text-muted)]">·</span>
-            <span
-              className={
-                deltaPace >= 0
-                  ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
-                  : 'text-amber-600 dark:text-amber-400 font-semibold'
-              }
-            >
-              {deltaPace >= 0 ? `+${deltaPace}` : deltaPace} pts vs pace
-            </span>
+            {hasData ? (
+              <>
+                <span>
+                  <strong className="font-semibold text-[var(--text-primary)]">{mtd}</strong> /{' '}
+                  {target} MTON
+                </span>
+                <span className="text-[var(--text-muted)]">·</span>
+                <span
+                  className={
+                    deltaPace >= 0
+                      ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                      : 'text-amber-600 dark:text-amber-400 font-semibold'
+                  }
+                >
+                  {deltaPace >= 0 ? `+${deltaPace}` : deltaPace} pts vs pace
+                </span>
+              </>
+            ) : (
+              <span className="text-[var(--text-muted)]">Sales feed not connected</span>
+            )}
           </div>
         </div>
       </div>
@@ -329,7 +336,7 @@ export const SignatureSalesGauge: React.FC<{
         <div className="text-center">
           <div className="text-[11px] text-[var(--text-muted)]">Remaining</div>
           <div className="text-sm font-bold text-[var(--text-primary)] mt-0.5">
-            <AnimatedNumber value={remaining} suffix=" MTON" />
+            {hasData ? <AnimatedNumber value={remaining} suffix=" MTON" /> : '—'}
           </div>
         </div>
 
@@ -341,8 +348,14 @@ export const SignatureSalesGauge: React.FC<{
         <div className="text-center">
           <div className="text-[11px] text-[var(--text-muted)]">Required /day</div>
           <div className="text-sm font-bold text-[var(--text-primary)] mt-0.5">
-            {perDay}{' '}
-            <span className="text-[11px] font-normal text-[var(--text-muted)]">MTON</span>
+            {hasData ? (
+              <>
+                {perDay}{' '}
+                <span className="text-[11px] font-normal text-[var(--text-muted)]">MTON</span>
+              </>
+            ) : (
+              '—'
+            )}
           </div>
         </div>
 
@@ -353,13 +366,18 @@ export const SignatureSalesGauge: React.FC<{
 
         <div className="text-center">
           <div className="text-[11px] text-[var(--text-muted)]">Cycle Pace</div>
-          <div className="text-sm font-bold text-[var(--text-primary)] mt-0.5">{pace}%</div>
+          <div className="text-sm font-bold text-[var(--text-primary)] mt-0.5">
+            {hasData ? `${pace}%` : '—'}
+          </div>
         </div>
       </div>
 
       {/* Quiet Inline Provenance & Cycle Metadata */}
       <div className="relative z-10 mt-2 flex items-center justify-center gap-1.5 text-[11px] text-[var(--text-muted)] ov-tabular">
-        <ProvenanceInline label="Simulated" tone="simulated" />
+        <ProvenanceInline
+          label={hasData ? 'Verified ERP' : 'ERP feed pending'}
+          tone={hasData ? 'live' : 'unavailable'}
+        />
         <span>·</span>
         <span>{periodLabel}</span>
       </div>
@@ -705,6 +723,19 @@ export const InteractiveTrajectoryChart: React.FC<{
   const [activeIdx, setActiveIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
+  if (points.length === 0) {
+    return (
+      <div className="py-6 text-center space-y-1">
+        <div className="text-xs font-semibold text-[var(--text-secondary)]">
+          No Sales Trajectory Data Available
+        </div>
+        <p className="text-[11px] text-[var(--text-muted)]">
+          Daily MTON sales figures will populate automatically once the sales data feed is connected.
+        </p>
+      </div>
+    );
+  }
+
   const W = 440;
   const H = 166;
   const padLeft = 34;
@@ -989,6 +1020,19 @@ export const InteractiveSosTrendChart: React.FC<{
 }> = ({ points, isDark, accentColor }) => {
   const [activeIdx, setActiveIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+
+  if (points.length === 0) {
+    return (
+      <div className="py-5 text-center space-y-1">
+        <div className="text-xs font-semibold text-[var(--text-secondary)]">
+          No Historical SOS Trend Available
+        </div>
+        <p className="text-[11px] text-[var(--text-muted)]">
+          Share of Shelf trend observations will appear once multiple verified audit dates are recorded.
+        </p>
+      </div>
+    );
+  }
 
   const W = 360;
   const H = 112;

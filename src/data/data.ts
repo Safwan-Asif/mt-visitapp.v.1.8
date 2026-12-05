@@ -42,8 +42,8 @@ export const MAP_BASE_STYLES: MapBaseStyleConfig[] = [
     id: 'tactical_terrain',
     label: 'Tactical Terrain',
     shortLabel: 'Terrain',
-    description: 'Dark topographic road & contour grading',
-    tileUrl: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+    description: 'Topographic road & contour grading',
+    tileUrl: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
     attribution: '&copy; OpenStreetMap contributors &copy; CARTO'
   },
   {
@@ -100,14 +100,14 @@ export interface MapOutlet {
   healthStatus: OutletHealthStatus;
   scheduledForToday: boolean;
   visitOrder: number | null;
-  sosScore: number; // 0 - 5 aggregate index
-  previousSosScore: number;
-  flourSosPct: number; // Target > 50%
-  edibleOilSosPct: number; // Target > 50%
-  pastaSosPct: number; // Target > 50%
-  planogramPercentage: number; // 0 - 100
-  previousPlanogramPercentage: number;
-  oosSkuCount: number;
+  sosScore: number | null; // 0 - 5 aggregate index, null if unaudited
+  previousSosScore: number | null;
+  flourSosPct: number | null; // Target > 50%, null if unaudited
+  edibleOilSosPct: number | null; // Target > 50%, null if unaudited
+  pastaSosPct: number | null; // Target > 50%, null if unaudited
+  planogramPercentage: number | null; // 0 - 100, null if NO_PLANOGRAM or unaudited
+  previousPlanogramPercentage: number | null;
+  oosSkuCount: number | null; // null if not evaluated, 0 if evaluated and zero
   lastVisitDate: string; // ISO YYYY-MM-DD or '' if unaudited
   issues: string[];
 }
@@ -135,427 +135,10 @@ export const DOHA_CENTER: [number, number] = [25.2854, 51.531];
 export const DEFAULT_EXECUTIVE_LOCATION: ExecutiveLocation = {
   latitude: 25.2768,
   longitude: 51.5236,
-  label: 'Field Executive · Doha Central (Demo)',
+  label: 'Doha Central',
   isLiveGps: false
 };
 
-/**
- * 18 demonstration outlet records across Doha, Qatar.
- * Approximate coordinates are illustrative demonstration positions only,
- * not verified business GPS coordinates.
- *
- * Relationships:
- * - Total assigned: 18
- * - Scheduled for today: 8 (visitOrder 1..8)
- *   - Completed today: 5 (visitOrder 1..5)
- *   - Planned pending: 3 (visitOrder 6..8)
- * - Assigned but not planned today: 10 (visitOrder null)
- * - Health breakdown: 8 Healthy, 6 Needs Attention, 4 Critical (independent of visitStatus)
- * - Category SOS% target: > 50% for Flour, Edible Oil, and Pasta
- */
-export const MOCK_DOHA_OUTLETS: MapOutlet[] = [
-  // --- TODAY'S 5 COMPLETED VISITS (visitOrder 1..5) ---
-  {
-    id: 'MT-QA-101',
-    name: 'Carrefour City Center',
-    area: 'West Bay, Doha',
-    channel: 'Hypermarket',
-    latitude: 25.3256,
-    longitude: 51.5295,
-    visitStatus: 'completed',
-    healthStatus: 'healthy',
-    scheduledForToday: true,
-    visitOrder: 1,
-    sosScore: 4.4,
-    previousSosScore: 4.1,
-    flourSosPct: 64,
-    edibleOilSosPct: 58,
-    pastaSosPct: 61,
-    planogramPercentage: 92,
-    previousPlanogramPercentage: 88,
-    oosSkuCount: 0,
-    lastVisitDate: '2026-11-18',
-    issues: []
-  },
-  {
-    id: 'MT-QA-102',
-    name: 'Monoprix West Bay',
-    area: 'Al Dafna, Doha',
-    channel: 'Supermarket',
-    latitude: 25.3172,
-    longitude: 51.5228,
-    visitStatus: 'completed',
-    healthStatus: 'healthy',
-    scheduledForToday: true,
-    visitOrder: 2,
-    sosScore: 4.1,
-    previousSosScore: 4.0,
-    flourSosPct: 59,
-    edibleOilSosPct: 54,
-    pastaSosPct: 56,
-    planogramPercentage: 86,
-    previousPlanogramPercentage: 84,
-    oosSkuCount: 1,
-    lastVisitDate: '2026-11-18',
-    issues: ['1 low-stock pasta SKU']
-  },
-  {
-    id: 'MT-QA-103',
-    name: 'Al Meera Al Mansoura',
-    area: 'Al Mansoura, Doha',
-    channel: 'Supermarket',
-    latitude: 25.2749,
-    longitude: 51.5398,
-    visitStatus: 'completed',
-    healthStatus: 'attention',
-    scheduledForToday: true,
-    visitOrder: 3,
-    sosScore: 3.4,
-    previousSosScore: 3.7,
-    flourSosPct: 53,
-    edibleOilSosPct: 44,
-    pastaSosPct: 49,
-    planogramPercentage: 74,
-    previousPlanogramPercentage: 79,
-    oosSkuCount: 3,
-    lastVisitDate: '2026-11-18',
-    issues: ['Oil shelf facings dropped below 50%', '3 SKUs out of stock']
-  },
-  {
-    id: 'MT-QA-104',
-    name: 'Lulu Express Bin Mahmoud',
-    area: 'Bin Mahmoud, Doha',
-    channel: 'Express',
-    latitude: 25.2842,
-    longitude: 51.5141,
-    visitStatus: 'completed',
-    healthStatus: 'healthy',
-    scheduledForToday: true,
-    visitOrder: 4,
-    sosScore: 4.0,
-    previousSosScore: 3.8,
-    flourSosPct: 57,
-    edibleOilSosPct: 53,
-    pastaSosPct: 55,
-    planogramPercentage: 84,
-    previousPlanogramPercentage: 80,
-    oosSkuCount: 0,
-    lastVisitDate: '2026-11-18',
-    issues: []
-  },
-  {
-    id: 'MT-QA-105',
-    name: 'Safari Hypermarket Salwa',
-    area: 'Salwa Road, Doha',
-    channel: 'Hypermarket',
-    latitude: 25.2618,
-    longitude: 51.4914,
-    visitStatus: 'completed',
-    healthStatus: 'critical',
-    scheduledForToday: true,
-    visitOrder: 5,
-    sosScore: 2.6,
-    previousSosScore: 3.3,
-    flourSosPct: 43,
-    edibleOilSosPct: 36,
-    pastaSosPct: 41,
-    planogramPercentage: 61,
-    previousPlanogramPercentage: 71,
-    oosSkuCount: 5,
-    lastVisitDate: '2026-11-18',
-    issues: ['Severe cooking oil OOS', 'All categories below 50% SOS target']
-  },
-
-  // --- TODAY'S 3 PENDING PLANNED VISITS (visitOrder 6..8) ---
-  {
-    id: 'MT-QA-106',
-    name: 'Lulu Hypermarket',
-    area: 'Al Muntazah, Doha',
-    channel: 'Hypermarket',
-    latitude: 25.2698,
-    longitude: 51.5315,
-    visitStatus: 'planned',
-    healthStatus: 'critical',
-    scheduledForToday: true,
-    visitOrder: 6,
-    sosScore: 3.2,
-    previousSosScore: 3.8,
-    flourSosPct: 47,
-    edibleOilSosPct: 38,
-    pastaSosPct: 54,
-    planogramPercentage: 68,
-    previousPlanogramPercentage: 76,
-    oosSkuCount: 4,
-    lastVisitDate: '2026-11-12',
-    issues: ['Edible Oil & Flour below 50% SOS', '4 SKUs currently out of stock']
-  },
-  {
-    id: 'MT-QA-107',
-    name: 'Carrefour Villaggio',
-    area: 'Al Waab, Doha',
-    channel: 'Hypermarket',
-    latitude: 25.2602,
-    longitude: 51.4426,
-    visitStatus: 'planned',
-    healthStatus: 'attention',
-    scheduledForToday: true,
-    visitOrder: 7,
-    sosScore: 3.5,
-    previousSosScore: 3.6,
-    flourSosPct: 48,
-    edibleOilSosPct: 52,
-    pastaSosPct: 55,
-    planogramPercentage: 75,
-    previousPlanogramPercentage: 78,
-    oosSkuCount: 2,
-    lastVisitDate: '2026-11-13',
-    issues: ['Flour bay SOS below 50% target', 'Planogram misalignment']
-  },
-  {
-    id: 'MT-QA-108',
-    name: 'Al Meera Old Airport',
-    area: 'Old Airport, Doha',
-    channel: 'Supermarket',
-    latitude: 25.2524,
-    longitude: 51.5568,
-    visitStatus: 'planned',
-    healthStatus: 'healthy',
-    scheduledForToday: true,
-    visitOrder: 8,
-    sosScore: 4.3,
-    previousSosScore: 4.2,
-    flourSosPct: 62,
-    edibleOilSosPct: 57,
-    pastaSosPct: 60,
-    planogramPercentage: 89,
-    previousPlanogramPercentage: 87,
-    oosSkuCount: 0,
-    lastVisitDate: '2026-11-15',
-    issues: []
-  },
-
-  // --- 10 ASSIGNED OUTLETS NOT PLANNED FOR TODAY ---
-  {
-    id: 'MT-QA-109',
-    name: 'Monoprix Pearl Qatar',
-    area: 'The Pearl, Doha',
-    channel: 'Supermarket',
-    latitude: 25.3688,
-    longitude: 51.5476,
-    visitStatus: 'unscheduled',
-    healthStatus: 'healthy',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 4.5,
-    previousSosScore: 4.4,
-    flourSosPct: 66,
-    edibleOilSosPct: 61,
-    pastaSosPct: 65,
-    planogramPercentage: 94,
-    previousPlanogramPercentage: 92,
-    oosSkuCount: 0,
-    lastVisitDate: '2026-11-16',
-    issues: []
-  },
-  {
-    id: 'MT-QA-110',
-    name: 'Al Meera Legtaifiya',
-    area: 'Legtaifiya, Doha',
-    channel: 'Supermarket',
-    latitude: 25.3512,
-    longitude: 51.5191,
-    visitStatus: 'unscheduled',
-    healthStatus: 'attention',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 3.4,
-    previousSosScore: 3.7,
-    flourSosPct: 52,
-    edibleOilSosPct: 48,
-    pastaSosPct: 45,
-    planogramPercentage: 73,
-    previousPlanogramPercentage: 77,
-    oosSkuCount: 2,
-    lastVisitDate: '2026-11-10',
-    issues: ['Missing secondary pasta display', '2 SKUs out of stock']
-  },
-  {
-    id: 'MT-QA-111',
-    name: 'Carrefour Landmark',
-    area: 'Al Gharafa, Doha',
-    channel: 'Hypermarket',
-    latitude: 25.3319,
-    longitude: 51.4648,
-    visitStatus: 'unscheduled',
-    healthStatus: 'healthy',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 4.2,
-    previousSosScore: 4.0,
-    flourSosPct: 58,
-    edibleOilSosPct: 55,
-    pastaSosPct: 57,
-    planogramPercentage: 88,
-    previousPlanogramPercentage: 85,
-    oosSkuCount: 1,
-    lastVisitDate: '2026-11-15',
-    issues: ['1 low-stock flour pack']
-  },
-  {
-    id: 'MT-QA-112',
-    name: 'Lulu Hypermarket Al Gharafa',
-    area: 'Al Gharafa North, Doha',
-    channel: 'Hypermarket',
-    latitude: 25.3446,
-    longitude: 51.4545,
-    visitStatus: 'unscheduled',
-    healthStatus: 'critical',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 2.8,
-    previousSosScore: 3.5,
-    flourSosPct: 44,
-    edibleOilSosPct: 39,
-    pastaSosPct: 46,
-    planogramPercentage: 62,
-    previousPlanogramPercentage: 74,
-    oosSkuCount: 5,
-    lastVisitDate: '2026-11-08',
-    issues: ['Overdue audit (10d)', '5 SKUs out of stock']
-  },
-  {
-    id: 'MT-QA-113',
-    name: 'Family Food Centre Al Nasr',
-    area: 'Al Nasr, Doha',
-    channel: 'Supermarket',
-    latitude: 25.2798,
-    longitude: 51.5038,
-    visitStatus: 'unscheduled',
-    healthStatus: 'healthy',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 4.1,
-    previousSosScore: 3.9,
-    flourSosPct: 56,
-    edibleOilSosPct: 54,
-    pastaSosPct: 58,
-    planogramPercentage: 85,
-    previousPlanogramPercentage: 82,
-    oosSkuCount: 0,
-    lastVisitDate: '2026-11-16',
-    issues: []
-  },
-  {
-    id: 'MT-QA-114',
-    name: 'Spar Tawar Mall',
-    area: 'Al Duhail, Doha',
-    channel: 'Hypermarket',
-    latitude: 25.3414,
-    longitude: 51.4879,
-    visitStatus: 'unscheduled',
-    healthStatus: 'attention',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 3.3,
-    previousSosScore: 3.6,
-    flourSosPct: 51,
-    edibleOilSosPct: 42,
-    pastaSosPct: 49,
-    planogramPercentage: 71,
-    previousPlanogramPercentage: 75,
-    oosSkuCount: 3,
-    lastVisitDate: '2026-11-11',
-    issues: ['Edible Oil & Pasta SOS under 50%', '3 SKUs out of stock']
-  },
-  {
-    id: 'MT-QA-115',
-    name: 'Lulu D-Ring Road',
-    area: 'Al Hilal, Doha',
-    channel: 'Hypermarket',
-    latitude: 25.2571,
-    longitude: 51.5395,
-    visitStatus: 'unscheduled',
-    healthStatus: 'healthy',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 4.3,
-    previousSosScore: 4.1,
-    flourSosPct: 60,
-    edibleOilSosPct: 56,
-    pastaSosPct: 59,
-    planogramPercentage: 90,
-    previousPlanogramPercentage: 88,
-    oosSkuCount: 0,
-    lastVisitDate: '2026-11-17',
-    issues: []
-  },
-  {
-    id: 'MT-QA-116',
-    name: 'Al Meera Najma',
-    area: 'Najma, Doha',
-    channel: 'Supermarket',
-    latitude: 25.2689,
-    longitude: 51.5484,
-    visitStatus: 'unscheduled',
-    healthStatus: 'attention',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 3.5,
-    previousSosScore: 3.7,
-    flourSosPct: 53,
-    edibleOilSosPct: 47,
-    pastaSosPct: 51,
-    planogramPercentage: 76,
-    previousPlanogramPercentage: 79,
-    oosSkuCount: 2,
-    lastVisitDate: '2026-11-12',
-    issues: ['Edible Oil SOS at 47%', 'Shelf tag verification needed']
-  },
-  {
-    id: 'MT-QA-117',
-    name: 'Grand Mall Hypermarket',
-    area: 'Mesaimeer, Doha',
-    channel: 'Hypermarket',
-    latitude: 25.2328,
-    longitude: 51.4986,
-    visitStatus: 'unscheduled',
-    healthStatus: 'critical',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 2.7,
-    previousSosScore: 3.4,
-    flourSosPct: 42,
-    edibleOilSosPct: 37,
-    pastaSosPct: 44,
-    planogramPercentage: 64,
-    previousPlanogramPercentage: 72,
-    oosSkuCount: 6,
-    lastVisitDate: '2026-11-07',
-    issues: ['6 SKUs out of stock', 'All SOS categories below 50%']
-  },
-  {
-    id: 'MT-QA-118',
-    name: 'Al Meera Al Wakrah North',
-    area: 'Al Wakrah, Doha South',
-    channel: 'Supermarket',
-    latitude: 25.2145,
-    longitude: 51.5842,
-    visitStatus: 'unscheduled',
-    healthStatus: 'attention',
-    scheduledForToday: false,
-    visitOrder: null,
-    sosScore: 3.5,
-    previousSosScore: 3.8,
-    flourSosPct: 49,
-    edibleOilSosPct: 52,
-    pastaSosPct: 48,
-    planogramPercentage: 77,
-    previousPlanogramPercentage: 81,
-    oosSkuCount: 2,
-    lastVisitDate: '2026-11-14',
-    issues: ['Flour & Pasta SOS near 50% threshold', '2 low-stock SKUs']
-  }
-];
 
 export const DOHA_LANDMARKS: DohaLandmark[] = [
   {
@@ -727,28 +310,34 @@ export function formatLastVisitRecency(
 
   let relativeText = 'Today';
   let tone: 'recent' | 'attention' | 'overdue' = 'recent';
-  let badgeClass = 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+  let badgeClass =
+    'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 dark:border-emerald-400/40';
 
   if (days === 0) {
     relativeText = 'Today';
     tone = 'recent';
-    badgeClass = 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+    badgeClass =
+      'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 dark:border-emerald-400/40';
   } else if (days === 1) {
     relativeText = '1 day ago';
     tone = 'recent';
-    badgeClass = 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+    badgeClass =
+      'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 dark:border-emerald-400/40';
   } else if (days < 4) {
     relativeText = `${days} days ago`;
     tone = 'recent';
-    badgeClass = 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+    badgeClass =
+      'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 dark:border-emerald-400/40';
   } else if (days < 8) {
     relativeText = `${days} days ago`;
     tone = 'attention';
-    badgeClass = 'bg-amber-500/20 text-amber-300 border-amber-400/40';
+    badgeClass =
+      'bg-amber-500/15 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40 dark:border-amber-400/40';
   } else {
     relativeText = `${days} days ago · Overdue`;
     tone = 'overdue';
-    badgeClass = 'bg-red-500/20 text-red-300 border-red-400/40';
+    badgeClass =
+      'bg-red-500/15 dark:bg-red-500/20 text-red-700 dark:text-red-300 border-red-500/35 dark:border-red-400/40';
   }
 
   return {
@@ -766,9 +355,9 @@ export function formatLastVisitRecency(
 export function getBelowTargetSosCategories(outlet: MapOutlet): string[] {
   if (outlet.hasAuditHistory === false) return [];
   const lagging: string[] = [];
-  if (outlet.flourSosPct <= SOS_TARGET_PCT) lagging.push('Flour');
-  if (outlet.edibleOilSosPct <= SOS_TARGET_PCT) lagging.push('Edible Oil');
-  if (outlet.pastaSosPct <= SOS_TARGET_PCT) lagging.push('Pasta');
+  if (outlet.flourSosPct !== null && outlet.flourSosPct <= SOS_TARGET_PCT) lagging.push('Flour');
+  if (outlet.edibleOilSosPct !== null && outlet.edibleOilSosPct <= SOS_TARGET_PCT) lagging.push('Edible Oil');
+  if (outlet.pastaSosPct !== null && outlet.pastaSosPct <= SOS_TARGET_PCT) lagging.push('Pasta');
   return lagging;
 }
 
@@ -784,36 +373,38 @@ export function getDeterministicOutletInsight(outlet: MapOutlet): string {
   }
 
   const laggingCats = getBelowTargetSosCategories(outlet);
-  const lowPlanogram = outlet.planogramPercentage < 70;
-  const warnPlanogram = outlet.planogramPercentage >= 70 && outlet.planogramPercentage < 82;
-  const highOos = outlet.oosSkuCount >= 4;
-  const modOos = outlet.oosSkuCount >= 2 && outlet.oosSkuCount <= 3;
+  const pg = outlet.planogramPercentage;
+  const oos = outlet.oosSkuCount;
+  const lowPlanogram = pg !== null && pg < 70;
+  const warnPlanogram = pg !== null && pg >= 70 && pg < 82;
+  const highOos = oos !== null && oos >= 4;
+  const modOos = oos !== null && oos >= 2 && oos <= 3;
 
   if (laggingCats.length > 0 && highOos) {
-    return `${laggingCats.join(' & ')} SOS ≤50% · ${outlet.oosSkuCount} SKUs out of stock`;
+    return `${laggingCats.join(' & ')} SOS ≤50% · ${oos} SKUs out of stock`;
   }
   if (lowPlanogram && highOos) {
-    return `Planogram drift at ${outlet.planogramPercentage}% · ${outlet.oosSkuCount} SKUs out of stock`;
+    return `Planogram drift at ${pg}% · ${oos} SKUs out of stock`;
   }
   if (highOos) {
-    return `Critical replenishment gap · ${outlet.oosSkuCount} SKUs currently out of stock`;
+    return `Critical replenishment gap · ${oos} SKUs currently out of stock`;
   }
   if (laggingCats.length > 0) {
     return `${laggingCats.join(', ')} SOS below 50% target · Expand shelf facings`;
   }
   if (lowPlanogram) {
-    return `Planogram compliance at ${outlet.planogramPercentage}% · Bay reset required`;
+    return `Planogram compliance at ${pg}% · Bay reset required`;
   }
   if (warnPlanogram && modOos) {
-    return `Planogram at ${outlet.planogramPercentage}% · ${outlet.oosSkuCount} SKUs out of stock`;
+    return `Planogram at ${pg}% · ${oos} SKUs out of stock`;
   }
   if (modOos) {
-    return `Minor availability watch · ${outlet.oosSkuCount} SKUs awaiting restock`;
+    return `Minor availability watch · ${oos} SKUs awaiting restock`;
   }
-  if (outlet.oosSkuCount === 1) {
+  if (oos === 1) {
     return `All SOS categories >50% target · 1 SKU restock check`;
   }
-  return `All SOS categories above 50% target · Optimal shelf execution`;
+  return `All audited categories on target · Optimal shelf execution`;
 }
 
 /**
@@ -852,12 +443,12 @@ export function getDeterministicOutletIssues(outlet: MapOutlet): string[] {
     return [];
   }
   const result: string[] = [];
-  if (outlet.oosSkuCount > 0) {
+  if (outlet.oosSkuCount !== null && outlet.oosSkuCount > 0) {
     result.push(
       `${outlet.oosSkuCount} ${outlet.oosSkuCount === 1 ? 'SKU' : 'SKUs'} currently out of stock`
     );
   }
-  if (outlet.planogramPercentage < 82) {
+  if (outlet.planogramPercentage !== null && outlet.planogramPercentage < 82) {
     result.push('Planogram compliance below target');
   }
   const lagging = getBelowTargetSosCategories(outlet);
@@ -882,10 +473,10 @@ export function getDeterministicRecommendedActions(outlet: MapOutlet): string[] 
     ];
   }
   const actions: string[] = [];
-  if (outlet.oosSkuCount > 0) {
+  if (outlet.oosSkuCount !== null && outlet.oosSkuCount > 0) {
     actions.push('Check missing SKUs');
   }
-  if (outlet.planogramPercentage < 85) {
+  if (outlet.planogramPercentage !== null && outlet.planogramPercentage < 85) {
     actions.push('Correct shelf arrangement');
   }
   if (getBelowTargetSosCategories(outlet).length > 0) {
@@ -900,9 +491,6 @@ export function getDeterministicRecommendedActions(outlet: MapOutlet): string[] 
   return actions.slice(0, 3);
 }
 
-/**
- * Compute an illustrative demo distance & ETA estimate to the next pending visit.
- */
 export function getNextStopDemoEstimate(
   outlets: MapOutlet[],
   execLoc: ExecutiveLocation
@@ -934,17 +522,3 @@ export function getNextStopDemoEstimate(
     isDemoEstimate: true
   };
 }
-
-/**
- * Future-ready data source abstraction so Google Sheets or Supabase
- * can replace the demonstration outlet records cleanly.
- */
-export interface MapOutletDataSource {
-  loadOutlets(): Promise<MapOutlet[]>;
-}
-
-export const mockOutletDataSource: MapOutletDataSource = {
-  async loadOutlets(): Promise<MapOutlet[]> {
-    return MOCK_DOHA_OUTLETS;
-  }
-};

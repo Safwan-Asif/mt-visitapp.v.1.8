@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Award,
   BookOpen,
@@ -12,25 +13,9 @@ import {
   Settings,
   Store
 } from 'lucide-react';
-import {
-  CategoryAuditRecord,
-  FieldRequest,
-  FieldRequestPrefill,
-  Outlet,
-  PlanogramRecord,
-  UserProfile
-} from '../../types';
-import { LivePjpDataset } from '../../services/pjpService';
+import { FieldRequest, Outlet, PlanogramRecord, UserProfile } from '../../types';
 import { fetchFieldRequests, getCachedFieldRequests } from '../../services/requestsService';
-import { QFI_PRODUCT_CATALOGUE } from '../../data/productCatalogue';
-import { RequestsModule } from './RequestsModule';
-import { GalleryModule } from './GalleryModule';
-import { OutletDirectoryModule } from './OutletDirectoryModule';
-import { VisitLogsModule } from './VisitLogsModule';
-import { PlanogramLibraryModule } from './PlanogramLibraryModule';
-import { ProductCatalogueModule } from './ProductCatalogueModule';
-import { SettingsModule } from './SettingsModule';
-import { HelpSupportModule } from './HelpSupportModule';
+import { ROUTES } from '../../routing/routeConfig';
 
 export type MoreSubModuleId =
   | 'hub'
@@ -46,48 +31,42 @@ export type MoreSubModuleId =
 interface MoreWorkspaceScreenProps {
   executive: UserProfile;
   assignedOutlets: Outlet[];
-  audits: Record<string, CategoryAuditRecord>;
-  livePjpDataset: LivePjpDataset;
   planograms: PlanogramRecord[];
-  onOpenOutletInAnalytics: (outlet: Outlet) => void;
-  onOpenOutletOnMap: (outlet: Outlet) => void;
   onPendingRequestsCountChange?: (count: number) => void;
-  onLogout: () => void;
 }
-
-const DEFAULT_PERFORMANCE_URL = 'https://mt-performance-app.vercel.app/';
 
 export const MoreWorkspaceScreen: React.FC<MoreWorkspaceScreenProps> = ({
   executive,
   assignedOutlets,
-  audits,
-  livePjpDataset,
   planograms,
-  onOpenOutletInAnalytics,
-  onOpenOutletOnMap,
-  onPendingRequestsCountChange,
-  onLogout
+  onPendingRequestsCountChange
 }) => {
-  const [activeModule, setActiveModule] = useState<MoreSubModuleId>('hub');
-  const [requests, setRequests] = useState<FieldRequest[]>(() => getCachedFieldRequests());
-  const [isLoadingRequests, setIsLoadingRequests] = useState<boolean>(false);
-  const [requestPrefill, setRequestPrefill] = useState<FieldRequestPrefill | null>(null);
-  const [galleryOutletFilter, setGalleryOutletFilter] = useState<string>('All');
-  const [visitLogsOutletFilter, setVisitLogsOutletFilter] = useState<string>('');
+  const requestScope = useMemo(
+    () => ({
+      username: executive.username,
+      repId: executive.repId,
+      name: executive.name,
+      role: executive.role
+    }),
+    [executive.username, executive.repId, executive.name, executive.role]
+  );
 
-  const loadRequests = async () => {
-    setIsLoadingRequests(true);
-    try {
-      const res = await fetchFieldRequests();
-      setRequests(res.requests);
-    } finally {
-      setIsLoadingRequests(false);
-    }
-  };
+  const [requests, setRequests] = useState<FieldRequest[]>(() =>
+    getCachedFieldRequests(requestScope)
+  );
 
   useEffect(() => {
-    loadRequests();
-  }, []);
+    let active = true;
+    setRequests(getCachedFieldRequests(requestScope));
+    fetchFieldRequests(requestScope)
+      .then((res) => {
+        if (active) setRequests(res.requests);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [requestScope]);
 
   const pendingRequestsCount = useMemo(
     () => requests.filter((r) => r.status === 'Pending').length,
@@ -99,7 +78,7 @@ export const MoreWorkspaceScreen: React.FC<MoreWorkspaceScreenProps> = ({
   }, [pendingRequestsCount, onPendingRequestsCountChange]);
 
   const activePlanogramsCount = useMemo(
-    () => planograms.filter((p) => p.status === 'active').length,
+    () => planograms.filter((p) => String(p.status || '').toLowerCase() === 'active').length,
     [planograms]
   );
 
@@ -111,143 +90,15 @@ export const MoreWorkspaceScreen: React.FC<MoreWorkspaceScreenProps> = ({
       .map((p) => p[0]?.toUpperCase() || '')
       .join('') || 'SA';
 
-  const handleOpenPerformanceApp = () => {
-    const baseUrl =
-      (import.meta as any).env?.VITE_PERFORMANCE_APP_URL || DEFAULT_PERFORMANCE_URL;
-    try {
-      const target = new URL(baseUrl);
-      // Pass only safe, non-sensitive executive display identity (no credentials, tokens, or PINs)
-      if (executive.repId) target.searchParams.set('repId', executive.repId);
-      if (executive.name) target.searchParams.set('executive', executive.name);
-      const win = window.open(target.toString(), '_blank', 'noopener,noreferrer');
-      if (!win) {
-        window.location.assign(target.toString());
-      }
-    } catch {
-      window.open(DEFAULT_PERFORMANCE_URL, '_blank', 'noopener,noreferrer');
-    }
-  };
-
-  if (activeModule === 'requests') {
-    return (
-      <RequestsModule
-        executive={executive}
-        assignedOutlets={assignedOutlets}
-        requests={requests}
-        isLoading={isLoadingRequests}
-        onRefresh={loadRequests}
-        onRequestCreated={(newReq) =>
-          setRequests((prev) => [newReq, ...prev.filter((r) => r.id !== newReq.id)])
-        }
-        onRequestUpdated={(updatedReq) =>
-          setRequests((prev) => prev.map((r) => (r.id === updatedReq.id ? updatedReq : r)))
-        }
-        prefill={requestPrefill}
-        onConsumePrefill={() => setRequestPrefill(null)}
-        onBack={() => setActiveModule('hub')}
-      />
-    );
-  }
-
-  if (activeModule === 'gallery') {
-    return (
-      <GalleryModule
-        executive={executive}
-        assignedOutlets={assignedOutlets}
-        audits={audits}
-        initialOutletFilter={galleryOutletFilter}
-        onBack={() => {
-          setGalleryOutletFilter('All');
-          setActiveModule('hub');
-        }}
-      />
-    );
-  }
-
-  if (activeModule === 'outlet-directory') {
-    return (
-      <OutletDirectoryModule
-        executiveName={executive.name}
-        executiveRepId={executive.repId}
-        assignedOutlets={assignedOutlets}
-        livePjpDataset={livePjpDataset}
-        audits={audits}
-        onViewOutletAnalytics={onOpenOutletInAnalytics}
-        onViewVisitLogs={(outletName) => {
-          setVisitLogsOutletFilter(outletName);
-          setActiveModule('visit-logs');
-        }}
-        onViewGallery={(outletName) => {
-          setGalleryOutletFilter(outletName);
-          setActiveModule('gallery');
-        }}
-        onViewOnMap={onOpenOutletOnMap}
-        onBack={() => setActiveModule('hub')}
-      />
-    );
-  }
-
-  if (activeModule === 'visit-logs') {
-    return (
-      <VisitLogsModule
-        executive={executive}
-        assignedOutlets={assignedOutlets}
-        audits={audits}
-        livePjpDataset={livePjpDataset}
-        initialOutletFilter={visitLogsOutletFilter}
-        onOpenGalleryForOutlet={(outletName) => {
-          setGalleryOutletFilter(outletName);
-          setActiveModule('gallery');
-        }}
-        onBack={() => {
-          setVisitLogsOutletFilter('');
-          setActiveModule('hub');
-        }}
-      />
-    );
-  }
-
-  if (activeModule === 'planogram-library') {
-    return (
-      <PlanogramLibraryModule
-        planograms={planograms}
-        livePjpDataset={livePjpDataset}
-        onRequestPlanogramChange={(prefill) => {
-          setRequestPrefill({ ...prefill, nonce: Date.now() });
-          setActiveModule('requests');
-        }}
-        onBack={() => setActiveModule('hub')}
-      />
-    );
-  }
-
-  if (activeModule === 'product-catalogue') {
-    return <ProductCatalogueModule onBack={() => setActiveModule('hub')} />;
-  }
-
-  if (activeModule === 'settings') {
-    return (
-      <SettingsModule
-        executive={executive}
-        onLogout={onLogout}
-        onBack={() => setActiveModule('hub')}
-      />
-    );
-  }
-
-  if (activeModule === 'help-support') {
-    return <HelpSupportModule onBack={() => setActiveModule('hub')} />;
-  }
-
   type ModuleRowConfig = {
     id: string;
+    to: string;
     title: string;
     description: string;
     icon: React.ComponentType<{ size?: number; strokeWidth?: number; className?: string }>;
     iconToneClass: string;
     badgeText?: string;
     isExternal?: boolean;
-    onClick: () => void;
   };
 
   const sections: Array<{ title: string; items: ModuleRowConfig[] }> = [
@@ -256,47 +107,41 @@ export const MoreWorkspaceScreen: React.FC<MoreWorkspaceScreenProps> = ({
       items: [
         {
           id: 'requests',
+          to: ROUTES.REQUESTS,
           title: 'Requests',
           description: 'Manager visits, planogram changes, PJP & POSM approvals',
           icon: Inbox,
           iconToneClass:
             'bg-[#00C8FF]/15 border-[#00C8FF]/35 text-[#0066FF] dark:text-[#00C8FF]',
-          badgeText: pendingRequestsCount > 0 ? `${pendingRequestsCount} Pending` : undefined,
-          onClick: () => setActiveModule('requests')
+          badgeText: pendingRequestsCount > 0 ? `${pendingRequestsCount} Pending` : undefined
         },
         {
           id: 'gallery',
+          to: ROUTES.GALLERY,
           title: 'Gallery',
           description: 'Historical shelf evidence & AI-analysed audit photos',
           icon: Images,
           iconToneClass:
-            'bg-sky-500/15 border-sky-400/35 text-sky-600 dark:text-sky-400',
-          onClick: () => {
-            setGalleryOutletFilter('All');
-            setActiveModule('gallery');
-          }
+            'bg-sky-500/15 border-sky-400/35 text-sky-600 dark:text-sky-400'
         },
         {
           id: 'outlet-directory',
+          to: ROUTES.OUTLETS,
           title: 'Outlet Directory',
-          description: 'Assigned hypermarket profiles, SAP codes & map jump',
+          description: 'Complete assigned outlet master, SAP codes & map jump',
           icon: Store,
           iconToneClass:
             'bg-[#0066FF]/15 border-[#008DFF]/35 text-[#0066FF] dark:text-[#3B82F6]',
-          badgeText: `${assignedOutlets.length}`,
-          onClick: () => setActiveModule('outlet-directory')
+          badgeText: `${assignedOutlets.length}`
         },
         {
           id: 'visit-logs',
+          to: ROUTES.VISITS,
           title: 'Visit Logs',
-          description: 'Historical store check-ins, SOS & compliance timelines',
+          description: 'Historical store check-ins, SOS & field intelligence',
           icon: ClipboardList,
           iconToneClass:
-            'bg-indigo-500/15 border-indigo-400/35 text-indigo-600 dark:text-indigo-400',
-          onClick: () => {
-            setVisitLogsOutletFilter('');
-            setActiveModule('visit-logs');
-          }
+            'bg-indigo-500/15 border-indigo-400/35 text-indigo-600 dark:text-indigo-400'
         }
       ]
     },
@@ -305,23 +150,22 @@ export const MoreWorkspaceScreen: React.FC<MoreWorkspaceScreenProps> = ({
       items: [
         {
           id: 'planogram-library',
+          to: ROUTES.PLANOGRAMS,
           title: 'Planogram Library',
-          description: 'Approved shelf-layout schematics & facing targets',
+          description: 'Governed shelf-layout versions, approvals & facing targets',
           icon: LayoutGrid,
           iconToneClass:
             'bg-[#22C55E]/15 border-[#22C55E]/35 text-emerald-600 dark:text-[#22C55E]',
-          badgeText: activePlanogramsCount > 0 ? `${activePlanogramsCount}` : undefined,
-          onClick: () => setActiveModule('planogram-library')
+          badgeText: activePlanogramsCount > 0 ? `${activePlanogramsCount}` : undefined
         },
         {
           id: 'product-catalogue',
+          to: ROUTES.CATALOGUE,
           title: 'Product Catalogue',
-          description: 'QFI SKU packshots, SAP item codes & barcodes',
+          description: 'Live Product Master SKUs, outlet assortments & SAP codes',
           icon: BookOpen,
           iconToneClass:
-            'bg-[#FFB800]/15 border-[#FFB800]/35 text-amber-600 dark:text-[#FFB800]',
-          badgeText: `${QFI_PRODUCT_CATALOGUE.length} SKUs`,
-          onClick: () => setActiveModule('product-catalogue')
+            'bg-[#FFB800]/15 border-[#FFB800]/35 text-amber-600 dark:text-[#FFB800]'
         }
       ]
     },
@@ -330,13 +174,13 @@ export const MoreWorkspaceScreen: React.FC<MoreWorkspaceScreenProps> = ({
       items: [
         {
           id: 'my-performance',
+          to: ROUTES.PERFORMANCE,
           title: 'My Performance',
           description: 'Launch live Modern Trade KPI scorecard portal',
           icon: Award,
           iconToneClass:
             'bg-[#00C8FF]/15 border-[#00C8FF]/35 text-[#0066FF] dark:text-[#00C8FF]',
-          isExternal: true,
-          onClick: handleOpenPerformanceApp
+          isExternal: true
         }
       ]
     },
@@ -345,21 +189,21 @@ export const MoreWorkspaceScreen: React.FC<MoreWorkspaceScreenProps> = ({
       items: [
         {
           id: 'settings',
+          to: ROUTES.SETTINGS,
           title: 'Settings',
           description: 'Display theme previews, global text scaling & account',
           icon: Settings,
           iconToneClass:
-            'bg-slate-400/15 border-slate-400/35 text-slate-600 dark:text-[#94A3B8]',
-          onClick: () => setActiveModule('settings')
+            'bg-slate-400/15 border-slate-400/35 text-slate-600 dark:text-[#94A3B8]'
         },
         {
           id: 'help-support',
+          to: ROUTES.SUPPORT,
           title: 'Help & Support',
-          description: 'Supervisor contact card & Modern Trade field SOPs',
+          description: 'Technical support tickets & Modern Trade field SOPs',
           icon: HelpCircle,
           iconToneClass:
-            'bg-sky-300/15 border-sky-300/35 text-slate-600 dark:text-[#CBD5E1]',
-          onClick: () => setActiveModule('help-support')
+            'bg-sky-300/15 border-sky-300/35 text-slate-600 dark:text-[#CBD5E1]'
         }
       ]
     }
@@ -414,10 +258,9 @@ export const MoreWorkspaceScreen: React.FC<MoreWorkspaceScreenProps> = ({
                 {section.items.map((item) => {
                   const Icon = item.icon;
                   return (
-                    <button
+                    <Link
                       key={item.id}
-                      type="button"
-                      onClick={item.onClick}
+                      to={item.to}
                       className="w-full min-h-[64px] px-3.5 py-3 text-left flex items-center justify-between gap-3 hover:bg-[#0066FF]/[0.05] dark:hover:bg-[#0B2542]/75 transition-colors cursor-pointer active:scale-[0.995]"
                     >
                       <div className="flex items-center gap-3 min-w-0">
@@ -451,7 +294,7 @@ export const MoreWorkspaceScreen: React.FC<MoreWorkspaceScreenProps> = ({
                           <ChevronRight size={17} />
                         )}
                       </div>
-                    </button>
+                    </Link>
                   );
                 })}
               </div>

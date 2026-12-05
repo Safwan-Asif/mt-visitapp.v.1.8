@@ -283,13 +283,13 @@ export const UNMAPPED_MASTER_OUTLETS: MasterOutletOption[] = MASTER_PJP_OUTLETS;
  * Generate initial PJP route outlets for a given executive.
  */
 export function getInitialOutletsForExecutive(execName: string): Outlet[] {
-  if (!execName || execName === 'Safwan Asif') {
-    return INITIAL_OUTLETS;
+  if (!execName) {
+    return [];
   }
 
   const visits = getPjpRouteForExecutive(execName);
   if (!visits || visits.length === 0) {
-    return INITIAL_OUTLETS;
+    return [];
   }
 
   const total = visits.length;

@@ -99,41 +99,56 @@ export function resolveOutletPinVisual(
     secondaryLabel = outlet.visitStatus;
     centerMode = isCompleted ? 'check' : 'store';
   } else if (activeLayer === 'sos_performance') {
-    primaryTone =
-      outlet.sosScore < 3.4
-        ? PIN_PALETTE.red
-        : outlet.sosScore < 3.8
-        ? PIN_PALETTE.orange
-        : PIN_PALETTE.green;
-    secondaryAlertHex = visitBadge;
-    secondaryLabel = outlet.visitStatus;
-    centerMode = outlet.sosScore < 3.8 ? 'alert' : isCompleted ? 'check' : 'store';
-  } else if (activeLayer === 'planogram_compliance') {
-    primaryTone =
-      outlet.planogramPercentage < 70
-        ? PIN_PALETTE.red
-        : outlet.planogramPercentage < 82
-        ? PIN_PALETTE.orange
-        : PIN_PALETTE.green;
-    secondaryAlertHex = visitBadge;
-    secondaryLabel = outlet.visitStatus;
-    centerMode =
-      outlet.planogramPercentage < 82 ? 'alert' : isCompleted ? 'check' : 'store';
-  } else if (activeLayer === 'out_of_stock') {
-    primaryTone =
-      outlet.oosSkuCount >= 4
-        ? PIN_PALETTE.red
-        : outlet.oosSkuCount >= 1
-        ? PIN_PALETTE.orange
-        : PIN_PALETTE.green;
-    secondaryAlertHex = visitBadge;
-    secondaryLabel = outlet.visitStatus;
-    if (outlet.oosSkuCount > 0) {
-      centerMode = 'label';
-      labelValue = String(outlet.oosSkuCount);
-    } else {
+    if (outlet.sosScore === null) {
+      primaryTone = PIN_PALETTE.grey;
       centerMode = isCompleted ? 'check' : 'store';
+    } else {
+      primaryTone =
+        outlet.sosScore < 3.4
+          ? PIN_PALETTE.red
+          : outlet.sosScore < 3.8
+          ? PIN_PALETTE.orange
+          : PIN_PALETTE.green;
+      centerMode = outlet.sosScore < 3.8 ? 'alert' : isCompleted ? 'check' : 'store';
     }
+    secondaryAlertHex = visitBadge;
+    secondaryLabel = outlet.visitStatus;
+  } else if (activeLayer === 'planogram_compliance') {
+    if (outlet.planogramPercentage === null) {
+      primaryTone = PIN_PALETTE.grey;
+      centerMode = isCompleted ? 'check' : 'store';
+    } else {
+      primaryTone =
+        outlet.planogramPercentage < 70
+          ? PIN_PALETTE.red
+          : outlet.planogramPercentage < 82
+          ? PIN_PALETTE.orange
+          : PIN_PALETTE.green;
+      centerMode =
+        outlet.planogramPercentage < 82 ? 'alert' : isCompleted ? 'check' : 'store';
+    }
+    secondaryAlertHex = visitBadge;
+    secondaryLabel = outlet.visitStatus;
+  } else if (activeLayer === 'out_of_stock') {
+    if (outlet.oosSkuCount === null) {
+      primaryTone = PIN_PALETTE.grey;
+      centerMode = isCompleted ? 'check' : 'store';
+    } else {
+      primaryTone =
+        outlet.oosSkuCount >= 4
+          ? PIN_PALETTE.red
+          : outlet.oosSkuCount >= 1
+          ? PIN_PALETTE.orange
+          : PIN_PALETTE.green;
+      if (outlet.oosSkuCount > 0) {
+        centerMode = 'label';
+        labelValue = String(outlet.oosSkuCount);
+      } else {
+        centerMode = isCompleted ? 'check' : 'store';
+      }
+    }
+    secondaryAlertHex = visitBadge;
+    secondaryLabel = outlet.visitStatus;
   } else if (activeLayer === 'priority_outlets') {
     primaryTone =
       outlet.healthStatus === 'critical'

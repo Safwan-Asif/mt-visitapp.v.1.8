@@ -1,17 +1,14 @@
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
   Clock,
   CheckCircle2,
-  RotateCcw,
   FileSpreadsheet,
   Loader2,
   ExternalLink,
   Folder,
   ShieldCheck,
-  Copy,
-  Check,
-  Code,
   Zap,
   AlertTriangle,
   PackageX,
@@ -24,9 +21,16 @@ import {
 import { Outlet, CategoryAuditRecord, CategoryType, UserProfile } from '../types';
 import { CATEGORIES } from '../constants';
 import { useTheme } from '../ThemeContext';
+import { useAuditPersistence } from '../context/AuditPersistenceContext';
+import {
+  formatKpiNumber,
+  isConfirmedCategoryAudit,
+  normalizeQatarDateString
+} from '../services/auditPersistenceService';
+import { normalizeSapCode } from '../services/planogramService';
+import { getDohaDateKey } from '../utils/dohaTime';
 import {
   autoSaveAuditToGoogleSheet,
-  getAppsScriptTemplateCode,
   TARGET_SPREADSHEET_URL,
   TARGET_DRIVE_FOLDER_URL,
   PJP_SPREADSHEET_URL
@@ -82,27 +86,33 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   audits,
   executive,
   onBack,
-  onNavigateToPendingPjp,
-  onResetData
+  onNavigateToPendingPjp
 }) => {
   const { isDark } = useTheme();
+  const persistence = useAuditPersistence();
   const goPendingPjp = onNavigateToPendingPjp || onBack;
+  const todayDoha = getDohaDateKey();
 
-  const [selectedSosCategory, setSelectedSosCategory] = useState<SosFilterCategory>('ALL');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [selectedSosCategory, setSelectedSosCategory] = useState<SosFilterCategory>(() => {
+    const raw = searchParams.get('category');
+    return raw === 'Flour' || raw === 'Edible Oil' || raw === 'Pasta' ? raw : 'ALL';
+  });
   const [selectedChartOutletId, setSelectedChartOutletId] = useState<string | null>(null);
   const [isToolsOpen, setIsToolsOpen] = useState(false);
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (selectedSosCategory === 'ALL') next.delete('category');
+    else next.set('category', selectedSosCategory);
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [selectedSosCategory, searchParams, setSearchParams]);
 
   const [isExportingAll, setIsExportingAll] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [sheetUrl] = useState<string>(TARGET_SPREADSHEET_URL);
-  const [showScriptModal, setShowScriptModal] = useState(false);
-  const [copiedScript, setCopiedScript] = useState(false);
-
-  const handleCopyScript = () => {
-    navigator.clipboard.writeText(getAppsScriptTemplateCode());
-    setCopiedScript(true);
-    setTimeout(() => setCopiedScript(false), 2500);
-  };
 
   const handleExportAllToGoogleSheets = async () => {
     setIsExportingAll(true);
@@ -130,8 +140,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           outletId: audit.outletId,
           outletName: outlet?.name || 'Outlet',
           category: audit.category,
-          repId: executive?.repId || '#9',
-          repName: executive?.name || 'Safwan Asif',
+          repId: executive?.repId || '',
+          repName: executive?.name || '',
           totalFacings: audit.totalFacings,
           shareOfShelfPct: audit.primarySharePct,
           shareOfShelfLabel: audit.category === 'Edible Oil' ? 'QFI SOS' : 'QFM SOS',
@@ -159,27 +169,96 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     }
   };
 
-  // --- Derived Today Metrics (100% live from outlets & audits) ---
+  // --- Verified Today Confirmed Audits (deduplicated per outlet+category, excluding unsynced/failed drafts) ---
+  const confirmedAuditByOutletCat = useMemo(() => {
+    const map = new Map<string, CategoryAuditRecord>();
+    const register = (outletId: string, cat: CategoryType, rec: CategoryAuditRecord | undefined) => {
+      if (!rec) return;
+      if (!isConfirmedCategoryAudit(rec, persistence.unsyncedDrafts)) return;
+      const recDate = normalizeQatarDateString((rec as any).date || rec.timestamp) || todayDoha;
+      if (recDate !== todayDoha) return;
+      const key = `${outletId}_${cat}`;
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, rec);
+        return;
+      }
+      const prevTs = Date.parse((prev as any).syncedAt || prev.timestamp || '') || 0;
+      const nextTs = Date.parse((rec as any).syncedAt || rec.timestamp || '') || 0;
+      if (nextTs >= prevTs) {
+        map.set(key, rec);
+      }
+    };
+
+    outlets.forEach((outlet) => {
+      const sap = normalizeSapCode(
+        outlet.code || (outlet.id.startsWith('out-sap-') ? outlet.id.replace('out-sap-', '') : '')
+      );
+      CATEGORIES.forEach((cat) => {
+        const persistedRec =
+          persistence.confirmedTodayAuditsByKey[`${outlet.id}_${cat}`] ||
+          (sap ? persistence.confirmedTodayAuditsByKey[`out-sap-${sap}_${cat}`] : undefined) ||
+          (sap ? persistence.confirmedTodayAuditsByKey[`${sap}_${cat}`] : undefined);
+        const sessionRec =
+          audits[`${outlet.id}_${cat}`] ||
+          (sap ? audits[`out-sap-${sap}_${cat}`] : undefined) ||
+          (sap ? audits[`${sap}_${cat}`] : undefined);
+        register(outlet.id, cat, persistedRec || sessionRec);
+      });
+    });
+
+    return map;
+  }, [outlets, audits, persistence.confirmedTodayAuditsByKey, persistence.unsyncedDrafts, todayDoha]);
+
+  const draftOutletIdsToday = useMemo(() => {
+    const set = new Set<string>();
+    Object.values(persistence.unsyncedDrafts || {}).forEach((d) => {
+      if (!d) return;
+      const dDate = normalizeQatarDateString(d.date) || todayDoha;
+      if (dDate !== todayDoha) return;
+      if (d.outletId) set.add(d.outletId);
+      const sap = normalizeSapCode(d.sapCode);
+      if (sap) {
+        outlets.forEach((o) => {
+          if (normalizeSapCode(o.code) === sap) set.add(o.id);
+        });
+      }
+    });
+    return set;
+  }, [persistence.unsyncedDrafts, outlets, todayDoha]);
+
+  const getVerifiedOutletState = (outlet: Outlet): 'completed' | 'in_progress' | 'untouched' => {
+    const confirmedCount = CATEGORIES.filter((cat) =>
+      confirmedAuditByOutletCat.has(`${outlet.id}_${cat}`)
+    ).length;
+    if (confirmedCount >= 3) return 'completed';
+    if (confirmedCount > 0 || draftOutletIdsToday.has(outlet.id)) return 'in_progress';
+    const localState = getOutletCompletionState(outlet);
+    // Never count unconfirmed local progress as completed
+    return localState === 'untouched' ? 'untouched' : 'in_progress';
+  };
+
+  // --- Derived Today Metrics (100% verified from Sheets V2 + live confirmed audits) ---
   const plannedOutlets = useMemo(() => outlets.filter((o) => !o.isUnmapped), [outlets]);
   const unplannedOutlets = useMemo(() => outlets.filter((o) => Boolean(o.isUnmapped)), [outlets]);
 
   // Planned bars first, appended by any added unplanned outlets
   const orderedSegments = useMemo(
     () => [
-      ...plannedOutlets.map((o) => ({ outlet: o, state: getOutletCompletionState(o), isUnplanned: false })),
-      ...unplannedOutlets.map((o) => ({ outlet: o, state: getOutletCompletionState(o), isUnplanned: true }))
+      ...plannedOutlets.map((o) => ({ outlet: o, state: getVerifiedOutletState(o), isUnplanned: false })),
+      ...unplannedOutlets.map((o) => ({ outlet: o, state: getVerifiedOutletState(o), isUnplanned: true }))
     ],
-    [plannedOutlets, unplannedOutlets]
+    [plannedOutlets, unplannedOutlets, confirmedAuditByOutletCat, draftOutletIdsToday]
   );
 
   const visitedPlannedCount = useMemo(
-    () => plannedOutlets.filter((o) => getOutletCompletionState(o) === 'completed').length,
-    [plannedOutlets]
+    () => plannedOutlets.filter((o) => getVerifiedOutletState(o) === 'completed').length,
+    [plannedOutlets, confirmedAuditByOutletCat, draftOutletIdsToday]
   );
 
   const visitedUnplannedCount = useMemo(
-    () => unplannedOutlets.filter((o) => getOutletCompletionState(o) === 'completed').length,
-    [unplannedOutlets]
+    () => unplannedOutlets.filter((o) => getVerifiedOutletState(o) === 'completed').length,
+    [unplannedOutlets, confirmedAuditByOutletCat, draftOutletIdsToday]
   );
 
   const inProgressCount = useMemo(
@@ -193,36 +272,43 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   );
 
   const pendingOutlets = useMemo(
-    () => outlets.filter((o) => getOutletCompletionState(o) !== 'completed'),
-    [outlets]
+    () => outlets.filter((o) => getVerifiedOutletState(o) !== 'completed'),
+    [outlets, confirmedAuditByOutletCat, draftOutletIdsToday]
   );
 
   // Next pending outlet: prioritize in-progress before untouched
   const nextPendingOutlet = useMemo(() => {
-    const inProg = pendingOutlets.find((o) => getOutletCompletionState(o) === 'in_progress');
+    const inProg = pendingOutlets.find((o) => getVerifiedOutletState(o) === 'in_progress');
     return inProg || pendingOutlets[0] || null;
-  }, [pendingOutlets]);
+  }, [pendingOutlets, confirmedAuditByOutletCat, draftOutletIdsToday]);
 
-  // Monthly PJP placeholder per user answer unless synced value exists
-  const monthlyPjpValue = useMemo(() => {
-    if (executive?.pjpPercent !== undefined && executive?.pjpPercent !== '') {
-      const raw = String(executive.pjpPercent).replace('%', '').trim();
-      return raw;
+  // Monthly PJP Adherence strictly from backend performanceSummary (or N/A when unavailable)
+  const monthlyPjpLabel = useMemo(() => {
+    const summaryPct = persistence.performanceSummary?.kpis.pjpAdherencePct;
+    if (typeof summaryPct === 'number' && Number.isFinite(summaryPct)) {
+      return `${Math.round(summaryPct)}%`;
     }
-    return '84';
-  }, [executive?.pjpPercent]);
+    if (executive?.pjpPercent !== undefined && executive?.pjpPercent !== '') {
+      const cleaned = Number(String(executive.pjpPercent).replace('%', '').trim());
+      if (Number.isFinite(cleaned)) return `${Math.round(cleaned)}%`;
+    }
+    return 'N/A';
+  }, [persistence.performanceSummary?.kpis.pjpAdherencePct, executive?.pjpPercent]);
 
-  const auditList = useMemo(() => Object.values(audits), [audits]);
+  const auditList = useMemo(
+    () => Array.from(confirmedAuditByOutletCat.values()),
+    [confirmedAuditByOutletCat]
+  );
   const totalAuditsCount = auditList.length;
 
-  // KPI 1: Planogram Compliance (X/Y stores compliant & %)
+  // KPI 1: Planogram Compliance (X/Y stores compliant & %; missing planograms excluded from denominator)
   const planogramMetrics = useMemo(() => {
     let evaluatedStores = 0;
     let compliantStores = 0;
     let totalScore = 0;
 
     outlets.forEach((outlet) => {
-      const storeAudits = CATEGORIES.map((cat) => audits[`${outlet.id}_${cat}`]).filter(
+      const storeAudits = CATEGORIES.map((cat) => confirmedAuditByOutletCat.get(`${outlet.id}_${cat}`)).filter(
         (a): a is CategoryAuditRecord => Boolean(a?.planogramCompliance?.hasPlanogram)
       );
       if (storeAudits.length > 0) {
@@ -238,7 +324,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     });
 
     if (evaluatedStores === 0) {
-      return { pct: 0, compliant: 0, evaluated: 0, hasData: false };
+      return { pct: null as number | null, compliant: 0, evaluated: 0, hasData: false };
     }
     return {
       pct: Math.round(totalScore / evaluatedStores),
@@ -246,27 +332,46 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
       evaluated: evaluatedStores,
       hasData: true
     };
-  }, [outlets, audits]);
+  }, [outlets, confirmedAuditByOutletCat]);
 
-  // KPI 2: OOS (Number of outlets with OOS)
+  // KPI 2: OOS (Number of outlets with verified OOS; missing shelf detections never auto-counted as OOS)
   const oosMetrics = useMemo(() => {
     const affectedOutletIds = new Set<string>();
     const detailsByOutlet = new Map<string, string>();
+    let evaluatedAudits = 0;
 
     auditList.forEach((audit) => {
+      const anyAudit = audit as CategoryAuditRecord & { oosSkuCount?: number | null };
       const oosReason = audit.questionnaireAnswers?.bs_oos_reason;
-      const missingBrands = audit.planogramCompliance?.missingOwnBrands || [];
+      const hasDetections =
+        (audit.totalFacings || 0) > 0 ||
+        Object.values(audit.counts || {}).some((v) => (v || 0) > 0);
+      const missingBrands =
+        audit.planogramCompliance?.hasPlanogram && hasDetections
+          ? audit.planogramCompliance.missingOwnBrands || []
+          : [];
+      const hasExplicitOosNum =
+        typeof anyAudit.oosSkuCount === 'number' && Number.isFinite(anyAudit.oosSkuCount);
+      const hasOosQuestionnaire = Boolean(oosReason);
+
+      if (hasExplicitOosNum || hasOosQuestionnaire || (audit.planogramCompliance?.hasPlanogram && hasDetections)) {
+        evaluatedAudits += 1;
+      }
+
       const hasOosReason = Boolean(oosReason && oosReason !== 'No OOS');
       const hasMissingBrand = missingBrands.length > 0;
+      const hasPositiveOosCount = hasExplicitOosNum && (anyAudit.oosSkuCount as number) > 0;
 
-      if (hasOosReason || hasMissingBrand) {
+      if (hasOosReason || hasMissingBrand || hasPositiveOosCount) {
         affectedOutletIds.add(audit.outletId);
         if (!detailsByOutlet.has(audit.outletId)) {
           detailsByOutlet.set(
             audit.outletId,
             hasMissingBrand
               ? `${audit.category}: ${missingBrands.slice(0, 2).join(', ')} missing`
-              : `${audit.category}: ${oosReason}`
+              : hasOosReason
+              ? `${audit.category}: ${oosReason}`
+              : `${audit.category}: ${anyAudit.oosSkuCount} SKU${anyAudit.oosSkuCount === 1 ? '' : 's'} OOS`
           );
         }
       }
@@ -274,14 +379,15 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
     return {
       outletCount: affectedOutletIds.size,
+      evaluatedAudits,
       affectedOutletIds,
       detailsByOutlet
     };
   }, [auditList]);
 
-  // KPI 3: POSM Compliance (Pie chart %)
-  const posmPct = useMemo(() => {
-    if (totalAuditsCount === 0) return 0;
+  // KPI 3: POSM Compliance (Pie chart % or null when unaudited)
+  const posmPct = useMemo<number | null>(() => {
+    if (totalAuditsCount === 0) return null;
     const scoreSum = auditList.reduce((acc, a) => {
       const checks = [a.priceTagOk, a.posmShelfSticker, a.posmWobblers];
       const passed = checks.filter(Boolean).length;
@@ -290,23 +396,28 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     return Math.round(scoreSum / totalAuditsCount);
   }, [auditList, totalAuditsCount]);
 
-  // KPI 4: Avg Audit Time
-  const avgAuditTimeLabel = useMemo(() => {
-    if (totalAuditsCount === 0) return '0m 0s';
+  // KPI 4: Avg Audit Time (only from audits with recorded positive duration, otherwise N/A)
+  const avgAuditTimeInfo = useMemo(() => {
+    const timed = auditList.filter((a) => typeof a.auditDurationSeconds === 'number' && a.auditDurationSeconds > 0);
+    if (timed.length === 0) {
+      return { label: 'N/A', timedCount: 0 };
+    }
     const avgSec = Math.round(
-      auditList.reduce((acc, a) => acc + (a.auditDurationSeconds || 0), 0) / totalAuditsCount
+      timed.reduce((acc, a) => acc + (a.auditDurationSeconds || 0), 0) / timed.length
     );
     const mins = Math.floor(avgSec / 60);
     const secs = avgSec % 60;
-    return `${mins}m ${secs}s`;
-  }, [auditList, totalAuditsCount]);
+    return { label: `${mins}m ${secs}s`, timedCount: timed.length };
+  }, [auditList]);
 
   // --- Needs Attention Items (clicking jumps to Pending PJP) ---
   const attentionItems = useMemo<AttentionItem[]>(() => {
     const items: AttentionItem[] = [];
 
     outlets.forEach((outlet) => {
-      const storeAudits = CATEGORIES.map((cat) => audits[`${outlet.id}_${cat}`]).filter(Boolean);
+      const storeAudits = CATEGORIES.map((cat) =>
+        confirmedAuditByOutletCat.get(`${outlet.id}_${cat}`)
+      ).filter((a): a is CategoryAuditRecord => Boolean(a));
 
       // 1. OOS flagged in outlet
       if (oosMetrics.affectedOutletIds.has(outlet.id)) {
@@ -344,7 +455,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
       }
 
       // 3. Low SOS (< 35%)
-      const lowSosAudit = storeAudits.find((a) => (a.primarySharePct ?? 0) < 35);
+      const lowSosAudit = storeAudits.find((a) => (a.shareOfShelfPct ?? a.primarySharePct ?? 0) < 35);
       if (lowSosAudit) {
         items.push({
           id: `att-sos-${outlet.id}`,
@@ -352,7 +463,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           outletBranch: outlet.branch,
           title: `${outlet.name} – ${outlet.branch}`,
           subtitle: `${lowSosAudit.category} SOS low · shelf share check`,
-          actionLabel: `${Math.round(lowSosAudit.primarySharePct)}%`,
+          actionLabel: `${Math.round(lowSosAudit.shareOfShelfPct ?? lowSosAudit.primarySharePct ?? 0)}%`,
           tone: 'amber',
           kind: 'sos'
         });
@@ -365,7 +476,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         if (items.length >= 4) return;
         const alreadyListed = items.some((i) => i.outletName === outlet.name && i.outletBranch === outlet.branch);
         if (!alreadyListed) {
-          const st = getOutletCompletionState(outlet);
+          const st = getVerifiedOutletState(outlet);
           items.push({
             id: `att-pend-${outlet.id}`,
             outletName: outlet.name,
@@ -373,7 +484,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             title: `${outlet.name} – ${outlet.branch}`,
             subtitle:
               st === 'in_progress'
-                ? 'Audit partially complete · pending remaining categories'
+                ? draftOutletIdsToday.has(outlet.id)
+                  ? 'Local draft pending sync · complete remaining categories'
+                  : 'Audit partially complete · pending remaining categories'
                 : 'Planned today · audit not started yet',
             actionLabel: st === 'in_progress' ? 'Resume' : 'Visit now',
             tone: st === 'in_progress' ? 'amber' : 'crimson',
@@ -384,7 +497,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     }
 
     return items.slice(0, 5);
-  }, [outlets, audits, oosMetrics, pendingOutlets]);
+  }, [outlets, confirmedAuditByOutletCat, oosMetrics, pendingOutlets, draftOutletIdsToday]);
 
   // --- SOS Category Filter Averages & Trendline Data (Y-axis: 0% to 100%) ---
   const categorySosStats = useMemo(() => {
@@ -393,7 +506,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         cat === 'ALL' ? auditList : auditList.filter((a) => a.category === cat);
       if (relevant.length === 0) return { avg: null, count: 0 };
       const avg = Math.round(
-        relevant.reduce((acc, a) => acc + (a.primarySharePct ?? a.shareOfShelfPct ?? 0), 0) /
+        relevant.reduce((acc, a) => acc + (a.shareOfShelfPct ?? a.primarySharePct ?? 0), 0) /
           relevant.length
       );
       return { avg, count: relevant.length };
@@ -407,21 +520,110 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     };
   }, [auditList]);
 
+  // --- Real Data-Driven Operational Insights (replaces static placeholder copy) ---
+  const operationalInsights = useMemo(() => {
+    const periodKpis = persistence.performanceSummary?.kpis;
+    const intelCount =
+      (persistence.intelSummaries.ourMarketIntel?.length || 0) +
+      (persistence.intelSummaries.competitorIntel?.length || 0) +
+      (persistence.intelSummaries.storeIntel?.length || 0);
+
+    // 1. Area of concern from verified today audits or 30-day backend summary
+    let concernText = '';
+    const lowestCat = (['Flour', 'Edible Oil', 'Pasta'] as CategoryType[])
+      .map((cat) => ({ cat, avg: categorySosStats[cat].avg, count: categorySosStats[cat].count }))
+      .filter((c): c is { cat: CategoryType; avg: number; count: number } => c.avg !== null)
+      .sort((a, b) => a.avg - b.avg)[0];
+
+    if (oosMetrics.outletCount > 0) {
+      concernText = `${oosMetrics.outletCount} audited ${
+        oosMetrics.outletCount === 1 ? 'outlet has' : 'outlets have'
+      } verified out-of-stock SKUs today.${
+        lowestCat && lowestCat.avg < 50 ? ` ${lowestCat.cat} SOS is averaging ${lowestCat.avg}% (below 50% target).` : ''
+      }`;
+    } else if (lowestCat && lowestCat.avg < 50) {
+      concernText = `${lowestCat.cat} SOS is averaging ${lowestCat.avg}% across ${lowestCat.count} verified ${
+        lowestCat.count === 1 ? 'audit' : 'audits'
+      } today, below the 50% target.`;
+    } else if (planogramMetrics.hasData && planogramMetrics.pct !== null && planogramMetrics.pct < 85) {
+      concernText = `Planogram compliance is at ${planogramMetrics.pct}% (${planogramMetrics.compliant}/${planogramMetrics.evaluated} stores compliant) across today's verified audits.`;
+    } else if (totalAuditsCount > 0) {
+      concernText = `All ${totalAuditsCount} verified category audits today are on track with ${
+        categorySosStats.ALL.avg !== null ? `${categorySosStats.ALL.avg}% avg SOS` : 'N/A SOS'
+      } and zero reported OOS.`;
+    } else if (periodKpis && periodKpis.auditsCompleted > 0) {
+      concernText = `No verified audits logged today yet. 30-day verified baseline: ${formatKpiNumber(
+        periodKpis.shareOfShelfPct !== null ? Math.round(periodKpis.shareOfShelfPct) : null,
+        '%'
+      )} SOS across ${periodKpis.auditsCompleted} audits (${formatKpiNumber(
+        periodKpis.planogramCompliancePct !== null ? Math.round(periodKpis.planogramCompliancePct) : null,
+        '%'
+      )} planogram).`;
+    } else {
+      concernText =
+        'No verified shelf audits synced yet for today. Start your first store audit to populate real-time SOS, Planogram, and OOS metrics.';
+    }
+
+    // 2. Next best step from live PJP queue and sync state
+    let nextStepText = '';
+    if (persistence.unsyncedCount > 0) {
+      nextStepText = `Sync ${persistence.unsyncedCount} local offline audit ${
+        persistence.unsyncedCount === 1 ? 'draft' : 'drafts'
+      } so Google Sheets V2 metrics update across devices${
+        nextPendingOutlet ? `, then continue at ${nextPendingOutlet.name}` : ''
+      }.`;
+    } else if (nextPendingOutlet) {
+      const remainingPlanned = Math.max(0, plannedOutlets.length - visitedPlannedCount);
+      nextStepText = `Proceed to ${nextPendingOutlet.name} (${nextPendingOutlet.branch}) — ${remainingPlanned} planned ${
+        remainingPlanned === 1 ? 'outlet' : 'outlets'
+      } remaining today${intelCount > 0 ? ` · ${intelCount} field intel logs recorded in period` : ''}.`;
+    } else if (plannedOutlets.length > 0) {
+      nextStepText = `All ${plannedOutlets.length} planned outlets are verified complete today. Review category performance or inspect Visit History.`;
+    } else {
+      nextStepText =
+        'Open the PJP tab to refresh today’s schedule or log an unmapped store visit.';
+    }
+
+    return {
+      concernText,
+      nextStepText,
+      statusBadge:
+        totalAuditsCount > 0
+          ? `${totalAuditsCount} verified today`
+          : periodKpis && periodKpis.auditsCompleted > 0
+          ? '30d baseline'
+          : 'Awaiting audits'
+    };
+  }, [
+    persistence.performanceSummary,
+    persistence.intelSummaries,
+    persistence.unsyncedCount,
+    categorySosStats,
+    oosMetrics.outletCount,
+    planogramMetrics,
+    totalAuditsCount,
+    nextPendingOutlet,
+    plannedOutlets.length,
+    visitedPlannedCount
+  ]);
+
   const trendPoints = useMemo(() => {
     return outlets.map((outlet, idx) => {
       let value: number | null = null;
       if (selectedSosCategory === 'ALL') {
-        const catAudits = CATEGORIES.map((c) => audits[`${outlet.id}_${c}`]).filter(Boolean);
+        const catAudits = CATEGORIES.map((c) =>
+          confirmedAuditByOutletCat.get(`${outlet.id}_${c}`)
+        ).filter((a): a is CategoryAuditRecord => Boolean(a));
         if (catAudits.length > 0) {
           value = Math.round(
-            catAudits.reduce((sum, a) => sum + (a.primarySharePct ?? a.shareOfShelfPct ?? 0), 0) /
+            catAudits.reduce((sum, a) => sum + (a.shareOfShelfPct ?? a.primarySharePct ?? 0), 0) /
               catAudits.length
           );
         }
       } else {
-        const rec = audits[`${outlet.id}_${selectedSosCategory}`];
+        const rec = confirmedAuditByOutletCat.get(`${outlet.id}_${selectedSosCategory}`);
         if (rec) {
-          value = Math.round(rec.primarySharePct ?? rec.shareOfShelfPct ?? 0);
+          value = Math.round(rec.shareOfShelfPct ?? rec.primarySharePct ?? 0);
         }
       }
 
@@ -432,7 +634,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         value
       };
     });
-  }, [outlets, audits, selectedSosCategory]);
+  }, [outlets, confirmedAuditByOutletCat, selectedSosCategory]);
 
   const populatedTrendPoints = useMemo(
     () => trendPoints.filter((p) => p.value !== null),
@@ -444,13 +646,14 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     const entries: ActivityEntry[] = [];
 
     outlets.forEach((outlet, idx) => {
-      const state = getOutletCompletionState(outlet);
+      const state = getVerifiedOutletState(outlet);
       if (state === 'untouched') return;
 
-      const storeAudits = CATEGORIES.map((c) => audits[`${outlet.id}_${c}`]).filter(Boolean);
-      const completedCatCount = Object.values(outlet.progress).filter(
-        (s) => s === 'Completed'
-      ).length;
+      const storeAudits = CATEGORIES.map((c) =>
+        confirmedAuditByOutletCat.get(`${outlet.id}_${c}`)
+      ).filter((a): a is CategoryAuditRecord => Boolean(a));
+      const confirmedCatCount = storeAudits.length;
+      const hasDraft = draftOutletIdsToday.has(outlet.id);
 
       const latestTime =
         storeAudits[storeAudits.length - 1]?.timestamp?.split(',')[1]?.trim() ||
@@ -464,17 +667,20 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           outletBranch: outlet.branch,
           state: 'processing',
           timeLabel: latestTime,
-          categoryCountLabel: `${completedCatCount} of 3 categories`,
-          metricsSummary: 'Audit in progress · complete remaining categories',
+          categoryCountLabel: `${confirmedCatCount} of 3 verified`,
+          metricsSummary: hasDraft
+            ? 'Pending sync · local draft awaiting Google Sheets confirmation'
+            : 'Audit in progress · complete remaining categories',
           sortWeight: 1000 + idx
         });
       } else {
         const avgSos =
           storeAudits.length > 0
             ? Math.round(
-                storeAudits.reduce((s, a) => s + (a.primarySharePct ?? 0), 0) / storeAudits.length
+                storeAudits.reduce((s, a) => s + (a.shareOfShelfPct ?? a.primarySharePct ?? 0), 0) /
+                  storeAudits.length
               )
-            : 0;
+            : null;
         const posmStorePct =
           storeAudits.length > 0
             ? Math.round(
@@ -485,7 +691,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                   return acc + (passed / 3) * 100;
                 }, 0) / storeAudits.length
               )
-            : 0;
+            : null;
         const hasOos = oosMetrics.affectedOutletIds.has(outlet.id);
         const planAudits = storeAudits.filter((a) => a.planogramCompliance?.hasPlanogram);
         const planText =
@@ -501,25 +707,27 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           outletBranch: outlet.branch,
           state: 'done',
           timeLabel: latestTime,
-          categoryCountLabel: `${completedCatCount} of 3 categories`,
-          metricsSummary: `SOS ${avgSos}% · ${hasOos ? 'OOS flagged' : 'OOS 0'} · POSM ${posmStorePct}% · ${planText}`,
+          categoryCountLabel: `${confirmedCatCount} of 3 categories`,
+          metricsSummary: `SOS ${formatKpiNumber(avgSos, '%')} · ${
+            hasOos ? 'OOS flagged' : oosMetrics.evaluatedAudits > 0 ? 'OOS 0' : 'OOS N/A'
+          } · POSM ${formatKpiNumber(posmStorePct, '%')} · ${planText}`,
           sortWeight: 500 + idx
         });
       }
     });
 
     return entries.sort((a, b) => b.sortWeight - a.sortWeight);
-  }, [outlets, audits, oosMetrics]);
+  }, [outlets, confirmedAuditByOutletCat, oosMetrics, draftOutletIdsToday]);
 
   const remainingPlannedList = useMemo(
-    () => plannedOutlets.filter((o) => getOutletCompletionState(o) === 'untouched'),
-    [plannedOutlets]
+    () => plannedOutlets.filter((o) => getVerifiedOutletState(o) === 'untouched'),
+    [plannedOutlets, confirmedAuditByOutletCat, draftOutletIdsToday]
   );
 
   // SVG Pie Chart geometry for POSM Compliance tile (r=16, circumference = 100.53)
   const pieRadius = 15;
   const pieCircumference = 2 * Math.PI * pieRadius;
-  const pieDashOffset = pieCircumference - (pieCircumference * posmPct) / 100;
+  const pieDashOffset = pieCircumference - (pieCircumference * (posmPct ?? 0)) / 100;
 
   // SVG Trendline geometry (viewBox 600 x 180)
   const chartW = 600;
@@ -580,9 +788,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               </div>
               <span
                 className="text-xs font-bold ov-tabular text-[#0066FF] dark:text-[#00C8FF] whitespace-nowrap shrink-0"
-                title="Current Month PJP Adherence"
+                title="Verified Reporting Period PJP Adherence"
               >
-                PJP + {monthlyPjpValue}%
+                PJP {monthlyPjpLabel}
               </span>
             </div>
 
@@ -676,25 +884,25 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             </button>
           </section>
 
-          {/* 3. AI INSIGHTS SUMMARY CARD (Unified Overview Elevated Glass) */}
+          {/* 3. VERIFIED EXECUTION INSIGHTS CARD (Unified Overview Elevated Glass) */}
           <section className="lg:col-span-5 ov-panel-elevated rounded-3xl p-4 sm:p-5 flex flex-col justify-between gap-3.5 transition-colors">
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-black/[0.06] dark:border-white/[0.08]">
                 <div className="flex items-center gap-2 text-xs font-bold tracking-wide text-[#0066FF] dark:text-[#00C8FF]">
                   <Lightbulb size={14} className="shrink-0" />
-                  <span>AI Insights</span>
+                  <span>Execution Insights</span>
                 </div>
                 <span className="text-[11px] font-medium text-[var(--text-secondary)] whitespace-nowrap">
-                  Preview Summary
+                  {operationalInsights.statusBadge}
                 </span>
               </div>
 
               <div className="space-y-2.5 text-[13px] leading-relaxed text-[var(--text-primary)]">
                 <div className="ov-chart-well rounded-2xl px-3.5 py-2.5">
                   <p>
-                    <strong className="font-semibold text-amber-600 dark:text-[#FFB800]">Area of concern:</strong>{' '}
+                    <strong className="font-semibold text-amber-600 dark:text-[#FFB800]">Priority signal:</strong>{' '}
                     <span className="text-[var(--text-secondary)]">
-                      Flour and Edible Oil facings across D-Ring and Wakra hypermarkets are trending below target shelf share, with repeat stockouts in core 1.5L and 5kg packs.
+                      {operationalInsights.concernText}
                     </span>
                   </p>
                 </div>
@@ -702,7 +910,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                   <p>
                     <strong className="font-semibold text-[#0066FF] dark:text-[#00C8FF]">Next best step:</strong>{' '}
                     <span className="text-[var(--text-secondary)]">
-                      Prioritize eye-level planogram reset and price-tag verification at your next pending stops before afternoon replenishment cutoffs.
+                      {operationalInsights.nextStepText}
                     </span>
                   </p>
                 </div>
@@ -710,8 +918,12 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             </div>
 
             <div className="pt-2 border-t border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between text-[11px] text-[var(--text-muted)] ov-tabular">
-              <span>2 key takeaways · Static preview</span>
-              <span>Live AI sync paused</span>
+              <span>Google Sheets V2 verified</span>
+              <span>
+                {persistence.unsyncedCount > 0
+                  ? `${persistence.unsyncedCount} draft${persistence.unsyncedCount === 1 ? '' : 's'} pending sync`
+                  : `${totalAuditsCount} synced today`}
+              </span>
             </div>
           </section>
         </div>
@@ -721,7 +933,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           <div className="flex items-baseline justify-between gap-2 px-0.5">
             <h2 className="text-sm font-bold text-[var(--text-primary)]">Today&apos;s Shelf KPIs</h2>
             <span className="text-xs text-[var(--text-secondary)] tabular-nums">
-              {totalAuditsCount} category audits logged
+              {totalAuditsCount} verified category audits
+              {persistence.unsyncedCount > 0 ? ` · ${persistence.unsyncedCount} pending sync` : ''}
             </span>
           </div>
 
@@ -734,11 +947,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               </div>
               <div className="flex items-baseline gap-2 flex-wrap">
                 <span className="font-heading text-2xl font-extrabold tracking-tight ov-tabular text-[var(--text-primary)]">
-                  {planogramMetrics.hasData ? `${planogramMetrics.pct}%` : '0%'}
+                  {planogramMetrics.hasData ? formatKpiNumber(planogramMetrics.pct, '%') : 'N/A'}
                 </span>
-                <span className="text-xs font-semibold ov-tabular text-[#0066FF] dark:text-[#00C8FF]">
-                  {planogramMetrics.compliant}/{planogramMetrics.evaluated}
-                </span>
+                {planogramMetrics.hasData && (
+                  <span className="text-xs font-semibold ov-tabular text-[#0066FF] dark:text-[#00C8FF]">
+                    {planogramMetrics.compliant}/{planogramMetrics.evaluated}
+                  </span>
+                )}
               </div>
               <span className="text-[11px] font-medium text-[var(--text-secondary)] ov-tabular">
                 {planogramMetrics.hasData ? 'Stores compliant' : 'No planograms audited'}
@@ -760,11 +975,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               </div>
               <div className="flex items-baseline gap-1.5">
                 <span className="font-heading text-2xl font-extrabold tracking-tight ov-tabular text-[var(--text-primary)]">
-                  {oosMetrics.outletCount}
+                  {oosMetrics.evaluatedAudits > 0 ? oosMetrics.outletCount : 'N/A'}
                 </span>
-                <span className="text-xs font-semibold text-[var(--text-secondary)]">
-                  {oosMetrics.outletCount === 1 ? 'outlet' : 'outlets'}
-                </span>
+                {oosMetrics.evaluatedAudits > 0 && (
+                  <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                    {oosMetrics.outletCount === 1 ? 'outlet' : 'outlets'}
+                  </span>
+                )}
               </div>
               <span
                 className={`text-[11px] font-semibold ${
@@ -773,7 +990,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                     : 'text-[#0066FF] dark:text-[#00C8FF]'
                 }`}
               >
-                {oosMetrics.outletCount > 0 ? 'Outlets with OOS' : 'No OOS reported'}
+                {oosMetrics.evaluatedAudits === 0
+                  ? 'No OOS checks yet'
+                  : oosMetrics.outletCount > 0
+                  ? 'Outlets with OOS'
+                  : 'No OOS reported'}
               </span>
             </div>
 
@@ -784,7 +1005,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="font-heading text-2xl font-extrabold tracking-tight ov-tabular text-[var(--text-primary)]">
-                  {posmPct}%
+                  {formatKpiNumber(posmPct, '%')}
                 </span>
                 <svg
                   width="38"
@@ -829,11 +1050,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               </div>
               <div className="flex items-baseline gap-1.5">
                 <span className="font-heading text-2xl font-extrabold tracking-tight ov-tabular text-[var(--text-primary)]">
-                  {avgAuditTimeLabel}
+                  {avgAuditTimeInfo.label}
                 </span>
               </div>
               <span className="text-[11px] font-medium text-[var(--text-secondary)] ov-tabular">
-                {totalAuditsCount > 0 ? `Across ${totalAuditsCount} audits` : 'Sub-2 min goal'}
+                {avgAuditTimeInfo.timedCount > 0
+                  ? `Across ${avgAuditTimeInfo.timedCount} timed audits`
+                  : 'Tracked during live audits'}
               </span>
             </div>
           </div>
@@ -991,7 +1214,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                   </span>
                   <div className="flex items-baseline justify-between gap-1">
                     <span className="font-heading text-lg font-extrabold ov-tabular">
-                      {stat.avg !== null ? `${stat.avg}%` : '—'}
+                      {stat.avg !== null ? `${stat.avg}%` : 'N/A'}
                     </span>
                     <span
                       className={`text-[10px] ov-tabular ${
@@ -1168,7 +1391,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                   <div
                     className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
                       isProcessing
-                        ? 'bg-[#FFB800]/16 text-[#FFB800]'
+                        ? isDark
+                          ? 'bg-[#FFB800]/16 text-[#FFB800]'
+                          : 'bg-amber-500/15 text-amber-700'
                         : isDark
                         ? 'bg-[#22C55E]/18 text-[#22C55E]'
                         : 'bg-[#22C55E]/12 text-[#16A34A]'
@@ -1239,7 +1464,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               <span>Cloud Sync &amp; Workspace Tools</span>
             </div>
             <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-              <span className="hidden sm:inline text-[11px]">Sheets · Drive · Reset</span>
+              <span className="hidden sm:inline text-[11px]">Sheets · Drive · Export</span>
               <ChevronDown
                 size={16}
                 className={`transition-transform duration-200 ${isToolsOpen ? 'rotate-180' : ''}`}
@@ -1303,7 +1528,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 gap-2">
                 <button
                   type="button"
                   onClick={handleExportAllToGoogleSheets}
@@ -1322,77 +1547,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                     </>
                   )}
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowScriptModal(true)}
-                  className="min-h-[44px] py-2 px-3 rounded-xl ov-glass-recessed text-xs font-semibold text-[#0066FF] dark:text-[#00C8FF] hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Code size={14} />
-                  <span>Apps Script Setup</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onResetData}
-                  className="min-h-[44px] py-2 px-3 rounded-xl ov-glass-recessed hover:border-rose-500/40 text-xs font-semibold text-[var(--text-secondary)] hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <RotateCcw size={14} />
-                  <span>Reset Demo Data</span>
-                </button>
               </div>
             </div>
           )}
         </section>
       </div>
-
-      {/* Apps Script Template Code Modal */}
-      {showScriptModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-md">
-          <div className="w-full max-w-md ov-glass-strong rounded-3xl p-5 space-y-3 max-h-[88vh] flex flex-col">
-            <div className="flex items-center justify-between shrink-0">
-              <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#0066FF] dark:text-[#00C8FF] flex items-center gap-1.5">
-                <Code size={14} /> Google Apps Script Setup
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowScriptModal(false)}
-                className="w-8 h-8 rounded-xl ov-glass-recessed flex items-center justify-center text-xs font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <p className="text-xs text-[var(--text-secondary)] leading-relaxed shrink-0">
-              Paste this snippet into your Google Sheet under <strong>Extensions &gt; Apps Script</strong>, then deploy as Web App (Execute as: <em>Me</em>, Access: <em>Anyone</em>).
-            </p>
-
-            <div className="flex-1 overflow-y-auto bg-[#020D1F] rounded-2xl p-3 border border-[#104878] font-mono text-[10px] text-[#00C8FF] select-all">
-              <pre className="whitespace-pre-wrap leading-tight">
-                {getAppsScriptTemplateCode()}
-              </pre>
-            </div>
-
-            <div className="flex gap-2 shrink-0 pt-1">
-              <button
-                type="button"
-                onClick={handleCopyScript}
-                className="flex-1 min-h-[44px] py-2 font-bold text-xs rounded-2xl flex items-center justify-center gap-1.5 cursor-pointer btn-electric-blue text-white"
-              >
-                {copiedScript ? <Check size={14} /> : <Copy size={14} />}
-                <span>{copiedScript ? 'Copied to Clipboard!' : 'Copy Code'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowScriptModal(false)}
-                className="min-h-[44px] px-4 py-2 ov-glass-recessed text-[var(--text-primary)] font-bold text-xs rounded-2xl cursor-pointer"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
       </div>
     </div>
   );

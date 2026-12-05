@@ -24,7 +24,8 @@ import {
   stripExecutiveCredentials,
   timingSafeStringEqual,
   verifyCredentialScrypt,
-  verifySessionToken
+  verifySessionToken,
+  VerifiedAuthSession
 } from './serverAuth.js';
 
 // Target Google Spreadsheet & Drive Folder IDs
@@ -43,7 +44,7 @@ const DEFAULT_N8N_WEBHOOK_URL =
   process.env.N8N_WEBHOOK_URL || 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-visit-audit';
 
 const SERVER_FALLBACK_EXECUTIVES = [
-  { name: 'Safwan Asif', username: 'safwan_asif', repId: '#9', territory: 'Qatar Modern Trade', role: 'Senior Merchandiser Executive' },
+  { name: 'Safwan Asif', username: 'safwan_asif', repId: '#19', territory: 'Qatar Modern Trade', role: 'Senior Merchandiser Executive' },
   { name: 'SHYJU PUTHALATH KUNIYIL', username: 'shyju_puthalath', repId: '#101', territory: 'Al Meera & Safari Zone', role: 'Modern Trade Executive' },
   { name: 'NIZAMUDEEN ABDUL MAJEED ABDUL MAJEE', username: 'nizamudeen_abdul', repId: '#102', territory: 'FFC & Airport Modern Trade', role: 'Modern Trade Executive' },
   { name: 'JOSEPH MEHAL VINCILO', username: 'joseph_mehal', repId: '#103', territory: 'Wakra & Grand Mall Sector', role: 'Modern Trade Executive' },
@@ -195,8 +196,6 @@ const PJP_TAB_GIDS = {
   pjpSchedule: process.env.PJP_GID_SCHEDULE || '1710652195',
   executives: process.env.PJP_GID_EXECUTIVES || '1561394590'
 };
-const AUDIT_RESULTS_SHEET_ID =
-  process.env.AUDIT_RESULTS_SHEET_ID || '1gSM9eXFiPhikN65MnQqt9PbdojyLVw8Inp_IsKEacWo';
 
 interface PjpRouteStopInput {
   id: string;
@@ -300,8 +299,174 @@ export function createApiApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
 
+  // Baseline security headers (preserve iframe embedding, camera, and geolocation permissions)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');
+    next();
+  });
+
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+  const REDACTED_LOG_KEYS = new Set([
+    'api_key',
+    'apikey',
+    'secret',
+    'token',
+    'claim_token',
+    'authorization',
+    'cookie',
+    'set-cookie',
+    'pin',
+    'pinhash',
+    'password',
+    'session_secret',
+    'signingsecret'
+  ]);
+
+  const redactDiagnosticValue = (val: unknown, depth = 0): unknown => {
+    if (val === null || val === undefined || depth > 4) return val;
+    if (typeof val === 'string') {
+      if (/^data:image\//i.test(val) || /^Bearer\s+/i.test(val)) return '[REDACTED]';
+      if (val.length > 180 && /^[A-Za-z0-9+/=_\r\n-]+$/.test(val)) return `[REDACTED_BLOB:${val.length}]`;
+      return val.slice(0, 300);
+    }
+    if (typeof val !== 'object') return val;
+    if (Array.isArray(val)) return val.slice(0, 10).map((item) => redactDiagnosticValue(item, depth + 1));
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (REDACTED_LOG_KEYS.has(k.toLowerCase())) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = redactDiagnosticValue(v, depth + 1);
+      }
+    }
+    return out;
+  };
+
+  const logDiag = (
+    level: 'info' | 'warn' | 'error',
+    event: string,
+    meta: Record<string, unknown> = {}
+  ): void => {
+    const entry = {
+      ts: new Date().toISOString(),
+      level,
+      event,
+      ...(redactDiagnosticValue(meta) as Record<string, unknown>)
+    };
+    const serialized = JSON.stringify(entry);
+    if (level === 'error') console.error(serialized);
+    else if (level === 'warn') console.warn(serialized);
+    else console.info(serialized);
+  };
+
+  const escapeSheetFormulaCell = (val: unknown): string => {
+    if (val === undefined || val === null) return '';
+    const s = String(val);
+    if (!s) return '';
+    return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  };
+
+  const escapeObjectSheetStrings = (
+    obj: Record<string, any>,
+    skipKeys: Set<string> = new Set(['result_json', 'annotated_drive_photo_url', 'original_photo_drive_url', 'drive_url', 'photo_url', 'price_tag_photo', 'damaged_photo', 'gondola_photo', 'our_pallet_photo', 'backroom_photo'])
+  ): Record<string, any> => {
+    if (!obj || typeof obj !== 'object') return obj;
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === 'string' && !skipKeys.has(k)) {
+        out[k] = escapeSheetFormulaCell(v);
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
+  const createRouteRateLimiter = (opts: {
+    name: string;
+    windowMs: number;
+    maxRequests: number;
+    keyMode?: 'user_or_ip' | 'ip_only';
+  }): express.RequestHandler => {
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    return (req, res, next) => {
+      const now = Date.now();
+      if (buckets.size > 1000) {
+        for (const [k, b] of buckets.entries()) {
+          if (now >= b.resetAt) buckets.delete(k);
+        }
+      }
+      const sessionProfile =
+        opts.keyMode !== 'ip_only' ? verifySessionToken(extractTokenFromRequest(req).token) : null;
+      const key = sessionProfile
+        ? `${opts.name}:user:${sessionProfile.username}`
+        : `${opts.name}:ip:${getClientIp(req)}`;
+      const existing = buckets.get(key);
+      if (!existing || now >= existing.resetAt) {
+        buckets.set(key, { count: 1, resetAt: now + opts.windowMs });
+        return next();
+      }
+      existing.count += 1;
+      if (existing.count > opts.maxRequests) {
+        const retryAfter = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfter));
+        logDiag('warn', 'rate_limit_exceeded', {
+          limiter: opts.name,
+          retry_after_s: retryAfter,
+          path: req.path
+        });
+        return res.status(429).json({
+          ok: false,
+          success: false,
+          retryable: true,
+          retryAfterSeconds: retryAfter,
+          error: `Too many requests on ${opts.name}. Please retry in ${retryAfter}s.`
+        });
+      }
+      return next();
+    };
+  };
+
+  app.use(
+    '/api/upload-drive-photo',
+    createRouteRateLimiter({ name: 'upload_photo', windowMs: 60_000, maxRequests: 40 })
+  );
+  app.use(
+    '/api/audits/jobs/callback',
+    createRouteRateLimiter({ name: 'vision_callback', windowMs: 60_000, maxRequests: 120, keyMode: 'ip_only' })
+  );
+  app.use(
+    '/api/audits/jobs',
+    createRouteRateLimiter({ name: 'vision_jobs', windowMs: 60_000, maxRequests: 90 })
+  );
+  app.use(
+    '/api/sheets/log',
+    createRouteRateLimiter({ name: 'sheets_log', windowMs: 60_000, maxRequests: 60 })
+  );
+  app.use(
+    '/api/sheets/apps-script-proxy',
+    createRouteRateLimiter({ name: 'sheets_proxy', windowMs: 60_000, maxRequests: 60 })
+  );
+  app.use(
+    '/api/drive/image',
+    createRouteRateLimiter({ name: 'drive_image', windowMs: 60_000, maxRequests: 180 })
+  );
+  app.use(
+    '/api/map/route',
+    createRouteRateLimiter({ name: 'map_route', windowMs: 60_000, maxRequests: 45 })
+  );
+  app.use(
+    '/api/pjp/optimize-route',
+    createRouteRateLimiter({ name: 'pjp_optimize', windowMs: 60_000, maxRequests: 45 })
+  );
+  app.use(
+    '/api/requests',
+    createRouteRateLimiter({ name: 'field_requests', windowMs: 60_000, maxRequests: 45 })
+  );
 
   // Vercel Serverless Functions have a read-only filesystem outside /tmp
   const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
@@ -322,7 +487,6 @@ export function createApiApp(): express.Express {
   const CONFIG_FILE = path.join(DATA_DIR, 'apps_script_config.json');
   const PLANOGRAMS_CACHE_FILE = path.join(DATA_DIR, 'planograms_cache.json');
   const PJP_CACHE_FILE = path.join(DATA_DIR, 'pjp_cache.json');
-  const FIELD_REQUESTS_FILE = path.join(DATA_DIR, 'field_requests.json');
 
   // Load runtime configuration (V1 and V2) — never fall back to hardcoded secret literals
   let runtimeAppsScriptUrl = process.env.APPS_SCRIPT_URL || '';
@@ -718,6 +882,7 @@ export function createApiApp(): express.Express {
     executives?: any[];
     sheet2Visits?: any[];
     sheet2Audits?: any[];
+    sheet2DigestVersion?: string;
     fetchedAt: number;
   } | null = null;
   try {
@@ -920,24 +1085,24 @@ export function createApiApp(): express.Express {
         id: logId,
         auditId: auditId || logId,
         timestamp: auditData.timestamp || getDohaIsoDisplay(),
-        repId: attributedRepId,
-        repName: attributedRepName,
-        accountName,
-        outletId: sanitizeExternalText(auditData.outletId, 80),
-        outletCode,
-        outletName: safeOutletName,
-        category: safeCategory,
+        repId: escapeSheetFormulaCell(attributedRepId),
+        repName: escapeSheetFormulaCell(attributedRepName),
+        accountName: escapeSheetFormulaCell(accountName),
+        outletId: escapeSheetFormulaCell(sanitizeExternalText(auditData.outletId, 80)),
+        outletCode: escapeSheetFormulaCell(outletCode),
+        outletName: escapeSheetFormulaCell(safeOutletName),
+        category: escapeSheetFormulaCell(safeCategory),
         totalFacings: auditData.totalFacings,
         shareOfShelfPct: auditData.shareOfShelfPct,
-        shareOfShelfLabel: auditData.shareOfShelfLabel,
-        brandBreakdown: brandBreakdownStr,
+        shareOfShelfLabel: escapeSheetFormulaCell(auditData.shareOfShelfLabel),
+        brandBreakdown: escapeSheetFormulaCell(brandBreakdownStr),
         counts: auditData.counts,
         originalAiCounts: auditData.originalAiCounts || auditData.counts,
-        discrepancyLog,
+        discrepancyLog: escapeSheetFormulaCell(discrepancyLog),
         latitude,
         longitude,
-        locationSource,
-        unmappedRemark,
+        locationSource: escapeSheetFormulaCell(locationSource),
+        unmappedRemark: escapeSheetFormulaCell(unmappedRemark),
         priceTagOk: auditData.priceTagOk ? 'Yes' : 'No',
         posmShelfSticker: auditData.posmShelfSticker ? 'Yes' : 'No',
         posmWobblers: auditData.posmWobblers ? 'Yes' : 'No',
@@ -949,9 +1114,15 @@ export function createApiApp(): express.Express {
         photoDataUrl: photoUrl,
         driveFolderUrl: TARGET_DRIVE_FOLDER_URL,
         spreadsheetUrl: TARGET_SPREADSHEET_URL,
-        replyText: auditData.replyText || 'QFI Visit Audit Record',
+        replyText: escapeSheetFormulaCell(auditData.replyText || 'QFI Visit Audit Record'),
         created_at: new Date().toISOString()
       };
+      logDiag('info', 'sheets_log_recorded', {
+        audit_id: logEntry.auditId,
+        outlet_id: logEntry.outletId,
+        category: safeCategory,
+        rep_id: attributedRepId
+      });
 
       const filteredLogs = auditId
         ? existingLogs.filter((item) => item && item.auditId !== auditId && item.id !== auditId)
@@ -978,6 +1149,8 @@ export function createApiApp(): express.Express {
           appsScriptStatus = 'forward_error';
         }
       }
+
+      invalidateServerAuditCaches();
 
       return res.json({
         success: true,
@@ -1027,14 +1200,61 @@ export function createApiApp(): express.Express {
         });
       }
 
-      // Enforce session attribution for non-supervisors
+      // Enforce session attribution for non-supervisors across visit and all multi-table rows
       const safePayload = { ...payload };
-      if (!isServerSupervisorRole(session.role) && safePayload.visit && typeof safePayload.visit === 'object') {
-        safePayload.visit = {
-          ...safePayload.visit,
-          rep: session.name,
-          rep_id: session.repId
-        };
+      if (!isServerSupervisorRole(session.role)) {
+        if (safePayload.visit && typeof safePayload.visit === 'object') {
+          safePayload.visit = {
+            ...safePayload.visit,
+            rep: session.name,
+            rep_id: session.repId
+          };
+        }
+        if (safePayload.tables && typeof safePayload.tables === 'object') {
+          const t = { ...safePayload.tables };
+          if (Array.isArray(t.category_audits)) {
+            t.category_audits = t.category_audits.map((row: any) =>
+              row && typeof row === 'object' ? { ...row, rep_id: session.repId, rep_name: session.name } : row
+            );
+          }
+          if (Array.isArray(t.planogram_compliance)) {
+            t.planogram_compliance = t.planogram_compliance.map((row: any) =>
+              row && typeof row === 'object' ? { ...row, rep: session.name } : row
+            );
+          }
+          if (Array.isArray(t.planogram_scorecard_acks)) {
+            t.planogram_scorecard_acks = t.planogram_scorecard_acks.map((row: any) =>
+              row && typeof row === 'object' ? { ...row, rep: session.name } : row
+            );
+          }
+          for (const intelKey of [
+            'our_market_intel',
+            'competitor_intel',
+            'new_product_intel',
+            'store_intel',
+            'sales_intel'
+          ]) {
+            if (Array.isArray(t[intelKey])) {
+              t[intelKey] = t[intelKey].map((row: any) =>
+                row && typeof row === 'object' ? { ...row, rep: session.name, rep_id: session.repId } : row
+              );
+            }
+          }
+          safePayload.tables = t;
+        }
+      }
+
+      if (safePayload.visit && typeof safePayload.visit === 'object') {
+        safePayload.visit = escapeObjectSheetStrings(safePayload.visit);
+      }
+      if (safePayload.tables && typeof safePayload.tables === 'object') {
+        const escapedTables: Record<string, any> = {};
+        for (const [tableName, rows] of Object.entries(safePayload.tables)) {
+          escapedTables[tableName] = Array.isArray(rows)
+            ? rows.map((r: any) => (r && typeof r === 'object' ? escapeObjectSheetStrings(r) : r))
+            : rows;
+        }
+        safePayload.tables = escapedTables;
       }
 
       const dedupKey = safePayload.audit_id
@@ -1067,7 +1287,11 @@ export function createApiApp(): express.Express {
           tables: safePayload.tables || {}
         };
 
-        console.log('[Server Proxy V2] Dispatching to Google Sheets V2 Backend');
+        logDiag('info', 'sheets_v2_dispatch', {
+          action: v2Payload.action,
+          audit_id: v2Payload.audit_id || '',
+          visit_id: v2Payload.visit?.visit_id || ''
+        });
         try {
           const response = await fetch(targetUrl, {
             method: 'POST',
@@ -1083,6 +1307,9 @@ export function createApiApp(): express.Express {
           };
           if (resultBody.success && dedupKey) {
             recentAuditSyncIds.set(dedupKey, { timestamp: Date.now(), response: resultBody });
+          }
+          if (resultBody.success) {
+            invalidateServerAuditCaches(v2Res?.sync_digest?.version);
           }
           return res.json(resultBody);
         } catch (err: any) {
@@ -1132,26 +1359,79 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Dedicated Google Drive Photo Upload Endpoint (Authenticated)
+  // Dedicated Google Drive Photo Upload Endpoint (Authenticated + MIME/Size/Path Validated)
   app.post('/api/upload-drive-photo', requireAuth, async (req, res) => {
     try {
       const { photoId, visitId, photoLabel, image, outlet, category, field, filename, mime_type } =
         req.body || {};
-      if (!image) {
+      if (!image || typeof image !== 'string') {
         return res.status(400).json({ success: false, error: 'Missing image data' });
       }
+
+      const ALLOWED_UPLOAD_MIMES = new Set([
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/gif'
+      ]);
+      const dataUrlMatch = image.match(/^data:([^;]+);base64,/i);
+      const declaredMime = String(dataUrlMatch?.[1] || mime_type || 'image/jpeg')
+        .trim()
+        .toLowerCase();
+      if (!ALLOWED_UPLOAD_MIMES.has(declaredMime)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Unsupported image MIME type. Allowed: JPEG, PNG, WebP, GIF.'
+        });
+      }
+
+      const base64Body = image.includes(',') ? image.split(',')[1] || '' : image;
+      const cleanedBase64 = base64Body.replace(/\s+/g, '');
+      if (!cleanedBase64 || cleanedBase64.length > 8_500_000) {
+        return res.status(413).json({
+          success: false,
+          error: 'Image payload exceeds 6 MB maximum upload size.'
+        });
+      }
+      const estimatedBytes = Math.floor((cleanedBase64.length * 3) / 4);
+      if (estimatedBytes > 6 * 1024 * 1024) {
+        return res.status(413).json({
+          success: false,
+          error: 'Decoded image exceeds 6 MB maximum upload size.'
+        });
+      }
+
+      const sanitizeFolderToken = (raw: unknown, fallback: string, maxLen = 80) => {
+        const cleaned = sanitizeExternalText(raw || '', maxLen)
+          .replace(/[\\/\0\r\n]/g, ' ')
+          .replace(/\.\./g, '_')
+          .replace(/[^a-zA-Z0-9 _()-]/g, '_')
+          .trim();
+        return (cleaned || fallback).slice(0, maxLen);
+      };
+
+      const safeVisitId = sanitizeFolderToken(visitId, 'visit_general', 80).replace(/\s+/g, '_');
+      const safeOutlet = sanitizeFolderToken(outlet, 'General Outlet', 80);
+      const safeCategory = sanitizeFolderToken(category, 'General', 40).replace(/\s+/g, '_');
+      const safeField = sanitizeFolderToken(field || photoLabel, 'photo', 40).replace(/\s+/g, '_');
+      const safeFilename = sanitizeFolderToken(
+        filename || `${safeVisitId}_${safeCategory}_${safeField}.jpg`,
+        'photo.jpg',
+        120
+      ).replace(/\s+/g, '_');
 
       if (useSheetsV2 && sheetsV2Url && sheetsV2ApiKey) {
         try {
           const v2PhotoPayload = {
             api_key: sheetsV2ApiKey,
             action: 'upload_drive_photo',
-            visit_id: visitId || 'visit_general',
-            outlet: outlet || 'General Outlet',
-            category: category || 'General',
-            field: field || photoLabel || 'photo',
-            filename: filename || `${visitId || 'visit'}_${category || 'cat'}_${photoLabel || 'photo'}.jpg`,
-            mime_type: mime_type || 'image/jpeg',
+            visit_id: safeVisitId,
+            outlet: safeOutlet,
+            category: safeCategory,
+            field: safeField,
+            filename: safeFilename,
+            mime_type: declaredMime,
             data_base64: image
           };
 
@@ -1165,6 +1445,12 @@ export function createApiApp(): express.Express {
             const v2Res = await response.json();
             const safeDriveUrl = sanitizeExternalUrl(v2Res?.url, false);
             if (safeDriveUrl) {
+              logDiag('info', 'drive_photo_uploaded', {
+                backend: 'V2',
+                visit_id: safeVisitId,
+                category: safeCategory,
+                file_id: sanitizeExternalText(v2Res.file_id, 120)
+              });
               return res.json({
                 success: true,
                 backend: 'V2',
@@ -1227,44 +1513,469 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Server-side Google Drive Image Proxy (Authenticated + strictly locked to validated Google Drive File IDs)
-  app.get('/api/drive/image', requireAuth, async (req, res) => {
+  // =========================================================================
+  // SHEETS V2 READ CLIENT, DIGEST-VALIDATED CACHE & RECORD-LEVEL AUTH HELPERS
+  // =========================================================================
+  const DEFAULT_AUDIT_HISTORY_DAYS = Math.min(
+    90,
+    Math.max(1, Number(process.env.AUDIT_HISTORY_DEFAULT_DAYS) || 30)
+  );
+  const DRIVE_ID_RE = /^[a-zA-Z0-9_-]{10,120}$/;
+
+  const getQatarTodayIso = (): string => {
     try {
-      const rawId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
-      const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Qatar',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).format(new Date());
+    } catch {
+      return new Date().toISOString().slice(0, 10);
+    }
+  };
 
-      let fileId = '';
-      const DRIVE_ID_RE = /^[a-zA-Z0-9_-]{10,120}$/;
+  const getQatarDateDaysAgoIso = (days: number): string => {
+    const todayIso = getQatarTodayIso();
+    const baseMs = Date.parse(`${todayIso}T00:00:00Z`);
+    const offsetDays = Math.max(0, days - 1);
+    return new Date(baseMs - offsetDays * 86400_000).toISOString().slice(0, 10);
+  };
 
-      if (rawId && DRIVE_ID_RE.test(rawId)) {
-        fileId = rawId;
-      } else if (rawUrl) {
-        try {
-          const parsed = new URL(rawUrl);
-          const host = parsed.hostname.toLowerCase();
-          const isAllowedDriveHost =
-            host === 'drive.google.com' ||
-            host.endsWith('.drive.google.com') ||
-            host === 'drive.usercontent.google.com' ||
-            host === 'docs.google.com' ||
-            host.endsWith('.googleusercontent.com');
-          if (isAllowedDriveHost) {
-            const mFileD = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
-            const mShortD = parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]+)/);
-            const qId = parsed.searchParams.get('id');
-            const candidate = (mFileD?.[1] || mShortD?.[1]?.split('=')[0] || qId || '').trim();
-            if (DRIVE_ID_RE.test(candidate)) {
-              fileId = candidate;
+  const parseIsoDateQuery = (raw: unknown): { ok: true; value: string } | { ok: false; error: string } => {
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+      return { ok: true, value: '' };
+    }
+    const val = String(raw).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+      return { ok: false, error: `Invalid date format '${sanitizeExternalText(val, 40)}'. Expected YYYY-MM-DD.` };
+    }
+    const ts = Date.parse(`${val}T00:00:00Z`);
+    if (!Number.isFinite(ts) || new Date(ts).toISOString().slice(0, 10) !== val) {
+      return { ok: false, error: `Calendar date '${val}' is invalid.` };
+    }
+    return { ok: true, value: val };
+  };
+
+  const extractDriveFileIdFromCandidate = (rawId: string, rawUrl: string): string => {
+    if (rawId && DRIVE_ID_RE.test(rawId)) return rawId;
+    if (!rawUrl) return '';
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      const isAllowedDriveHost =
+        host === 'drive.google.com' ||
+        host.endsWith('.drive.google.com') ||
+        host === 'drive.usercontent.google.com' ||
+        host === 'docs.google.com' ||
+        host.endsWith('.googleusercontent.com');
+      if (isAllowedDriveHost) {
+        const mFileD = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+        const mShortD = parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]+)/);
+        const qId = parsed.searchParams.get('id');
+        const candidate = (mFileD?.[1] || mShortD?.[1]?.split('=')[0] || qId || '').trim();
+        if (DRIVE_ID_RE.test(candidate)) return candidate;
+      }
+    } catch {
+      // Invalid URL
+    }
+    return '';
+  };
+
+  const callSheetsV2ReadAction = async (
+    action: string,
+    payload: Record<string, any> = {},
+    timeoutMs = 25000
+  ): Promise<{ ok: true; data: any } | { ok: false; status: number; reason: string; message: string }> => {
+    const allowedScriptHosts = [
+      'script.google.com',
+      'script.googleusercontent.com',
+      extractHostnameSafe(sheetsV2Url),
+      extractHostnameSafe(runtimeAppsScriptUrl)
+    ].filter(Boolean);
+
+    if (!useSheetsV2 || !sheetsV2Url || !sheetsV2ApiKey) {
+      return {
+        ok: false,
+        status: 503,
+        reason: 'not_configured',
+        message: 'Google Sheets V2 backend (USE_SHEETS_V2, SHEETS_V2_URL, SHEETS_V2_API_KEY) is not configured.'
+      };
+    }
+    if (!isAllowedProxyTarget(sheetsV2Url, allowedScriptHosts)) {
+      return {
+        ok: false,
+        status: 403,
+        reason: 'disallowed_host',
+        message: 'Disallowed Sheets V2 host URL.'
+      };
+    }
+
+    try {
+      const response = await fetch(sheetsV2Url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          api_key: sheetsV2ApiKey,
+          action,
+          ...payload
+        }),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!response.ok) {
+        return {
+          ok: false,
+          status: response.status >= 500 ? 502 : response.status,
+          reason: 'http_error',
+          message: `Google Sheets V2 returned HTTP ${response.status}`
+        };
+      }
+      const json: any = await response.json().catch(() => null);
+      if (!json || typeof json !== 'object') {
+        return {
+          ok: false,
+          status: 502,
+          reason: 'invalid_response',
+          message: 'Google Sheets V2 returned non-JSON payload'
+        };
+      }
+      if (json.ok === false) {
+        return {
+          ok: false,
+          status: 502,
+          reason: 'upstream_rejected',
+          message: String(json.error || 'Google Sheets V2 rejected query')
+        };
+      }
+      return { ok: true, data: json };
+    } catch (err: any) {
+      return {
+        ok: false,
+        status: 504,
+        reason: 'unreachable',
+        message: err?.message || 'Google Sheets V2 endpoint unreachable'
+      };
+    }
+  };
+
+  interface DigestState {
+    version: string;
+    latest_synced_at: string;
+    visits_count: number;
+    audits_count: number;
+    fetchedAt: number;
+  }
+  let latestDigestCache: DigestState | null = null;
+  let inFlightDigestFetch: Promise<DigestState | null> | null = null;
+  const v2ReadCache = new Map<string, { digestVersion: string; fetchedAt: number; data: any }>();
+  const authorizedDriveIdsByUserCache = new Map<
+    string,
+    { digestVersion: string; fetchedAt: number; ids: Set<string> }
+  >();
+
+  const invalidateServerAuditCaches = (newDigestVersion?: string) => {
+    v2ReadCache.clear();
+    authorizedDriveIdsByUserCache.clear();
+    if (cachedPjpPayload) {
+      cachedPjpPayload = {
+        ...cachedPjpPayload,
+        sheet2Visits: [],
+        sheet2Audits: [],
+        sheet2DigestVersion: newDigestVersion || ''
+      };
+    }
+    if (newDigestVersion) {
+      latestDigestCache = {
+        version: newDigestVersion,
+        latest_synced_at: new Date().toISOString(),
+        visits_count: latestDigestCache?.visits_count ?? 0,
+        audits_count: latestDigestCache?.audits_count ?? 0,
+        fetchedAt: Date.now()
+      };
+    } else {
+      latestDigestCache = null;
+    }
+  };
+
+  const fetchLatestSyncDigest = async (forceRefresh = false): Promise<DigestState | null> => {
+    if (!useSheetsV2 || !sheetsV2Url || !sheetsV2ApiKey) return null;
+    if (!forceRefresh && latestDigestCache && Date.now() - latestDigestCache.fetchedAt < 3000) {
+      return latestDigestCache;
+    }
+    if (inFlightDigestFetch) return inFlightDigestFetch;
+    inFlightDigestFetch = (async () => {
+      const res = await callSheetsV2ReadAction('query_sync_digest', {}, 10000);
+      if (res.ok && res.data?.version) {
+        latestDigestCache = {
+          version: String(res.data.version),
+          latest_synced_at: String(res.data.latest_synced_at || ''),
+          visits_count: Number(res.data.visits_count) || 0,
+          audits_count: Number(res.data.audits_count) || 0,
+          fetchedAt: Date.now()
+        };
+        return latestDigestCache;
+      }
+      return latestDigestCache;
+    })().finally(() => {
+      inFlightDigestFetch = null;
+    });
+    return inFlightDigestFetch;
+  };
+
+  const querySheetsV2WithDigestCache = async (
+    cacheKey: string,
+    action: string,
+    payload: Record<string, any>,
+    forceRefresh = false
+  ) => {
+    const cached = !forceRefresh ? v2ReadCache.get(cacheKey) : undefined;
+    if (cached && Date.now() - cached.fetchedAt < 60_000) {
+      const digest = await fetchLatestSyncDigest(false);
+      if (digest && digest.version === cached.digestVersion) {
+        return { ok: true as const, data: cached.data, fromCache: true };
+      }
+    }
+    const live = await callSheetsV2ReadAction(action, payload);
+    if (!live.ok) return live;
+    const version = String(live.data?.sync_digest?.version || latestDigestCache?.version || Date.now());
+    if (live.data?.sync_digest?.version) {
+      latestDigestCache = {
+        version: String(live.data.sync_digest.version),
+        latest_synced_at: String(live.data.sync_digest.latest_synced_at || ''),
+        visits_count: Number(live.data.sync_digest.visits_count) || 0,
+        audits_count: Number(live.data.sync_digest.audits_count) || 0,
+        fetchedAt: Date.now()
+      };
+    }
+    v2ReadCache.set(cacheKey, { digestVersion: version, fetchedAt: Date.now(), data: live.data });
+    if (v2ReadCache.size > 120) {
+      const oldestKey = v2ReadCache.keys().next().value;
+      if (oldestKey) v2ReadCache.delete(oldestKey);
+    }
+    return { ok: true as const, data: live.data, fromCache: false };
+  };
+
+  const resolveScopedExecutiveFilter = (
+    session: AuthSessionProfile,
+    requestedRepIdRaw?: unknown
+  ): { rep_id?: string; rep_name?: string; scopeRole: 'executive' | 'supervisor' } => {
+    if (!isServerSupervisorRole(session.role)) {
+      return {
+        rep_id: session.repId,
+        rep_name: session.name,
+        scopeRole: 'executive'
+      };
+    }
+    const reqRep = sanitizeExternalText(requestedRepIdRaw || '', 80);
+    if (!reqRep || reqRep.toLowerCase() === 'all') {
+      return { scopeRole: 'supervisor' };
+    }
+    const pool = mergeExecutivesWithFallback(cachedPjpPayload?.executives);
+    const reqNorm = reqRep.replace(/^#/, '').replace(/^0+/, '').toLowerCase();
+    const matched = pool.find(
+      (e: any) =>
+        String(e?.repId || '').replace(/^#/, '').replace(/^0+/, '').toLowerCase() === reqNorm ||
+        String(e?.username || '').toLowerCase() === reqRep.toLowerCase() ||
+        String(e?.name || '').toLowerCase() === reqRep.toLowerCase()
+    );
+    return {
+      rep_id: matched?.repId || (reqRep.startsWith('#') ? reqRep : `#${reqRep}`),
+      ...(matched?.name ? { rep_name: matched.name } : {}),
+      scopeRole: 'supervisor'
+    };
+  };
+
+  const isDriveFileAuthorizedForExecutive = async (
+    session: AuthSessionProfile,
+    fileId: string
+  ): Promise<boolean> => {
+    if (isServerSupervisorRole(session.role)) return true;
+
+    // 1. Planogram reference photos (shared merchandising reference library)
+    if (Array.isArray(cachedPlanogramsPayload?.planograms)) {
+      for (const pg of cachedPlanogramsPayload!.planograms) {
+        const origId = extractDriveFileIdFromCandidate('', String(pg?.image_original_url || ''));
+        const annId = extractDriveFileIdFromCandidate('', String(pg?.image_annotated_url || ''));
+        if (origId === fileId || annId === fileId) return true;
+      }
+    }
+
+    // 2. Local active/completed Vision job + audit log store (strictly scoped by executive ownership)
+    if (allowLocalVisionJobStore) {
+      const localJobs = readLocalVisionJobs();
+      for (const job of Object.values(localJobs)) {
+        if (!job) continue;
+        if (!matchesSessionIdentity(session, job.rep_name, job.rep_id)) continue;
+        const jobDriveId =
+          sanitizeExternalText(job.drive_id || '', 120) ||
+          extractDriveFileIdFromCandidate('', String(job.drive_url || ''));
+        if (jobDriveId === fileId) return true;
+      }
+      try {
+        if (fs.existsSync(AUDIT_LOGS_FILE)) {
+          const localLogs: any[] = JSON.parse(fs.readFileSync(AUDIT_LOGS_FILE, 'utf-8'));
+          if (Array.isArray(localLogs)) {
+            for (const entry of localLogs) {
+              if (!entry || !matchesSessionIdentity(session, entry.repName, entry.repId)) continue;
+              const entryDriveId =
+                sanitizeExternalText(entry.driveId || '', 120) ||
+                extractDriveFileIdFromCandidate('', String(entry.driveUrl || entry.photoUrl || ''));
+              if (entryDriveId === fileId) return true;
             }
           }
-        } catch {
-          // Invalid URL
         }
+      } catch {
+        // Ignore corrupt local log cache
       }
+      if (!useSheetsV2 || !sheetsV2Url || !sheetsV2ApiKey) {
+        return false;
+      }
+    }
+
+    // 3. Authoritative Google Sheets V2 scalable record-level ownership verification (no 250-photo cap)
+    const userKey = `${session.username}|${session.repId}`;
+    const digest = await fetchLatestSyncDigest(false);
+    const cachedSet = authorizedDriveIdsByUserCache.get(userKey);
+    if (
+      cachedSet &&
+      digest &&
+      cachedSet.digestVersion === digest.version &&
+      Date.now() - cachedSet.fetchedAt < 60_000 &&
+      cachedSet.ids.has(fileId)
+    ) {
+      return true;
+    }
+
+    const ensureUserCacheSet = (): Set<string> => {
+      const current = authorizedDriveIdsByUserCache.get(userKey);
+      const version = String(digest?.version || Date.now());
+      if (current && current.digestVersion === version && Date.now() - current.fetchedAt < 60_000) {
+        return current.ids;
+      }
+      const fresh = new Set<string>();
+      authorizedDriveIdsByUserCache.set(userKey, {
+        digestVersion: version,
+        fetchedAt: Date.now(),
+        ids: fresh
+      });
+      return fresh;
+    };
+
+    // Primary scalable check across ALL historical category_audits, vision_jobs, intel tables, and field_requests
+    const recordVerifyRes = await callSheetsV2ReadAction(
+      'verify_drive_file_owner',
+      {
+        file_id: fileId,
+        rep_id: session.repId,
+        rep_name: session.name
+      },
+      12000
+    );
+    if (recordVerifyRes.ok && typeof recordVerifyRes.data?.authorized === 'boolean') {
+      if (recordVerifyRes.data.authorized) {
+        ensureUserCacheSet().add(fileId);
+        return true;
+      }
+      return false;
+    }
+
+    // Backwards-compatible fallback if Apps Script has not yet been redeployed with verify_drive_file_owner
+    const [galRes, activeJobsRes, reqAttRes] = await Promise.all([
+      callSheetsV2ReadAction('query_gallery', {
+        rep_id: session.repId,
+        rep_name: session.name,
+        limit: 250,
+        cursor: 0
+      }),
+      callSheetsV2ReadAction('get_active_vision_jobs', {
+        rep_id: session.repId,
+        rep_name: session.name
+      }),
+      callSheetsV2ReadAction(
+        'verify_request_attachment_owner',
+        {
+          file_id: fileId,
+          rep_id: session.repId,
+          rep_name: session.name
+        },
+        12000
+      )
+    ]);
+
+    const ids = ensureUserCacheSet();
+    if (galRes.ok && Array.isArray(galRes.data?.items)) {
+      for (const item of galRes.data.items) {
+        const dId =
+          sanitizeExternalText(item?.drive_id || '', 120) ||
+          extractDriveFileIdFromCandidate('', String(item?.drive_url || ''));
+        if (dId) ids.add(dId);
+      }
+    }
+    if (activeJobsRes.ok && Array.isArray(activeJobsRes.data?.jobs)) {
+      for (const job of activeJobsRes.data.jobs) {
+        const dId =
+          sanitizeExternalText(job?.drive_id || '', 120) ||
+          extractDriveFileIdFromCandidate('', String(job?.drive_url || ''));
+        if (dId) ids.add(dId);
+      }
+    }
+    if (reqAttRes.ok && reqAttRes.data?.authorized === true) {
+      ids.add(fileId);
+    }
+
+    return ids.has(fileId);
+  };
+
+  // Server-side Google Drive Image Proxy (Authenticated + Scalable Record-Level Ownership Verified)
+  app.get('/api/drive/image', requireAuth, async (req, res) => {
+    try {
+      const session = req.authSession!;
+      const rawId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      const wantDownload = req.query.download === '1' || req.query.download === 'true';
+      const rawFilename =
+        typeof req.query.filename === 'string'
+          ? req.query.filename.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120)
+          : '';
+
+      const fileId = extractDriveFileIdFromCandidate(rawId, rawUrl);
 
       if (!fileId) {
         return res.status(400).json({ ok: false, error: 'Valid Google Drive file ID is required' });
       }
+
+      const authorized = await isDriveFileAuthorizedForExecutive(session, fileId);
+      if (!authorized) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Forbidden: requested Drive image is outside your executive scope'
+        });
+      }
+
+      const sendImageBuffer = (buf: Buffer, mimeType: string) => {
+        const cleanMime = mimeType.split(';')[0].trim().toLowerCase();
+        const ext =
+          cleanMime === 'image/png'
+            ? '.png'
+            : cleanMime === 'image/webp'
+            ? '.webp'
+            : cleanMime === 'image/gif'
+            ? '.gif'
+            : '.jpg';
+        res.setHeader('Content-Type', cleanMime);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+        if (wantDownload) {
+          const safeName = rawFilename
+            ? rawFilename.endsWith(ext)
+              ? rawFilename
+              : `${rawFilename}${ext}`
+            : `marviz_photo_${fileId.slice(0, 12)}${ext}`;
+          res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+        }
+        return res.status(200).send(buf);
+      };
 
       const candidateUrls = [
         `https://lh3.googleusercontent.com/d/${fileId}=w2000`,
@@ -1291,11 +2002,7 @@ export function createApiApp(): express.Express {
           if (upstream.ok && contentType.startsWith('image/') && !contentType.includes('svg')) {
             const arrBuf = await upstream.arrayBuffer();
             if (arrBuf.byteLength > 0 && arrBuf.byteLength <= 20 * 1024 * 1024) {
-              res.setHeader('Content-Type', contentType.split(';')[0].trim());
-              res.setHeader('Cache-Control', 'private, max-age=3600');
-              res.setHeader('X-Content-Type-Options', 'nosniff');
-              res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
-              return res.status(200).send(Buffer.from(arrBuf));
+              return sendImageBuffer(Buffer.from(arrBuf), contentType);
             }
           }
         } catch {
@@ -1303,32 +2010,826 @@ export function createApiApp(): express.Express {
         }
       }
 
+      // MW-01 Private Drive Fallback: securely stream restricted Drive files via API_KEY-authenticated Apps Script
+      if (useSheetsV2 && sheetsV2Url && sheetsV2ApiKey) {
+        const gasFileRes = await callSheetsV2ReadAction(
+          'fetch_drive_file_content',
+          { file_id: fileId },
+          15000
+        );
+        if (
+          gasFileRes.ok &&
+          gasFileRes.data?.ok === true &&
+          typeof gasFileRes.data?.data_base64 === 'string' &&
+          gasFileRes.data.data_base64.length > 0
+        ) {
+          const mimeType = String(gasFileRes.data.mime_type || 'image/jpeg').toLowerCase();
+          if (mimeType.startsWith('image/') && !mimeType.includes('svg')) {
+            const buf = Buffer.from(gasFileRes.data.data_base64, 'base64');
+            if (buf.byteLength > 0 && buf.byteLength <= 10 * 1024 * 1024) {
+              return sendImageBuffer(buf, mimeType);
+            }
+          }
+        }
+      }
+
       return res.status(lastStatus >= 400 ? lastStatus : 404).json({
         ok: false,
-        error: 'Google Drive image unavailable or not shared with link access'
+        error: 'Google Drive image unavailable or access denied'
       });
     } catch (error: any) {
       return res.status(500).json({ ok: false, error: error?.message || 'Drive image proxy error' });
     }
   });
 
-  // Fetch recorded audit logs (Authenticated & scoped by executive/supervisor role)
-  app.get('/api/sheets/logs', requireAuth, (req, res) => {
+  // Fetch recorded audit logs from authoritative Google Sheets V2 (Authenticated & role-scoped)
+  app.get('/api/sheets/logs', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const session = req.authSession!;
-      const canViewAll = isServerSupervisorRole(session.role);
-      if (fs.existsSync(AUDIT_LOGS_FILE)) {
-        const allLogs: any[] = JSON.parse(fs.readFileSync(AUDIT_LOGS_FILE, 'utf-8'));
-        const scopedLogs = canViewAll
-          ? allLogs
-          : (Array.isArray(allLogs) ? allLogs : []).filter((entry) =>
-              matchesSessionIdentity(session, entry?.repName, entry?.repId)
-            );
-        return res.json({ success: true, logs: scopedLogs });
+      const scope = resolveScopedExecutiveFilter(session, req.query.repId);
+      const sinceDate = getQatarDateDaysAgoIso(DEFAULT_AUDIT_HISTORY_DAYS);
+      const untilDate = getQatarTodayIso();
+      const cacheKey = `logs|${scope.scopeRole}|${scope.rep_id || 'all'}|${sinceDate}|${untilDate}`;
+
+      const v2Res = await querySheetsV2WithDigestCache(
+        cacheKey,
+        'query_audit_history',
+        {
+          since_date: sinceDate,
+          until_date: untilDate,
+          rep_id: scope.rep_id || '',
+          rep_name: scope.rep_name || '',
+          limit: 100,
+          cursor: 0,
+          include_intel: false
+        },
+        req.query.force === '1'
+      );
+
+      if (!v2Res.ok) {
+        if (allowLocalVisionJobStore && fs.existsSync(AUDIT_LOGS_FILE)) {
+          const allLogs: any[] = JSON.parse(fs.readFileSync(AUDIT_LOGS_FILE, 'utf-8'));
+          const scopedLogs = isServerSupervisorRole(session.role)
+            ? allLogs
+            : (Array.isArray(allLogs) ? allLogs : []).filter((entry) =>
+                matchesSessionIdentity(session, entry?.repName, entry?.repId)
+              );
+          return res.json({ success: true, source: 'local_dev_fallback', logs: scopedLogs });
+        }
+        return res.status(v2Res.status).json({
+          success: false,
+          error: v2Res.message
+        });
       }
-      return res.json({ success: true, logs: [] });
+
+      const rawAudits: any[] = Array.isArray(v2Res.data?.category_audits) ? v2Res.data.category_audits : [];
+      const logs = rawAudits.map((r) => {
+        const driveUrl = sanitizeHttpsDriveUrl(r.annotated_drive_photo_url || '');
+        const driveId =
+          sanitizeExternalText(r.annotated_drive_id || '', 120) ||
+          extractDriveFileIdFromCandidate('', driveUrl);
+        return {
+          id: sanitizeExternalText(r.row_key || r.audit_id || '', 160),
+          auditId: sanitizeExternalText(r.audit_id || r.row_key || '', 160),
+          visitId: sanitizeExternalText(r.visit_id || '', 120),
+          date: sanitizeExternalText(r.date || '', 20),
+          timestamp: sanitizeExternalText(r.timestamp || r.synced_at || r.date || '', 60),
+          repId: sanitizeExternalText(r.rep_id || '', 40),
+          repName: sanitizeExternalText(r.rep_name || '', 120),
+          accountName: sanitizeExternalText(r.account_name || '', 120),
+          outletCode: sanitizeExternalText(r.outlet_code || '', 60),
+          outletName: sanitizeExternalText(r.outlet_name || '', 200),
+          category: sanitizeExternalText(r.category || '', 80),
+          totalFacings: Number(r.total_facings) || 0,
+          shareOfShelfPct: Number(r.sos_actual_pct ?? r.share_of_shelf) || 0,
+          brandBreakdown: sanitizeExternalText(r.brand_breakdown || '', 500),
+          discrepancyLog: sanitizeExternalText(r.discrepancy_log || '', 500),
+          latitude: r.latitude !== '' && r.latitude !== null ? Number(r.latitude) : null,
+          longitude: r.longitude !== '' && r.longitude !== null ? Number(r.longitude) : null,
+          locationSource: sanitizeExternalText(r.location_source || 'device_gps', 40),
+          priceTagOk: String(r.price_tag_ok || 'No'),
+          posmShelfSticker: String(r.posm_sticker || 'No'),
+          posmWobblers: String(r.posm_wobbler || 'No'),
+          needsReview: String(r.needs_review || 'No'),
+          driveId,
+          driveUrl,
+          photoUrl: driveUrl,
+          overallScore:
+            r.overall_score !== '' && r.overall_score !== null && Number.isFinite(Number(r.overall_score))
+              ? Number(r.overall_score)
+              : null,
+          complianceStatus: sanitizeExternalText(r.compliance_status || '', 40),
+          oosSkuCount:
+            r.oos_sku_count !== '' && r.oos_sku_count !== null && Number.isFinite(Number(r.oos_sku_count))
+              ? Number(r.oos_sku_count)
+              : null
+        };
+      });
+
+      return res.json({
+        success: true,
+        source: 'sheets_v2',
+        syncDigest: v2Res.data?.sync_digest || null,
+        logs
+      });
     } catch (error: any) {
       return res.status(500).json({ success: false, error: error?.message });
+    }
+  });
+
+  // =========================================================================
+  // PHASE 1 AUTHORITATIVE READ & KPI ENDPOINTS (Google Sheets V2)
+  // =========================================================================
+
+  const OWN_BRANDS_MAP: Record<'Edible Oil' | 'Flour' | 'Pasta', string[]> = {
+    'Edible Oil': ['YARA', 'ZAIN', 'AL RAI', 'ADEERA', 'DAWI'],
+    Flour: ['F1', 'F2', 'F3', 'SR', 'PREMIUM'],
+    Pasta: ['QFM', 'QFM PREM', 'ZAIN']
+  };
+
+  const normalizeKpiCategory = (raw: unknown): 'Edible Oil' | 'Flour' | 'Pasta' | null => {
+    const clean = String(raw || '').trim().toLowerCase().replace(/[_-]+/g, ' ');
+    if (clean.includes('flour')) return 'Flour';
+    if (clean.includes('pasta')) return 'Pasta';
+    if (clean.includes('oil')) return 'Edible Oil';
+    return null;
+  };
+
+  const normalizeKpiBrandKey = (rawBrand: string, cat: 'Edible Oil' | 'Flour' | 'Pasta'): string => {
+    const clean = String(rawBrand || '').trim().toUpperCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+    if (cat === 'Flour') {
+      if (clean === 'PREM' || clean === 'QFM PREM' || clean === 'QFM PREMIUM' || clean.includes('PREMIUM')) {
+        return 'PREMIUM';
+      }
+      if (clean === 'S R' || clean.includes('SELF RAISING') || clean.includes('SELF RISING')) return 'SR';
+      return clean;
+    }
+    if (cat === 'Pasta') {
+      if (clean === 'PREM' || clean === 'PREMIUM' || clean === 'QFM PREMIUM') return 'QFM PREM';
+      return clean;
+    }
+    if (clean === 'ALRAI' || clean === 'RAI' || clean === 'AL RAI') return 'AL RAI';
+    return clean;
+  };
+
+  const parseBrandBreakdownCounts = (
+    breakdownStr: unknown,
+    cat: 'Edible Oil' | 'Flour' | 'Pasta'
+  ): Record<string, number> => {
+    const counts: Record<string, number> = {};
+    const str = String(breakdownStr || '').trim();
+    if (!str) return counts;
+    for (const part of str.split(/[|,]/)) {
+      const idx = part.indexOf(':');
+      if (idx <= 0) continue;
+      const bName = normalizeKpiBrandKey(part.slice(0, idx), cat);
+      const val = Number(part.slice(idx + 1).trim());
+      if (bName && Number.isFinite(val) && val >= 0) {
+        counts[bName] = (counts[bName] || 0) + val;
+      }
+    }
+    return counts;
+  };
+
+  const isVisionJobOwnedBySession = (
+    session: VerifiedAuthSession,
+    job: Record<string, any> | null | undefined
+  ): boolean => {
+    if (isServerSupervisorRole(session.role)) return true;
+    if (!job || typeof job !== 'object') return false;
+    const jobRepName = sanitizeExternalText(job.rep_name || job.rep || '', 120);
+    const jobRepId = sanitizeExternalText(job.rep_id || job.repId || '', 60);
+    if (!jobRepName && !jobRepId) {
+      // Legacy record without owner metadata: fail closed
+      return false;
+    }
+    return matchesSessionIdentity(session, jobRepName, jobRepId);
+  };
+
+  // 1. Bootstrap Hydration Route (Last 30 days default + active Vision AI jobs + digest)
+  app.get('/api/data/bootstrap', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const session = req.authSession!;
+      const rawDays = req.query.days !== undefined ? Number(req.query.days) : DEFAULT_AUDIT_HISTORY_DAYS;
+      if (!Number.isFinite(rawDays) || rawDays < 1 || rawDays > 90) {
+        return res.status(400).json({ ok: false, error: 'days parameter must be between 1 and 90' });
+      }
+      const days = Math.round(rawDays);
+      const sinceDate = getQatarDateDaysAgoIso(days);
+      const untilDate = getQatarTodayIso();
+      const scope = resolveScopedExecutiveFilter(session, req.query.repId);
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+
+      const cacheKey = `bootstrap|${scope.scopeRole}|${scope.rep_id || 'all'}|${sinceDate}|${untilDate}`;
+      const [historyRes, activeJobsRes] = await Promise.all([
+        querySheetsV2WithDigestCache(
+          cacheKey,
+          'query_audit_history',
+          {
+            since_date: sinceDate,
+            until_date: untilDate,
+            rep_id: scope.rep_id || '',
+            rep_name: scope.rep_name || '',
+            limit: 100,
+            cursor: 0,
+            include_intel: true
+          },
+          forceRefresh
+        ),
+        callSheetsV2ReadAction('get_active_vision_jobs', {
+          rep_id: scope.rep_id || '',
+          rep_name: scope.rep_name || ''
+        })
+      ]);
+
+      if (!historyRes.ok) {
+        return res.status(historyRes.status).json({
+          ok: false,
+          error: historyRes.message
+        });
+      }
+
+      const d = historyRes.data || {};
+      return res.json({
+        ok: true,
+        source: historyRes.fromCache ? 'digest_cache' : 'sheets_v2',
+        days,
+        sinceDate,
+        untilDate,
+        syncDigest: d.sync_digest || null,
+        visits: Array.isArray(d.visits) ? d.visits : [],
+        categoryAudits: Array.isArray(d.category_audits) ? d.category_audits : [],
+        intelSummaries: {
+          ourMarketIntel: Array.isArray(d.our_market_intel) ? d.our_market_intel : [],
+          competitorIntel: Array.isArray(d.competitor_intel) ? d.competitor_intel : [],
+          newProductIntel: Array.isArray(d.new_product_intel) ? d.new_product_intel : [],
+          storeIntel: Array.isArray(d.store_intel) ? d.store_intel : [],
+          salesIntel: Array.isArray(d.sales_intel) ? d.sales_intel : [],
+          planogramScorecardAcks: Array.isArray(d.planogram_scorecard_acks)
+            ? d.planogram_scorecard_acks
+            : []
+        },
+        activeVisionJobs:
+          activeJobsRes.ok && Array.isArray(activeJobsRes.data?.jobs)
+            ? activeJobsRes.data.jobs.filter((j: any) => isVisionJobOwnedBySession(session, j))
+            : [],
+        hasMoreHistory: Boolean(d.has_more),
+        nextCursor: d.next_cursor || null,
+        totalMatched: Number(d.total_matched) || 0
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Bootstrap hydration failed' });
+    }
+  });
+
+  // 2. Paginated Audit History Route (supports Load More beyond 30 days)
+  app.get('/api/audits/history', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const session = req.authSession!;
+      const fromCheck = parseIsoDateQuery(req.query.from);
+      if (!fromCheck.ok) return res.status(400).json({ ok: false, error: fromCheck.error });
+      const toCheck = parseIsoDateQuery(req.query.to);
+      if (!toCheck.ok) return res.status(400).json({ ok: false, error: toCheck.error });
+
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
+      if (!Number.isFinite(rawLimit) || rawLimit < 1 || rawLimit > 250) {
+        return res.status(400).json({ ok: false, error: 'limit must be between 1 and 250' });
+      }
+      const rawCursor = req.query.cursor !== undefined && req.query.cursor !== '' ? Number(req.query.cursor) : 0;
+      if (!Number.isFinite(rawCursor) || rawCursor < 0) {
+        return res.status(400).json({ ok: false, error: 'cursor must be a non-negative integer' });
+      }
+
+      const days =
+        req.query.days !== undefined && req.query.days !== ''
+          ? Math.min(365, Math.max(1, Number(req.query.days) || DEFAULT_AUDIT_HISTORY_DAYS))
+          : 0;
+      const sinceDate = fromCheck.value || (days > 0 ? getQatarDateDaysAgoIso(days) : '');
+      const untilDate = toCheck.value || '';
+      const sapCode = cleanSapString(String(req.query.sapCode || ''));
+      const category = sanitizeExternalText(req.query.category || '', 60);
+      const scope = resolveScopedExecutiveFilter(session, req.query.repId);
+      const includeIntel = req.query.includeIntel !== 'false';
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+
+      const cacheKey = `history|${scope.scopeRole}|${scope.rep_id || 'all'}|${sinceDate}|${untilDate}|${sapCode}|${category}|${rawCursor}|${rawLimit}|${includeIntel}`;
+      const historyRes = await querySheetsV2WithDigestCache(
+        cacheKey,
+        'query_audit_history',
+        {
+          since_date: sinceDate,
+          until_date: untilDate,
+          rep_id: scope.rep_id || '',
+          rep_name: scope.rep_name || '',
+          sap_code: sapCode,
+          category,
+          cursor: Math.round(rawCursor),
+          limit: Math.round(rawLimit),
+          include_intel: includeIntel
+        },
+        forceRefresh
+      );
+
+      if (!historyRes.ok) {
+        return res.status(historyRes.status).json({ ok: false, error: historyRes.message });
+      }
+      const d = historyRes.data || {};
+      return res.json({
+        ok: true,
+        source: historyRes.fromCache ? 'digest_cache' : 'sheets_v2',
+        syncDigest: d.sync_digest || null,
+        totalMatched: Number(d.total_matched) || 0,
+        cursor: String(Math.round(rawCursor)),
+        nextCursor: d.next_cursor || null,
+        hasMore: Boolean(d.has_more),
+        visits: Array.isArray(d.visits) ? d.visits : [],
+        categoryAudits: Array.isArray(d.category_audits) ? d.category_audits : [],
+        ...(includeIntel
+          ? {
+              intelSummaries: {
+                ourMarketIntel: Array.isArray(d.our_market_intel) ? d.our_market_intel : [],
+                competitorIntel: Array.isArray(d.competitor_intel) ? d.competitor_intel : [],
+                newProductIntel: Array.isArray(d.new_product_intel) ? d.new_product_intel : [],
+                storeIntel: Array.isArray(d.store_intel) ? d.store_intel : [],
+                salesIntel: Array.isArray(d.sales_intel) ? d.sales_intel : [],
+                planogramScorecardAcks: Array.isArray(d.planogram_scorecard_acks)
+                  ? d.planogram_scorecard_acks
+                  : []
+              }
+            }
+          : {})
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Failed to load audit history' });
+    }
+  });
+
+  // 3. Full Visit Detail Route (with strict record-level ownership verification)
+  app.get('/api/visits/:visitId', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const session = req.authSession!;
+      const visitId = sanitizeExternalText(req.params.visitId || '', 160);
+      if (!visitId) {
+        return res.status(400).json({ ok: false, error: 'visitId is required' });
+      }
+
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+      const detailRes = await querySheetsV2WithDigestCache(
+        `visit_detail|${visitId}`,
+        'query_visit_detail',
+        { visit_id: visitId },
+        forceRefresh
+      );
+
+      if (!detailRes.ok) {
+        return res.status(detailRes.status).json({ ok: false, error: detailRes.message });
+      }
+      const d = detailRes.data || {};
+      if (!d.found) {
+        return res.status(404).json({ ok: false, error: 'Visit record not found' });
+      }
+
+      // Record-level ownership check for non-supervisor executives
+      if (!isServerSupervisorRole(session.role)) {
+        const visitOwnerMatch =
+          d.visit && matchesSessionIdentity(session, d.visit.rep || d.visit.rep_name, d.visit.rep_id);
+        const auditsOwnerMatch =
+          Array.isArray(d.category_audits) &&
+          d.category_audits.some((a: any) => matchesSessionIdentity(session, a?.rep_name, a?.rep_id));
+        if (!visitOwnerMatch && !auditsOwnerMatch) {
+          return res.status(403).json({
+            ok: false,
+            error: 'Forbidden: visit belongs to another executive'
+          });
+        }
+      }
+
+      return res.json({
+        ok: true,
+        visitId: d.visit_id || visitId,
+        visit: d.visit || null,
+        categoryAudits: Array.isArray(d.category_audits) ? d.category_audits : [],
+        planogramCompliance: Array.isArray(d.planogram_compliance) ? d.planogram_compliance : [],
+        planogramScorecardAcks: Array.isArray(d.planogram_scorecard_acks) ? d.planogram_scorecard_acks : [],
+        ourMarketIntel: Array.isArray(d.our_market_intel) ? d.our_market_intel : [],
+        competitorIntel: Array.isArray(d.competitor_intel) ? d.competitor_intel : [],
+        newProductIntel: Array.isArray(d.new_product_intel) ? d.new_product_intel : [],
+        storeIntel: Array.isArray(d.store_intel) ? d.store_intel : [],
+        salesIntel: Array.isArray(d.sales_intel) ? d.sales_intel : [],
+        visionJobs: Array.isArray(d.vision_jobs)
+          ? d.vision_jobs.filter((j: any) => isVisionJobOwnedBySession(session, j))
+          : [],
+        syncDigest: d.sync_digest || null
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Failed to load visit detail' });
+    }
+  });
+
+  // 4. Paginated Photo Gallery Route (HTTPS Drive links + authenticated proxy path)
+  app.get('/api/gallery', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const session = req.authSession!;
+      const fromCheck = parseIsoDateQuery(req.query.from);
+      if (!fromCheck.ok) return res.status(400).json({ ok: false, error: fromCheck.error });
+      const toCheck = parseIsoDateQuery(req.query.to);
+      if (!toCheck.ok) return res.status(400).json({ ok: false, error: toCheck.error });
+
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 60;
+      if (!Number.isFinite(rawLimit) || rawLimit < 1 || rawLimit > 120) {
+        return res.status(400).json({ ok: false, error: 'limit must be between 1 and 120' });
+      }
+      const rawCursor = req.query.cursor !== undefined && req.query.cursor !== '' ? Number(req.query.cursor) : 0;
+      if (!Number.isFinite(rawCursor) || rawCursor < 0) {
+        return res.status(400).json({ ok: false, error: 'cursor must be a non-negative integer' });
+      }
+
+      const sinceDate = fromCheck.value || getQatarDateDaysAgoIso(DEFAULT_AUDIT_HISTORY_DAYS);
+      const untilDate = toCheck.value || '';
+      const sapCode = cleanSapString(String(req.query.sapCode || ''));
+      const category = sanitizeExternalText(req.query.category || '', 60);
+      const scope = resolveScopedExecutiveFilter(session, req.query.repId);
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+
+      const cacheKey = `gallery|${scope.scopeRole}|${scope.rep_id || 'all'}|${sinceDate}|${untilDate}|${sapCode}|${category}|${rawCursor}|${rawLimit}`;
+      const galRes = await querySheetsV2WithDigestCache(
+        cacheKey,
+        'query_gallery',
+        {
+          since_date: sinceDate,
+          until_date: untilDate,
+          rep_id: scope.rep_id || '',
+          rep_name: scope.rep_name || '',
+          sap_code: sapCode,
+          category,
+          cursor: Math.round(rawCursor),
+          limit: Math.round(rawLimit)
+        },
+        forceRefresh
+      );
+
+      if (!galRes.ok) {
+        return res.status(galRes.status).json({ ok: false, error: galRes.message });
+      }
+
+      const items = (Array.isArray(galRes.data?.items) ? galRes.data.items : []).map((it: any) => {
+        const safeUrl = sanitizeHttpsDriveUrl(it?.drive_url || '');
+        const driveId = sanitizeExternalText(it?.drive_id || '', 120) || extractDriveFileIdFromCandidate('', safeUrl);
+        return {
+          ...it,
+          drive_id: driveId,
+          drive_url: safeUrl,
+          proxy_url: driveId ? `/api/drive/image?id=${encodeURIComponent(driveId)}` : ''
+        };
+      });
+
+      return res.json({
+        ok: true,
+        source: galRes.fromCache ? 'digest_cache' : 'sheets_v2',
+        total: Number(galRes.data?.total) || 0,
+        cursor: String(Math.round(rawCursor)),
+        nextCursor: galRes.data?.next_cursor || null,
+        hasMore: Boolean(galRes.data?.has_more),
+        syncDigest: galRes.data?.sync_digest || null,
+        items
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Failed to fetch gallery' });
+    }
+  });
+
+  // 5. Documented KPI Performance Summary Route (Zero fabricated values; strict N/A vs 0)
+  app.get('/api/performance/summary', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const session = req.authSession!;
+      const fromCheck = parseIsoDateQuery(req.query.from);
+      if (!fromCheck.ok) return res.status(400).json({ ok: false, error: fromCheck.error });
+      const toCheck = parseIsoDateQuery(req.query.to);
+      if (!toCheck.ok) return res.status(400).json({ ok: false, error: toCheck.error });
+
+      const todayIso = getQatarTodayIso();
+      const sinceDate = fromCheck.value || getQatarDateDaysAgoIso(DEFAULT_AUDIT_HISTORY_DAYS);
+      const untilDate = toCheck.value || todayIso;
+      const category = sanitizeExternalText(req.query.category || '', 60);
+      const scope = resolveScopedExecutiveFilter(session, req.query.repId);
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+
+      const cacheKey = `perf|${scope.scopeRole}|${scope.rep_id || 'all'}|${sinceDate}|${untilDate}|${category}`;
+      const perfRes = await querySheetsV2WithDigestCache(
+        cacheKey,
+        'query_performance_summary',
+        {
+          since_date: sinceDate,
+          until_date: untilDate,
+          rep_id: scope.rep_id || '',
+          rep_name: scope.rep_name || '',
+          category
+        },
+        forceRefresh
+      );
+
+      if (!perfRes.ok) {
+        return res.status(perfRes.status).json({ ok: false, error: perfRes.message });
+      }
+
+      const d = perfRes.data || {};
+      const visits: any[] = Array.isArray(d.visits) ? d.visits : [];
+      const audits: any[] = Array.isArray(d.category_audits) ? d.category_audits : [];
+      const pgRows: any[] = Array.isArray(d.planogram_compliance) ? d.planogram_compliance : [];
+      const storeRows: any[] = Array.isArray(d.store_intel) ? d.store_intel : [];
+      const marketRows: any[] = Array.isArray(d.our_market_intel) ? d.our_market_intel : [];
+      const salesRows: any[] = Array.isArray(d.sales_intel) ? d.sales_intel : [];
+
+      // Share of Shelf (face-weighted) + Category Breakdown
+      let sumOwnFacings = 0;
+      let sumTotalFacings = 0;
+      const catStats: Record<
+        string,
+        {
+          category: string;
+          auditsCount: number;
+          sumOwnFacings: number;
+          sumTotalFacings: number;
+          pgScores: number[];
+          oosEvaluatedCount: number;
+          oosCount: number;
+        }
+      > = {};
+
+      for (const cat of ['Flour', 'Edible Oil', 'Pasta'] as const) {
+        catStats[cat] = {
+          category: cat,
+          auditsCount: 0,
+          sumOwnFacings: 0,
+          sumTotalFacings: 0,
+          pgScores: [],
+          oosEvaluatedCount: 0,
+          oosCount: 0
+        };
+      }
+
+      const scoredPlanogramValues: number[] = [];
+      const storeByVisitCat = new Map<string, any>();
+      for (const st of storeRows) {
+        const key = `${String(st.visit_id || '').trim()}|${String(st.category || '').trim().toLowerCase()}`;
+        if (st.visit_id) storeByVisitCat.set(key, st);
+      }
+      const marketByVisitCat = new Map<string, any>();
+      for (const mk of marketRows) {
+        const key = `${String(mk.visit_id || '').trim()}|${String(mk.category || '').trim().toLowerCase()}`;
+        if (mk.visit_id) marketByVisitCat.set(key, mk);
+      }
+
+      let oosEvaluatedAudits = 0;
+      let oosEventsTotal = 0;
+
+      for (const r of audits) {
+        const cat = normalizeKpiCategory(r.category);
+        if (!cat) continue;
+        const bucket = catStats[cat];
+        bucket.auditsCount += 1;
+
+        const totalF = Number(r.total_facings);
+        if (Number.isFinite(totalF) && totalF > 0) {
+          const parsedCounts = parseBrandBreakdownCounts(r.brand_breakdown, cat);
+          const ownSet = new Set(OWN_BRANDS_MAP[cat]);
+          const hasBrandCounts = Object.keys(parsedCounts).length > 0;
+          const ownF = hasBrandCounts
+            ? Object.entries(parsedCounts).reduce((s, [b, cnt]) => s + (ownSet.has(b) ? cnt : 0), 0)
+            : Math.round(((Number(r.sos_actual_pct ?? r.share_of_shelf ?? 0) || 0) / 100) * totalF);
+          sumOwnFacings += ownF;
+          sumTotalFacings += totalF;
+          bucket.sumOwnFacings += ownF;
+          bucket.sumTotalFacings += totalF;
+        }
+
+        const hasPg =
+          Boolean(String(r.planogram_id || '').trim()) &&
+          String(r.compliance_status || '').toUpperCase() !== 'NO_PLANOGRAM' &&
+          r.overall_score !== '' &&
+          r.overall_score !== null &&
+          Number.isFinite(Number(r.overall_score));
+        if (hasPg) {
+          const score = Number(r.overall_score);
+          scoredPlanogramValues.push(score);
+          bucket.pgScores.push(score);
+        }
+
+        const key = `${String(r.visit_id || '').trim()}|${cat.toLowerCase()}`;
+        const stMatch = storeByVisitCat.get(key);
+        const mkMatch = marketByVisitCat.get(key);
+        const hasExplicitOosCol =
+          r.oos_sku_count !== '' && r.oos_sku_count !== null && Number.isFinite(Number(r.oos_sku_count));
+        if (hasExplicitOosCol || stMatch || mkMatch) {
+          oosEvaluatedAudits += 1;
+          bucket.oosEvaluatedCount += 1;
+          const rowOos = hasExplicitOosCol
+            ? Number(r.oos_sku_count)
+            : String(stMatch?.oos_found || '').toLowerCase() === 'yes' ||
+              (mkMatch?.oos_skus && String(mkMatch.oos_skus).trim().toLowerCase() !== 'none')
+            ? 1
+            : 0;
+          oosEventsTotal += rowOos;
+          bucket.oosCount += rowOos;
+        }
+      }
+
+      // Focus SKU adherence (per canonical own brand from planogram_compliance)
+      const focusSkuAgg = new Map<
+        string,
+        { category: string; brand: string; planned: number; actual: number; matched: number; rows: number }
+      >();
+      for (const row of pgRows) {
+        const cat = normalizeKpiCategory(row.category);
+        if (!cat) continue;
+        const brand = normalizeKpiBrandKey(String(row.brand || ''), cat);
+        if (!OWN_BRANDS_MAP[cat].includes(brand)) continue;
+        const planned = Math.max(0, Number(row.planned_faces) || 0);
+        const actual = Math.max(0, Number(row.actual_faces) || 0);
+        const key = `${cat}|${brand}`;
+        const cur = focusSkuAgg.get(key) || { category: cat, brand, planned: 0, actual: 0, matched: 0, rows: 0 };
+        cur.planned += planned;
+        cur.actual += actual;
+        cur.matched += Math.min(actual, planned);
+        cur.rows += 1;
+        focusSkuAgg.set(key, cur);
+      }
+
+      const focusSkuPerformance = Array.from(focusSkuAgg.values()).map((item) => ({
+        category: item.category,
+        brand: item.brand,
+        plannedFacings: item.planned,
+        actualFacings: item.actual,
+        matchedFacings: item.matched,
+        adherencePct: item.planned > 0 ? Number(((item.matched / item.planned) * 100).toFixed(1)) : null
+      }));
+
+      // PJP Adherence % against live PJP_Schedule (only up to today/untilDate)
+      let pjpAdherencePct: number | null = null;
+      let pjpPlannedStops = 0;
+      let pjpCompletedStops = 0;
+      if (Array.isArray(cachedPjpPayload?.scheduleRows) && cachedPjpPayload.scheduleRows.length > 0) {
+        const effectiveEnd = untilDate <= todayIso ? untilDate : todayIso;
+        const scheduledRows = cachedPjpPayload.scheduleRows.filter((sr: any) => {
+          const rawD = String(sr?.date || '').trim();
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(rawD)) return false;
+          if (rawD < sinceDate || rawD > effectiveEnd) return false;
+          if (scope.rep_id || scope.rep_name) {
+            return matchesSessionIdentity(
+              { ...session, repId: scope.rep_id || session.repId, name: scope.rep_name || session.name },
+              sr?.executive,
+              sr?.repId
+            );
+          }
+          return true;
+        });
+        pjpPlannedStops = scheduledRows.length;
+        if (pjpPlannedStops > 0) {
+          const completedKeys = new Set<string>();
+          for (const v of visits) {
+            const st = String(v.visit_status || (v.categories_completed ? 'completed' : '')).toLowerCase();
+            if (st === 'completed' || st === 'partial') {
+              const sap = cleanSapString(v.sap_code || '');
+              const dStr = String(v.date || '').trim();
+              if (sap && dStr) completedKeys.add(`${sap}|${dStr}`);
+            }
+          }
+          for (const a of audits) {
+            const sap = cleanSapString(a.outlet_code || '');
+            const dStr = String(a.date || '').trim();
+            if (sap && dStr) completedKeys.add(`${sap}|${dStr}`);
+          }
+          pjpCompletedStops = scheduledRows.filter((sr: any) =>
+            completedKeys.has(`${cleanSapString(sr.sapCode || '')}|${String(sr.date || '').trim()}`)
+          ).length;
+          pjpAdherencePct = Number(((pjpCompletedStops / pjpPlannedStops) * 100).toFixed(1));
+        }
+      }
+
+      // Commercial Sales (strictly from real sales_intel rows; never fabricated)
+      let salesMton: number | null = null;
+      let salesOrderCount: number | null = null;
+      if (salesRows.length > 0) {
+        salesMton = Number(
+          salesRows
+            .reduce(
+              (s, row) =>
+                s +
+                (String(row.order_received || '').toLowerCase() === 'yes' && Number.isFinite(Number(row.order_mton))
+                  ? Number(row.order_mton)
+                  : 0),
+              0
+            )
+            .toFixed(2)
+        );
+        salesOrderCount = salesRows.filter((r) => String(r.order_received || '').toLowerCase() === 'yes').length;
+      }
+
+      return res.json({
+        ok: true,
+        source: perfRes.fromCache ? 'digest_cache' : 'sheets_v2',
+        period: { sinceDate, untilDate },
+        scope: { role: scope.scopeRole, repId: scope.rep_id || 'all', repName: scope.rep_name || 'All Executives' },
+        syncDigest: d.sync_digest || null,
+        kpis: {
+          visitsCompleted: visits.length,
+          auditsCompleted: audits.length,
+          shareOfShelfPct:
+            sumTotalFacings > 0 ? Number(((sumOwnFacings / sumTotalFacings) * 100).toFixed(1)) : null,
+          ownFacingsTotal: sumTotalFacings > 0 ? sumOwnFacings : null,
+          totalFacings: sumTotalFacings > 0 ? sumTotalFacings : null,
+          planogramCompliancePct:
+            scoredPlanogramValues.length > 0
+              ? Number(
+                  (scoredPlanogramValues.reduce((a, b) => a + b, 0) / scoredPlanogramValues.length).toFixed(1)
+                )
+              : null,
+          planogramScoredAuditsCount: scoredPlanogramValues.length,
+          oosEventsCount: oosEvaluatedAudits > 0 ? oosEventsTotal : null,
+          oosEvaluatedAuditsCount: oosEvaluatedAudits,
+          oosRatePct:
+            oosEvaluatedAudits > 0
+              ? Number(
+                  ((audits.filter((a) => Number(a.oos_sku_count) > 0).length / oosEvaluatedAudits) * 100).toFixed(1)
+                )
+              : null,
+          pjpAdherencePct,
+          pjpPlannedStops,
+          pjpCompletedStops,
+          salesMton,
+          salesOrderCount
+        },
+        categoryBreakdown: Object.values(catStats).map((c) => ({
+          category: c.category,
+          auditsCount: c.auditsCount,
+          shareOfShelfPct:
+            c.sumTotalFacings > 0
+              ? Number(((c.sumOwnFacings / c.sumTotalFacings) * 100).toFixed(1))
+              : null,
+          planogramCompliancePct:
+            c.pgScores.length > 0
+              ? Number((c.pgScores.reduce((a, b) => a + b, 0) / c.pgScores.length).toFixed(1))
+              : null,
+          oosEventsCount: c.oosEvaluatedCount > 0 ? c.oosCount : null
+        })),
+        focusSkuPerformance
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Failed to compute performance summary' });
+    }
+  });
+
+  // 6. Protected Migration & Historical Backfill Runner (Supervisor or ADMIN_CONFIG_SECRET)
+  app.post('/api/migration/backfill', async (req, res) => {
+    const isAdminHeader = isAuthorizedAdminConfigRequest(req);
+    if (!isAdminHeader) {
+      const { token } = extractTokenFromRequest(req);
+      const session = verifySessionToken(token);
+      if (!session || !isServerSupervisorRole(session.role)) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Forbidden: supervisor session or admin config token required to run backfill'
+        });
+      }
+    }
+
+    try {
+      const repMap: Record<string, string> = {};
+      const outletMap: Record<string, string> = {};
+      const pool = mergeExecutivesWithFallback(cachedPjpPayload?.executives);
+      for (const e of pool) {
+        if (e?.name && e?.repId) repMap[String(e.name).toLowerCase()] = String(e.repId);
+      }
+      if (Array.isArray(cachedPjpPayload?.customerMaster)) {
+        for (const cm of cachedPjpPayload.customerMaster) {
+          if (cm?.custName && cm?.sapCode) outletMap[String(cm.custName).toLowerCase()] = String(cm.sapCode);
+        }
+      }
+
+      const resMig = await callSheetsV2ReadAction(
+        'run_migration_backfill',
+        {
+          dry_run: Boolean(req.body?.dryRun ?? req.body?.dry_run),
+          create_backup: req.body?.createBackup !== false && req.body?.create_backup !== false,
+          rep_map: repMap,
+          outlet_map: outletMap
+        },
+        60000
+      );
+
+      if (!resMig.ok) {
+        return res.status(resMig.status).json({ ok: false, error: resMig.message });
+      }
+      invalidateServerAuditCaches();
+      return res.json(resMig.data);
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Migration backfill failed' });
     }
   });
 
@@ -1399,6 +2900,19 @@ export function createApiApp(): express.Express {
 
         if (remoteRes.ok) {
           let remote = remoteRes.data;
+          if (
+            remote &&
+            (remote.rep_id || remote.rep_name || remote.rep) &&
+            !isVisionJobOwnedBySession(session, remote)
+          ) {
+            return {
+              httpStatus: 403,
+              body: {
+                ok: false,
+                error: 'Forbidden: audit job belongs to another executive'
+              }
+            };
+          }
 
           // Safe Reconciliation: if lease is stale/expired on a processing job, verify n8n execution before ever allowing retry
           if (remote && !remote.allowed && remote.stale_processing && remote.execution_id) {
@@ -1516,6 +3030,15 @@ export function createApiApp(): express.Express {
         const jobsMap = readLocalVisionJobs();
         const existing = jobsMap[auditId];
         if (existing) {
+          if (!isVisionJobOwnedBySession(session, existing)) {
+            return {
+              httpStatus: 403,
+              body: {
+                ok: false,
+                error: 'Forbidden: audit job belongs to another executive'
+              }
+            };
+          }
           const meta = computeLocalVisionJobLifecycle(existing);
           const curStatus = meta.curStatus;
           if (curStatus === 'completed') {
@@ -1801,6 +3324,16 @@ export function createApiApp(): express.Express {
       const safeResult = sanitizeVisionResultForPersistence(body.result);
 
       const outcome = await withAuditLock(auditId, async () => {
+        if (allowLocalVisionJobStore) {
+          const existingLocal = readLocalVisionJobs()[auditId];
+          if (existingLocal && !isVisionJobOwnedBySession(session, existingLocal)) {
+            return {
+              httpStatus: 403,
+              body: { ok: false, error: 'Forbidden: audit job belongs to another executive' }
+            };
+          }
+        }
+
         const nowIso = new Date().toISOString();
         const remoteRes = await callAppsScriptVisionAction({
           action: 'update_vision_job',
@@ -1823,6 +3356,16 @@ export function createApiApp(): express.Express {
 
         if (remoteRes.ok) {
           const remote = remoteRes.data;
+          if (
+            remote &&
+            (remote.rep_id || remote.rep_name || remote.rep) &&
+            !isVisionJobOwnedBySession(session, remote)
+          ) {
+            return {
+              httpStatus: 403,
+              body: { ok: false, error: 'Forbidden: audit job belongs to another executive' }
+            };
+          }
           if (allowLocalVisionJobStore) {
             const jobsMap = readLocalVisionJobs();
             const existing = jobsMap[auditId];
@@ -1866,6 +3409,12 @@ export function createApiApp(): express.Express {
 
         const jobsMap = readLocalVisionJobs();
         const existing = jobsMap[auditId];
+        if (existing && !isVisionJobOwnedBySession(session, existing)) {
+          return {
+            httpStatus: 403,
+            body: { ok: false, error: 'Forbidden: audit job belongs to another executive' }
+          };
+        }
 
         // Never regress a completed job back to submitted/processing/failed
         if (existing?.status === 'completed' && status !== 'completed') {
@@ -1951,6 +3500,7 @@ export function createApiApp(): express.Express {
 
   app.get('/api/audits/jobs/:auditId', requireAuth, async (req, res) => {
     try {
+      const session = req.authSession!;
       const auditId = sanitizeExternalText(req.params.auditId || '', 160);
       if (!auditId) {
         return res.status(400).json({ ok: false, error: 'audit_id is required' });
@@ -1965,6 +3515,12 @@ export function createApiApp(): express.Express {
         const remote = remoteRes.data;
         if (!remote.found) {
           return res.json({ ok: true, found: false, audit_id: auditId });
+        }
+        if (!isVisionJobOwnedBySession(session, remote)) {
+          return res.status(403).json({
+            ok: false,
+            error: 'Forbidden: audit job belongs to another executive'
+          });
         }
         if (allowLocalVisionJobStore) {
           const jobsMap = readLocalVisionJobs();
@@ -2008,6 +3564,12 @@ export function createApiApp(): express.Express {
       const local = readLocalVisionJobs()[auditId];
       if (!local) {
         return res.json({ ok: true, found: false, audit_id: auditId });
+      }
+      if (!isVisionJobOwnedBySession(session, local)) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Forbidden: audit job belongs to another executive'
+        });
       }
       const meta = computeLocalVisionJobLifecycle(local);
 
@@ -2076,9 +3638,11 @@ export function createApiApp(): express.Express {
       const driveUrl = sanitizeHttpsDriveUrl(
         body.drive_url || body.driveUrl || body.annotated_drive_url || body.annotated_image || ''
       );
-      const errorMessage = sanitizeExternalText(
-        body.error_message || body.errorMessage || (typeof body.error === 'string' ? body.error : body.error?.message) || '',
-        500
+      const errorMessage = escapeSheetFormulaCell(
+        sanitizeExternalText(
+          body.error_message || body.errorMessage || (typeof body.error === 'string' ? body.error : body.error?.message) || '',
+          500
+        )
       );
       const rawResultPayload = body.result && typeof body.result === 'object' ? body.result : body;
       const safeResult =
@@ -2089,6 +3653,13 @@ export function createApiApp(): express.Express {
               ...(driveUrl ? { drive_url: driveUrl } : {})
             })
           : null;
+
+      logDiag('info', 'vision_job_callback_received', {
+        audit_id: auditId,
+        execution_id: executionId,
+        callback_id: callbackId,
+        status
+      });
 
       const outcome = await withAuditLock(auditId, async () => {
         const nowIso = new Date().toISOString();
@@ -2108,6 +3679,7 @@ export function createApiApp(): express.Express {
 
         if (remoteRes.ok) {
           const remote = remoteRes.data;
+          invalidateServerAuditCaches();
           if (allowLocalVisionJobStore) {
             const jobsMap = readLocalVisionJobs();
             jobsMap[auditId] = {
@@ -2478,44 +4050,490 @@ export function createApiApp(): express.Express {
   app.post('/api/auth/login', handleAuthenticateExecutive);
   app.post('/api/pjp/verify-pin', handleAuthenticateExecutive);
 
-  // Live Planograms Proxy & Short-TTL Cache (Authenticated + Sanitized)
-  app.get('/api/planograms', requireAuth, async (req, res) => {
-    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
-    const cacheAgeMs = cachedPlanogramsPayload ? Date.now() - cachedPlanogramsPayload.fetchedAt : Infinity;
+  // ───────────────────────────────────────────────────────────────────────────
+  // MW-03: Live Product Master & Outlet Assortment Proxy (PJP Master Data Sheet)
+  // ───────────────────────────────────────────────────────────────────────────
+  let cachedProductMasterPayload: {
+    products: any[];
+    configured: boolean;
+    source: string;
+    fetchedAt: number;
+  } | null = null;
+  let cachedOutletAssortmentPayload: {
+    assortment: any[];
+    configured: boolean;
+    source: string;
+    fetchedAt: number;
+  } | null = null;
 
-    const sanitizePlanogramList = (list: any[]) =>
-      list.map((p) => {
-        if (!p || typeof p !== 'object') return p;
+  const parseCsvTableObjects = (csvText: string): Array<Record<string, string>> => {
+    const cleanText = String(csvText || '').replace(/^\uFEFF/, '').trim();
+    if (!cleanText || cleanText.startsWith('<!DOCTYPE') || cleanText.startsWith('<html')) {
+      return [];
+    }
+    const rawLines = cleanText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (rawLines.length < 1) return [];
+    const headers = parseCsvLineSafe(rawLines[0]).map((h) =>
+      h.replace(/^"|"$/g, '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')
+    );
+    if (headers.filter(Boolean).length === 0) return [];
+    const rows: Array<Record<string, string>> = [];
+    for (let i = 1; i < rawLines.length; i++) {
+      const cols = parseCsvLineSafe(rawLines[i]);
+      const obj: Record<string, string> = {};
+      let hasAny = false;
+      for (let c = 0; c < headers.length; c++) {
+        const key = headers[c];
+        if (!key) continue;
+        const val = (cols[c] ?? '').replace(/^"|"$/g, '').trim();
+        if (val) hasAny = true;
+        obj[key] = val;
+      }
+      if (hasAny) rows.push(obj);
+    }
+    return rows;
+  };
+
+  const fetchPjpNamedSheetCsv = async (
+    sheetName: string,
+    explicitGid?: string
+  ): Promise<{ ok: boolean; configured: boolean; text: string; headerLine: string }> => {
+    const sheetId = (process.env.PJP_MASTER_SHEET_ID || PJP_MASTER_SHEET_ID).trim();
+    const url = explicitGid
+      ? `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${encodeURIComponent(
+          explicitGid
+        )}`
+      : `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(
+          sheetName
+        )}`;
+    try {
+      const resp = await fetch(url, { signal: AbortSignal.timeout(12000) });
+      if (!resp.ok) {
+        return { ok: false, configured: false, text: '', headerLine: '' };
+      }
+      const text = await resp.text();
+      const firstLine = String(text || '')
+        .replace(/^\uFEFF/, '')
+        .split(/\r?\n/)[0] || '';
+      const lowerHeader = firstLine.toLowerCase();
+      // GViz falls back to Sheet1 (Customer_Master) if the requested sheet name does not exist yet
+      const isExpectedProductTab =
+        sheetName === 'Product_Master'
+          ? lowerHeader.includes('sku_code') && lowerHeader.includes('sap_item_code')
+          : lowerHeader.includes('sku_code') && lowerHeader.includes('sap_code');
+      if (!isExpectedProductTab) {
+        return { ok: true, configured: false, text: '', headerLine: firstLine };
+      }
+      return { ok: true, configured: true, text, headerLine: firstLine };
+    } catch {
+      return { ok: false, configured: false, text: '', headerLine: '' };
+    }
+  };
+
+  const parseBoolFlag = (raw: string | undefined, defaultVal = false): boolean => {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s) return defaultVal;
+    return s === 'true' || s === 'yes' || s === '1' || s === 'y';
+  };
+
+  const normalizeProductCategory = (raw: string | undefined): 'Flour' | 'Edible Oil' | 'Pasta' => {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s.includes('oil')) return 'Edible Oil';
+    if (s.includes('pasta')) return 'Pasta';
+    return 'Flour';
+  };
+
+  app.get('/api/products', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+    const categoryFilter = String(req.query.category || '').trim().toLowerCase();
+    const cacheAgeMs = cachedProductMasterPayload
+      ? Date.now() - cachedProductMasterPayload.fetchedAt
+      : Infinity;
+
+    const filterByCat = (list: any[]) =>
+      categoryFilter && categoryFilter !== 'all'
+        ? list.filter((p) => String(p.category || '').toLowerCase() === categoryFilter)
+        : list;
+
+    if (!forceRefresh && cachedProductMasterPayload && cacheAgeMs < 5 * 60 * 1000) {
+      return res.json({
+        ok: true,
+        configured: cachedProductMasterPayload.configured,
+        source: 'server_cache',
+        fetchedAt: cachedProductMasterPayload.fetchedAt,
+        products: filterByCat(cachedProductMasterPayload.products)
+      });
+    }
+
+    const csvRes = await fetchPjpNamedSheetCsv(
+      'Product_Master',
+      (process.env.PJP_GID_PRODUCT_MASTER || '').trim() || undefined
+    );
+
+    if (!csvRes.ok) {
+      if (cachedProductMasterPayload) {
+        return res.json({
+          ok: true,
+          configured: cachedProductMasterPayload.configured,
+          source: 'stale_cache',
+          fetchedAt: cachedProductMasterPayload.fetchedAt,
+          products: filterByCat(cachedProductMasterPayload.products)
+        });
+      }
+      return res.status(502).json({
+        ok: false,
+        configured: false,
+        products: [],
+        error: 'Unable to reach PJP Master Data Google Sheet for Product_Master.'
+      });
+    }
+
+    if (!csvRes.configured) {
+      cachedProductMasterPayload = {
+        products: [],
+        configured: false,
+        source: 'pjp_master_unconfigured',
+        fetchedAt: Date.now()
+      };
+      return res.json({
+        ok: true,
+        configured: false,
+        source: 'pjp_master_unconfigured',
+        fetchedAt: cachedProductMasterPayload.fetchedAt,
+        products: []
+      });
+    }
+
+    const rawRows = parseCsvTableObjects(csvRes.text);
+    const products = rawRows
+      .filter((r) => Boolean(r.sku_code && r.sku_name))
+      .map((r) => {
+        const rawStatus = String(r.status || 'Active').trim().toLowerCase();
+        const status =
+          rawStatus === 'inactive'
+            ? 'Inactive'
+            : rawStatus === 'delisted'
+            ? 'Delisted'
+            : rawStatus === 'seasonal'
+            ? 'Seasonal'
+            : 'Active';
+        const rawGranularity = String(r.detection_granularity || 'brand_level').trim().toLowerCase();
+        const unitWeight = r.unit_weight_g && Number.isFinite(Number(r.unit_weight_g))
+          ? Number(r.unit_weight_g)
+          : null;
         return {
-          ...p,
-          cust_name: sanitizeExternalText(p.cust_name ?? p.custName, 200),
-          notes: p.notes ? sanitizeExternalText(p.notes, 1000) : undefined,
-          created_by: p.created_by || p.createdBy ? sanitizeExternalText(p.created_by || p.createdBy, 120) : undefined,
-          updated_by: p.updated_by || p.updatedBy ? sanitizeExternalText(p.updated_by || p.updatedBy, 120) : undefined,
-          image_original_url: sanitizeExternalUrl(p.image_original_url || p.imageOriginalUrl, false) || undefined,
-          image_annotated_url: sanitizeExternalUrl(p.image_annotated_url || p.imageAnnotatedUrl, false) || undefined
+          skuCode: sanitizeExternalText(r.sku_code, 64),
+          sapItemCode: sanitizeExternalText(r.sap_item_code, 64),
+          barcode: sanitizeExternalText(r.barcode, 64),
+          name: sanitizeExternalText(r.sku_name, 160),
+          brand: sanitizeExternalText(r.brand, 80),
+          brandColor: /^#[0-9a-fA-F]{3,8}$/.test(String(r.brand_color || '').trim())
+            ? String(r.brand_color).trim()
+            : '#0066FF',
+          category: normalizeProductCategory(r.category),
+          subCategory: r.sub_category ? sanitizeExternalText(r.sub_category, 80) : undefined,
+          packSize: sanitizeExternalText(r.pack_size, 64),
+          packagingConfig: sanitizeExternalText(r.packaging_config, 80),
+          unitWeightG: unitWeight,
+          focusSku: parseBoolFlag(r.focus_sku, false),
+          oosTrackingEnabled: parseBoolFlag(r.oos_tracking_enabled, true),
+          detectionGranularity: rawGranularity === 'sku_level' ? 'sku_level' : 'brand_level',
+          status,
+          packshotUrl: sanitizeExternalUrl(r.packshot_url, false) || undefined,
+          description: sanitizeExternalText(r.description, 400),
+          effectiveFrom: r.effective_from ? sanitizeExternalText(r.effective_from, 40) : undefined,
+          updatedAt: r.updated_at ? sanitizeExternalText(r.updated_at, 40) : undefined
         };
       });
 
+    cachedProductMasterPayload = {
+      products,
+      configured: true,
+      source: 'pjp_master_sheet',
+      fetchedAt: Date.now()
+    };
+
+    return res.json({
+      ok: true,
+      configured: true,
+      source: 'pjp_master_sheet',
+      fetchedAt: cachedProductMasterPayload.fetchedAt,
+      products: filterByCat(products)
+    });
+  });
+
+  app.get('/api/products/assortment', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const session = req.authSession!;
+    const isSup = isServerSupervisorRole(session.role);
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+    const sapCodeParam = cleanSapString(String(req.query.sapCode || '')).toLowerCase();
+    const cacheAgeMs = cachedOutletAssortmentPayload
+      ? Date.now() - cachedOutletAssortmentPayload.fetchedAt
+      : Infinity;
+
+    const scopeAssortment = (rows: any[]) => {
+      let filtered = rows;
+      if (sapCodeParam) {
+        filtered = filtered.filter((r) => cleanSapString(r.sapCode).toLowerCase() === sapCodeParam);
+      }
+      if (!isSup && cachedPjpPayload) {
+        const myRep = String(session.repId || '').replace(/^#/, '').trim().toLowerCase();
+        const myName = String(session.name || '').trim().toLowerCase();
+        const allowedSaps = new Set<string>();
+        for (const a of cachedPjpPayload.assignments || []) {
+          const aRep = String(a?.repId || '').replace(/^#/, '').trim().toLowerCase();
+          const aName = String(a?.repName || '').trim().toLowerCase();
+          if ((myRep && aRep === myRep) || (myName && aName === myName)) {
+            const s = cleanSapString(a?.sapCode || '').toLowerCase();
+            if (s) allowedSaps.add(s);
+          }
+        }
+        for (const sRow of cachedPjpPayload.scheduleRows || []) {
+          const sRep = String(sRow?.repId || '').replace(/^#/, '').trim().toLowerCase();
+          const sName = String(sRow?.repName || '').trim().toLowerCase();
+          if ((myRep && sRep === myRep) || (myName && sName === myName)) {
+            const s = cleanSapString(sRow?.sapCode || '').toLowerCase();
+            if (s) allowedSaps.add(s);
+          }
+        }
+        if (allowedSaps.size > 0) {
+          filtered = filtered.filter((r) => allowedSaps.has(cleanSapString(r.sapCode).toLowerCase()));
+        }
+      }
+      return filtered;
+    };
+
+    if (!forceRefresh && cachedOutletAssortmentPayload && cacheAgeMs < 5 * 60 * 1000) {
+      return res.json({
+        ok: true,
+        configured: cachedOutletAssortmentPayload.configured,
+        source: 'server_cache',
+        fetchedAt: cachedOutletAssortmentPayload.fetchedAt,
+        assortment: scopeAssortment(cachedOutletAssortmentPayload.assortment)
+      });
+    }
+
+    const csvRes = await fetchPjpNamedSheetCsv(
+      'Outlet_Assortment',
+      (process.env.PJP_GID_OUTLET_ASSORTMENT || '').trim() || undefined
+    );
+
+    if (!csvRes.ok) {
+      if (cachedOutletAssortmentPayload) {
+        return res.json({
+          ok: true,
+          configured: cachedOutletAssortmentPayload.configured,
+          source: 'stale_cache',
+          fetchedAt: cachedOutletAssortmentPayload.fetchedAt,
+          assortment: scopeAssortment(cachedOutletAssortmentPayload.assortment)
+        });
+      }
+      return res.status(502).json({
+        ok: false,
+        configured: false,
+        assortment: [],
+        error: 'Unable to reach PJP Master Data Google Sheet for Outlet_Assortment.'
+      });
+    }
+
+    if (!csvRes.configured) {
+      cachedOutletAssortmentPayload = {
+        assortment: [],
+        configured: false,
+        source: 'pjp_master_unconfigured',
+        fetchedAt: Date.now()
+      };
+      return res.json({
+        ok: true,
+        configured: false,
+        source: 'pjp_master_unconfigured',
+        fetchedAt: cachedOutletAssortmentPayload.fetchedAt,
+        assortment: []
+      });
+    }
+
+    const rawRows = parseCsvTableObjects(csvRes.text);
+    const assortment = rawRows
+      .filter((r) => Boolean(r.sap_code && r.sku_code))
+      .map((r, idx) => {
+        const rawListing = String(r.listing_status || 'Listed').trim().toLowerCase();
+        const listingStatus =
+          rawListing === 'delisted'
+            ? 'Delisted'
+            : rawListing === 'seasonal'
+            ? 'Seasonal'
+            : rawListing === 'pending'
+            ? 'Pending'
+            : 'Listed';
+        const targetFacings =
+          r.target_facings && Number.isFinite(Number(r.target_facings))
+            ? Number(r.target_facings)
+            : null;
+        const planogramRow =
+          r.planogram_row && Number.isFinite(Number(r.planogram_row))
+            ? Number(r.planogram_row)
+            : null;
+        return {
+          assortmentId: sanitizeExternalText(
+            r.assortment_id || `ASRT-${cleanSapString(r.sap_code)}-${r.sku_code}-${idx + 1}`,
+            80
+          ),
+          sapCode: cleanSapString(r.sap_code),
+          skuCode: sanitizeExternalText(r.sku_code, 64),
+          mandatoryFlag: parseBoolFlag(r.mandatory_flag, false),
+          focusSku: parseBoolFlag(r.focus_sku, false),
+          targetFacings,
+          planogramRow,
+          listingStatus,
+          effectiveFrom: r.effective_from ? sanitizeExternalText(r.effective_from, 40) : undefined,
+          effectiveTo: r.effective_to ? sanitizeExternalText(r.effective_to, 40) : undefined,
+          notes: r.notes ? sanitizeExternalText(r.notes, 300) : undefined,
+          updatedAt: r.updated_at ? sanitizeExternalText(r.updated_at, 40) : undefined
+        };
+      });
+
+    cachedOutletAssortmentPayload = {
+      assortment,
+      configured: true,
+      source: 'pjp_master_sheet',
+      fetchedAt: Date.now()
+    };
+
+    return res.json({
+      ok: true,
+      configured: true,
+      source: 'pjp_master_sheet',
+      fetchedAt: cachedOutletAssortmentPayload.fetchedAt,
+      assortment: scopeAssortment(assortment)
+    });
+  });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // MW-04: Governed Planograms Proxy, Lifecycle Management & Short-TTL Cache
+  // ───────────────────────────────────────────────────────────────────────────
+  const PLANOGRAM_ALLOWED_TRANSITIONS: Record<string, string[]> = {
+    draft: ['Approved'],
+    approved: ['Scheduled', 'Active'],
+    scheduled: ['Active'],
+    active: ['Superseded'],
+    superseded: []
+  };
+
+  const normalizePlanogramLifecycleStatus = (raw: unknown): string => {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'draft') return 'Draft';
+    if (s === 'approved') return 'Approved';
+    if (s === 'scheduled') return 'Scheduled';
+    if (s === 'active') return 'Active';
+    if (s === 'superseded' || s === 'archived' || s === 'inactive') return 'Superseded';
+    return 'Active';
+  };
+
+  const sanitizePlanogramList = (list: any[]) =>
+    list.map((p) => {
+      if (!p || typeof p !== 'object') return p;
+      return {
+        ...p,
+        planogram_id: sanitizeExternalText(p.planogram_id ?? p.id, 100),
+        sap_code: cleanSapString(String(p.sap_code ?? p.sap ?? p.outlet_id ?? '')),
+        cust_name: sanitizeExternalText(p.cust_name ?? p.custName ?? p.outlet_name, 200),
+        category: sanitizeExternalText(p.category, 60),
+        status: normalizePlanogramLifecycleStatus(p.status || 'Active'),
+        notes: p.notes ? sanitizeExternalText(p.notes, 1000) : undefined,
+        created_by: p.created_by || p.createdBy ? sanitizeExternalText(p.created_by || p.createdBy, 120) : undefined,
+        updated_by: p.updated_by || p.updatedBy ? sanitizeExternalText(p.updated_by || p.updatedBy, 120) : undefined,
+        approved_by: p.approved_by || p.approvedBy ? sanitizeExternalText(p.approved_by || p.approvedBy, 120) : undefined,
+        approved_at: p.approved_at || p.approvedAt ? sanitizeExternalText(p.approved_at || p.approvedAt, 60) : undefined,
+        effective_from: p.effective_from || p.effectiveFrom ? sanitizeExternalText(p.effective_from || p.effectiveFrom, 60) : undefined,
+        effective_to: p.effective_to || p.effectiveTo ? sanitizeExternalText(p.effective_to || p.effectiveTo, 60) : undefined,
+        superseded_at: p.superseded_at || p.supersededAt ? sanitizeExternalText(p.superseded_at || p.supersededAt, 60) : undefined,
+        change_request_id: p.change_request_id || p.changeRequestId ? sanitizeExternalText(p.change_request_id || p.changeRequestId, 80) : undefined,
+        image_original_url: sanitizeExternalUrl(p.image_original_url || p.imageOriginalUrl, false) || undefined,
+        image_annotated_url: sanitizeExternalUrl(p.image_annotated_url || p.imageAnnotatedUrl, false) || undefined
+      };
+    });
+
+  const getPlanogramGasEndpoint = () => (process.env.PLANOGRAMS_WEB_APP_URL || PLANOGRAMS_WEB_APP_URL).trim();
+  const getPlanogramApiKey = () => (process.env.PLANOGRAM_API_KEY || '').trim();
+
+  const invalidatePlanogramCache = () => {
+    cachedPlanogramsPayload = null;
+    try {
+      if (fs.existsSync(PLANOGRAMS_CACHE_FILE)) fs.unlinkSync(PLANOGRAMS_CACHE_FILE);
+    } catch {
+      // non-fatal
+    }
+  };
+
+  app.get('/api/planograms', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const session = req.authSession!;
+    const isSup = isServerSupervisorRole(session.role);
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+    const includeHistory =
+      req.query.includeHistory === '1' ||
+      req.query.includeHistory === 'true' ||
+      req.query.include_history === '1';
+    const sapFilter = cleanSapString(String(req.query.sapCode || '')).toLowerCase();
+    const categoryFilter = String(req.query.category || '').trim().toLowerCase();
+    const statusFilter = String(req.query.status || '').trim().toLowerCase();
+
+    const filterPlanogramsForCaller = (list: any[]) => {
+      const sanitized = sanitizePlanogramList(list);
+      return sanitized.filter((p) => {
+        const st = String(p.status || 'Active').toLowerCase();
+        // Executives can read Active planograms and Superseded version history when explicitly requested; Draft/Approved/Scheduled are supervisor-only
+        if (!isSup) {
+          if (includeHistory) {
+            if (st !== 'active' && st !== 'superseded') return false;
+          } else if (st !== 'active') {
+            return false;
+          }
+        } else {
+          if (!includeHistory && !statusFilter && st !== 'active') return false;
+        }
+        if (statusFilter && st !== statusFilter) return false;
+        if (sapFilter && cleanSapString(p.sap_code).toLowerCase() !== sapFilter) return false;
+        if (categoryFilter && String(p.category || '').trim().toLowerCase() !== categoryFilter) {
+          return false;
+        }
+        return true;
+      });
+    };
+
+    const cacheAgeMs = cachedPlanogramsPayload ? Date.now() - cachedPlanogramsPayload.fetchedAt : Infinity;
     if (!forceRefresh && cachedPlanogramsPayload && cacheAgeMs < 5 * 60 * 1000) {
       return res.json({
         ok: true,
         source: 'server_cache',
         fetchedAt: cachedPlanogramsPayload.fetchedAt,
-        planograms: sanitizePlanogramList(cachedPlanogramsPayload.planograms)
+        planograms: filterPlanogramsForCaller(cachedPlanogramsPayload.planograms)
       });
     }
 
     try {
-      const gasRes = await fetch(PLANOGRAMS_WEB_APP_URL, {
+      const gasRes = await fetch(getPlanogramGasEndpoint(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'planograms' }),
+        body: JSON.stringify({
+          action: 'planograms',
+          api_key: getPlanogramApiKey(),
+          include_history: true
+        }),
         signal: AbortSignal.timeout(15000)
       });
 
       if (gasRes.ok) {
         const json = await gasRes.json();
+        if (json && json.ok === false) {
+          return res.status(502).json({
+            ok: false,
+            error: json.error || 'Upstream Planogram Apps Script rejected request.',
+            planograms: []
+          });
+        }
         const rawList = Array.isArray(json?.planograms) ? json.planograms : Array.isArray(json) ? json : [];
         const sanitizedList = sanitizePlanogramList(rawList);
         cachedPlanogramsPayload = {
@@ -2531,7 +4549,7 @@ export function createApiApp(): express.Express {
           ok: true,
           source: 'live_gas',
           fetchedAt: cachedPlanogramsPayload.fetchedAt,
-          planograms: sanitizedList
+          planograms: filterPlanogramsForCaller(sanitizedList)
         });
       }
     } catch (err: any) {
@@ -2542,17 +4560,287 @@ export function createApiApp(): express.Express {
       ok: Boolean(cachedPlanogramsPayload),
       source: cachedPlanogramsPayload ? 'stale_cache' : 'empty_fallback',
       fetchedAt: cachedPlanogramsPayload?.fetchedAt || Date.now(),
-      planograms: sanitizePlanogramList(cachedPlanogramsPayload?.planograms || [])
+      planograms: filterPlanogramsForCaller(cachedPlanogramsPayload?.planograms || [])
     });
+  });
+
+  app.post('/api/planograms', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const session = req.authSession!;
+    if (!isServerSupervisorRole(session.role)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Supervisor role is required to create or version planograms.'
+      });
+    }
+
+    const apiKey = getPlanogramApiKey();
+    if (!apiKey) {
+      return res.status(503).json({
+        ok: false,
+        error: 'PLANOGRAM_API_KEY is not configured on the server. Set PLANOGRAM_API_KEY before writing planograms.'
+      });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const sapCode = cleanSapString(String(body.sap_code || body.sapCode || ''));
+    const custName = sanitizeExternalText(body.cust_name || body.custName, 200);
+    const category = sanitizeExternalText(body.category, 60);
+
+    if (!sapCode || !custName || !category) {
+      return res.status(400).json({
+        ok: false,
+        error: 'sap_code, cust_name, and category are required.'
+      });
+    }
+
+    const bays = Array.isArray(body.bays_json) ? body.bays_json : Array.isArray(body.bays) ? body.bays : [];
+    const brandTotals =
+      body.brand_totals_json && typeof body.brand_totals_json === 'object' && !Array.isArray(body.brand_totals_json)
+        ? body.brand_totals_json
+        : {};
+    const skuRequirements = Array.isArray(body.sku_requirements_json)
+      ? body.sku_requirements_json
+      : Array.isArray(body.skuRequirements)
+      ? body.skuRequirements
+      : [];
+
+    const computedFaces = Object.values(brandTotals).reduce(
+      (sum: number, val: any) => sum + (Number(val) || 0),
+      0
+    );
+    const totalFaces = Number(body.total_faces ?? body.totalFaces) || computedFaces;
+    const rowsFound =
+      Number(body.rows_found ?? body.rowsFound) ||
+      bays.reduce((max: number, b: any) => Math.max(max, Array.isArray(b?.rows) ? b.rows.length : 0), 0);
+
+    const payload = {
+      action: 'create_planogram',
+      api_key: apiKey,
+      actor: `${session.name} (${session.repId || session.username})`,
+      planogram: {
+        sap_code: sapCode,
+        cust_name: custName,
+        category,
+        status: 'Draft',
+        target_sos:
+          body.target_sos !== undefined && body.target_sos !== null && String(body.target_sos).trim() !== ''
+            ? Number(body.target_sos)
+            : null,
+        bays_json: bays,
+        brand_totals_json: brandTotals,
+        sku_requirements_json: skuRequirements,
+        total_faces: totalFaces,
+        rows_found: rowsFound,
+        effective_from: sanitizeExternalText(body.effective_from || body.effectiveFrom, 40),
+        effective_to: sanitizeExternalText(body.effective_to || body.effectiveTo, 40),
+        change_request_id: sanitizeExternalText(body.change_request_id || body.changeRequestId, 80),
+        notes: sanitizeExternalText(body.notes, 1000),
+        image_annotated_url: sanitizeExternalUrl(body.image_annotated_url, false) || '',
+        image_original_url: sanitizeExternalUrl(body.image_original_url, false) || '',
+        created_by: `${session.name} (${session.repId || session.username})`
+      }
+    };
+
+    try {
+      const gasRes = await fetch(getPlanogramGasEndpoint(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000)
+      });
+      const json = await gasRes.json().catch(() => null);
+      if (!gasRes.ok || !json || json.ok !== true || !json.planogram) {
+        return res.status(502).json({
+          ok: false,
+          error:
+            (json && typeof json.error === 'string' && json.error) ||
+            `Planogram Apps Script failed (HTTP ${gasRes.status}). Ensure MW-04 Code.gs is deployed with PLANOGRAM_API_KEY.`
+        });
+      }
+
+      invalidatePlanogramCache();
+      return res.status(201).json({
+        ok: true,
+        planogram: sanitizePlanogramList([json.planogram])[0]
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        ok: false,
+        error: err?.message || 'Unable to reach Planogram Apps Script.'
+      });
+    }
+  });
+
+  app.patch('/api/planograms/:id/status', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const session = req.authSession!;
+    if (!isServerSupervisorRole(session.role)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Supervisor role is required to transition planogram lifecycle status.'
+      });
+    }
+
+    const apiKey = getPlanogramApiKey();
+    if (!apiKey) {
+      return res.status(503).json({
+        ok: false,
+        error: 'PLANOGRAM_API_KEY is not configured on the server.'
+      });
+    }
+
+    const planogramId = sanitizeExternalText(req.params.id, 100);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const nextStatus = normalizePlanogramLifecycleStatus(body.nextStatus || body.next_status || body.status);
+    const currentStatusRaw = String(body.currentStatus || body.current_status || '').trim().toLowerCase();
+    const effectiveFrom = sanitizeExternalText(body.effectiveFrom || body.effective_from, 40);
+    const effectiveTo = sanitizeExternalText(body.effectiveTo || body.effective_to, 40);
+    const notes = body.notes !== undefined ? sanitizeExternalText(body.notes, 1000) : undefined;
+
+    if (!planogramId) {
+      return res.status(400).json({ ok: false, error: 'planogramId is required.' });
+    }
+
+    if (currentStatusRaw) {
+      const allowed = PLANOGRAM_ALLOWED_TRANSITIONS[currentStatusRaw] || [];
+      if (!allowed.includes(nextStatus)) {
+        return res.status(400).json({
+          ok: false,
+          error: `Invalid lifecycle transition from ${currentStatusRaw} to ${nextStatus}.`
+        });
+      }
+    }
+
+    if (nextStatus === 'Scheduled' && !effectiveFrom) {
+      return res.status(400).json({
+        ok: false,
+        error: 'effectiveFrom date is required when scheduling a planogram.'
+      });
+    }
+
+    try {
+      const gasRes = await fetch(getPlanogramGasEndpoint(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'transition_status',
+          api_key: apiKey,
+          planogram_id: planogramId,
+          next_status: nextStatus,
+          actor: `${session.name} (${session.repId || session.username})`,
+          effective_from: effectiveFrom || undefined,
+          effective_to: effectiveTo || undefined,
+          notes
+        }),
+        signal: AbortSignal.timeout(15000)
+      });
+
+      const json = await gasRes.json().catch(() => null);
+      if (!gasRes.ok || !json || json.ok !== true || !json.planogram) {
+        return res.status(502).json({
+          ok: false,
+          error:
+            (json && typeof json.error === 'string' && json.error) ||
+            `Planogram status transition failed (HTTP ${gasRes.status}).`
+        });
+      }
+
+      invalidatePlanogramCache();
+      return res.json({
+        ok: true,
+        planogram: sanitizePlanogramList([json.planogram])[0],
+        supersededIds: Array.isArray(json.supersededIds) ? json.supersededIds : []
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        ok: false,
+        error: err?.message || 'Unable to reach Planogram Apps Script.'
+      });
+    }
   });
 
   // Live 4-Tab MT PJP & GeoIntel Google Sheet Proxy + Optional Sheet 2 Sync
   // Protected by requireAuth + role-based executive/supervisor scoping (never returns PINs or hashes)
   app.get('/api/pjp/live', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const session = req.authSession!;
     const canViewAllTeamData = isServerSupervisorRole(session.role);
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
     const cacheAgeMs = cachedPjpPayload ? Date.now() - cachedPjpPayload.fetchedAt : Infinity;
+
+    const mapV2ToSheet2Reconciliation = (
+      rawVisits: any[],
+      rawAudits: any[],
+      customerMaster: any[],
+      executives: any[]
+    ): { sheet2Visits: any[]; sheet2Audits: any[] } => {
+      const sheet2Visits: any[] = [];
+      const sheet2Audits: any[] = [];
+
+      const outletNameToSap = new Map<string, string>();
+      for (const cm of customerMaster) {
+        if (cm?.custName && cm?.sapCode) {
+          outletNameToSap.set(String(cm.custName).trim().toLowerCase(), String(cm.sapCode));
+        }
+      }
+      const repNameToId = new Map<string, string>();
+      for (const ex of executives) {
+        if (ex?.name && ex?.repId) {
+          repNameToId.set(String(ex.name).trim().toLowerCase(), String(ex.repId).replace(/^#/, ''));
+        }
+      }
+
+      for (const v of rawVisits) {
+        const sapCode =
+          cleanSapString(v.sap_code || '') ||
+          outletNameToSap.get(String(v.outlet || '').trim().toLowerCase()) ||
+          '';
+        if (!sapCode) continue;
+        const resolvedRepId =
+          cleanSapString(v.rep_id || '').replace(/^#/, '') ||
+          repNameToId.get(String(v.rep || '').trim().toLowerCase()) ||
+          '';
+        sheet2Visits.push({
+          visitId: sanitizeExternalText(v.visit_id || '', 120),
+          date: sanitizeExternalText(v.date || '', 20),
+          sapCode,
+          repId: resolvedRepId,
+          rep: sanitizeExternalText(v.rep || '', 120),
+          visitStatus:
+            sanitizeExternalText(v.visit_status || '', 30).toLowerCase() ||
+            (String(v.categories_completed || '').trim() ? 'completed' : 'partial')
+        });
+      }
+
+      for (const a of rawAudits) {
+        const sapCode =
+          cleanSapString(a.outlet_code || a.sap_code || '') ||
+          outletNameToSap.get(String(a.outlet_name || '').trim().toLowerCase()) ||
+          '';
+        if (!sapCode) continue;
+        sheet2Audits.push({
+          auditId: sanitizeExternalText(a.audit_id || a.row_key || '', 160),
+          visitId: sanitizeExternalText(a.visit_id || '', 120),
+          date: sanitizeExternalText(a.date || '', 20),
+          sapCode,
+          repId: cleanSapString(a.rep_id || '').replace(/^#/, ''),
+          category: sanitizeExternalText(a.category || '', 60),
+          shareOfShelfPct: Number(a.sos_actual_pct ?? a.share_of_shelf) || 0,
+          planogramCompliancePct:
+            a.overall_score !== '' && a.overall_score !== null && Number.isFinite(Number(a.overall_score))
+              ? Number(a.overall_score)
+              : null,
+          oosSkuCount:
+            a.oos_sku_count !== '' && a.oos_sku_count !== null && Number.isFinite(Number(a.oos_sku_count))
+              ? Number(a.oos_sku_count)
+              : 0,
+          needsReview: String(a.needs_review || '').toLowerCase() === 'yes',
+          issuesSummary: sanitizeExternalText(a.discrepancy_log || '', 300)
+        });
+      }
+      return { sheet2Visits, sheet2Audits };
+    };
 
     const buildScopedPjpPayload = (payload: {
       customerMaster?: any[];
@@ -2624,6 +4912,42 @@ export function createApiApp(): express.Express {
       cachedPjpPayload.customerMaster.length > 0 &&
       cacheAgeMs < 5 * 60 * 1000
     ) {
+      if (useSheetsV2 && sheetsV2Url && sheetsV2ApiKey) {
+        const latestDigest = await fetchLatestSyncDigest(false);
+        const needsS2Refresh =
+          !cachedPjpPayload.sheet2DigestVersion ||
+          (latestDigest?.version && latestDigest.version !== cachedPjpPayload.sheet2DigestVersion);
+        if (needsS2Refresh) {
+          const v2Refreshed = await querySheetsV2WithDigestCache(
+            `pjp_s2|${getQatarDateDaysAgoIso(DEFAULT_AUDIT_HISTORY_DAYS)}|${getQatarTodayIso()}`,
+            'query_audit_history',
+            {
+              since_date: getQatarDateDaysAgoIso(DEFAULT_AUDIT_HISTORY_DAYS),
+              until_date: getQatarTodayIso(),
+              limit: 250,
+              cursor: 0,
+              include_intel: false
+            },
+            false
+          );
+          if (v2Refreshed.ok) {
+            const mapped = mapV2ToSheet2Reconciliation(
+              Array.isArray(v2Refreshed.data?.visits) ? v2Refreshed.data.visits : [],
+              Array.isArray(v2Refreshed.data?.category_audits) ? v2Refreshed.data.category_audits : [],
+              cachedPjpPayload.customerMaster,
+              cachedPjpPayload.executives || []
+            );
+            cachedPjpPayload = {
+              ...cachedPjpPayload,
+              sheet2Visits: mapped.sheet2Visits,
+              sheet2Audits: mapped.sheet2Audits,
+              sheet2DigestVersion: String(
+                v2Refreshed.data?.sync_digest?.version || latestDigest?.version || Date.now()
+              )
+            };
+          }
+        }
+      }
       return res.json({
         ok: true,
         source: 'server_cache',
@@ -2682,15 +5006,24 @@ export function createApiApp(): express.Express {
 
     try {
       const s1Base = `https://docs.google.com/spreadsheets/d/${PJP_MASTER_SHEET_ID}/export?format=csv&gid=`;
-      const s2Base = `https://docs.google.com/spreadsheets/d/${AUDIT_RESULTS_SHEET_ID}/gviz/tq?tqx=out:csv&sheet=`;
 
-      const [cmCsv, assignCsv, schedCsv, execCsv, s2VisitsCsv, s2AuditsCsv] = await Promise.all([
+      const [cmCsv, assignCsv, schedCsv, execCsv, v2HistoryRes] = await Promise.all([
         fetchSheetCsv(`${s1Base}${PJP_TAB_GIDS.customerMaster}`),
         fetchSheetCsv(`${s1Base}${PJP_TAB_GIDS.executiveAssignments}`),
         fetchSheetCsv(`${s1Base}${PJP_TAB_GIDS.pjpSchedule}`),
         fetchSheetCsv(`${s1Base}${PJP_TAB_GIDS.executives}`),
-        fetchSheetCsv(`${s2Base}visits`),
-        fetchSheetCsv(`${s2Base}category_audits`)
+        querySheetsV2WithDigestCache(
+          `pjp_s2|${getQatarDateDaysAgoIso(DEFAULT_AUDIT_HISTORY_DAYS)}|${getQatarTodayIso()}`,
+          'query_audit_history',
+          {
+            since_date: getQatarDateDaysAgoIso(DEFAULT_AUDIT_HISTORY_DAYS),
+            until_date: getQatarTodayIso(),
+            limit: 250,
+            cursor: 0,
+            include_intel: false
+          },
+          forceRefresh
+        )
       ]);
 
       // 1. Parse Customer_Master
@@ -2902,53 +5235,20 @@ export function createApiApp(): express.Express {
         });
       }
 
-      // 6. Optional non-blocking parse of Sheet 2 if readable (CSV public or future V2 GET)
-      const sheet2Visits: any[] = [];
-      const s2vTable = parseCsvTable(s2VisitsCsv);
-      if (s2vTable.rows.length > 0) {
-        const f = colFinder(s2vTable.headers);
-        const dIdx = f(['date'], 1);
-        const sIdx = f(['sap_code', 'sap'], 6);
-        const stIdx = f(['visit_status', 'status'], 8);
-        const repIdx = f(['rep_id', 'rep'], 4);
-        for (const cols of s2vTable.rows) {
-          const sapCode = cleanSapString(cols[sIdx] || '');
-          if (!sapCode) continue;
-          sheet2Visits.push({
-            date: (cols[dIdx] || '').trim(),
-            sapCode,
-            repId: cleanSapString(cols[repIdx] || '').replace(/^#/, ''),
-            visitStatus: (cols[stIdx] || 'completed').trim().toLowerCase()
-          });
-        }
-      }
-
-      const sheet2Audits: any[] = [];
-      const s2aTable = parseCsvTable(s2AuditsCsv);
-      if (s2aTable.rows.length > 0) {
-        const f = colFinder(s2aTable.headers);
-        const dIdx = f(['date'], 2);
-        const sIdx = f(['sap_code', 'sap'], 4);
-        const catIdx = f(['category'], 5);
-        const sosIdx = f(['share_of_shelf_pct', 'sos'], 8);
-        const pgIdx = f(['planogram_compliance_pct', 'planogram'], 9);
-        const oosIdx = f(['oos_sku_count', 'oos'], 10);
-        const revIdx = f(['needs_review'], 14);
-        const issIdx = f(['issues_summary', 'issues'], 15);
-        for (const cols of s2aTable.rows) {
-          const sapCode = cleanSapString(cols[sIdx] || '');
-          if (!sapCode) continue;
-          sheet2Audits.push({
-            date: (cols[dIdx] || '').trim(),
-            sapCode,
-            category: (cols[catIdx] || '').trim(),
-            shareOfShelfPct: Number(cols[sosIdx]) || 0,
-            planogramCompliancePct: Number(cols[pgIdx]),
-            oosSkuCount: Number(cols[oosIdx]) || 0,
-            needsReview: String(cols[revIdx] || '').toLowerCase() === 'true',
-            issuesSummary: (cols[issIdx] || '').trim()
-          });
-        }
+      // 6. Populate Sheet 2 reconciliation arrays strictly from authoritative Google Sheets V2
+      let sheet2Visits: any[] = [];
+      let sheet2Audits: any[] = [];
+      let sheet2DigestVersion = '';
+      if (v2HistoryRes && v2HistoryRes.ok) {
+        const mapped = mapV2ToSheet2Reconciliation(
+          Array.isArray(v2HistoryRes.data?.visits) ? v2HistoryRes.data.visits : [],
+          Array.isArray(v2HistoryRes.data?.category_audits) ? v2HistoryRes.data.category_audits : [],
+          customerMaster,
+          executives
+        );
+        sheet2Visits = mapped.sheet2Visits;
+        sheet2Audits = mapped.sheet2Audits;
+        sheet2DigestVersion = String(v2HistoryRes.data?.sync_digest?.version || latestDigestCache?.version || '');
       }
 
       if (customerMaster.length > 0 || scheduleRows.length > 0 || executives.length > 0) {
@@ -2961,6 +5261,7 @@ export function createApiApp(): express.Express {
           masterOutlets,
           sheet2Visits,
           sheet2Audits,
+          sheet2DigestVersion,
           fetchedAt: Date.now()
         };
         try {
@@ -2992,9 +5293,8 @@ export function createApiApp(): express.Express {
   app.get('/api/pjp/info', requireAuth, (_req, res) => {
     return res.json({
       success: true,
-      pjpSpreadsheetId: '19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94',
-      pjpSpreadsheetUrl:
-        'https://docs.google.com/spreadsheets/d/19kxrCdBsXZ07-66o971p1dC5hAbXnucpHr-jQZZYC94/edit?usp=sharing',
+      pjpSpreadsheetId: PJP_MASTER_SHEET_ID,
+      pjpSpreadsheetUrl: `https://docs.google.com/spreadsheets/d/${PJP_MASTER_SHEET_ID}/edit?usp=sharing`,
       columns: [
         'Date',
         'Day',
@@ -3530,184 +5830,447 @@ export function createApiApp(): express.Express {
   });
 
   // =========================================================================
-  // FIELD REQUESTS API (Authenticated + Server-Derived Roles & Scoping)
+  // MW-01: FIELD REQUESTS MANAGEMENT (Authoritative Google Sheets V2 + Drive)
   // =========================================================================
 
-  const readPersistedRequests = (): any[] => {
-    try {
-      if (fs.existsSync(FIELD_REQUESTS_FILE)) {
-        const parsed = JSON.parse(fs.readFileSync(FIELD_REQUESTS_FILE, 'utf-8'));
-        return Array.isArray(parsed) ? parsed : [];
-      }
-    } catch {
-      // Ignore corrupt cache
+  const APPROVED_REQUEST_TYPES = new Set([
+    'Manager Visit',
+    'Planogram Change',
+    'PJP Modification',
+    'POSM Requirement',
+    'Outlet Information Correction',
+    'Technical Support',
+    'Other'
+  ]);
+
+  const APPROVED_REQUEST_PRIORITIES = new Set(['Normal', 'High', 'Urgent']);
+
+  const APPROVED_REQUEST_TARGET_STATUSES = new Set([
+    'Approved',
+    'Rejected',
+    'Completed',
+    'Cancelled'
+  ]);
+
+  const REQUEST_ATTACHMENT_ALLOWED_MIMES = new Set([
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/gif'
+  ]);
+
+  const MAX_REQUEST_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MB decoded
+
+  const validateRequestAttachmentImage = (
+    rawDataUrl: unknown
+  ):
+    | { ok: true; mimeType: string; base64Data: string; byteLength: number }
+    | { ok: false; status: number; error: string } => {
+    if (typeof rawDataUrl !== 'string' || !rawDataUrl.trim()) {
+      return { ok: false, status: 400, error: 'Invalid attachment payload' };
     }
-    return [];
-  };
-
-  const writePersistedRequests = (list: any[]): void => {
-    try {
-      fs.writeFileSync(FIELD_REQUESTS_FILE, JSON.stringify(list.slice(0, 500), null, 2));
-    } catch {
-      // Non-fatal on ephemeral serverless runtime
-    }
-  };
-
-  const syncRequestToGoogleSheets = async (
-    action: 'sync_request' | 'update_request_status',
-    requestRecord: any
-  ): Promise<boolean> => {
-    const targetUrl =
-      (useSheetsV2 && sheetsV2Url ? sheetsV2Url : '') ||
-      runtimeAppsScriptUrl ||
-      process.env.APPS_SCRIPT_URL ||
-      '';
-
-    if (!targetUrl) {
-      return true; // Local server cache acts as authoritative store until Apps Script URL is set
+    const trimmed = rawDataUrl.trim();
+    const match = trimmed.match(/^data:([^;]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!match) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Attachment must be a valid base64-encoded image data URL (JPEG, PNG, WebP, or GIF).'
+      };
     }
 
-    const rowPayload = {
-      id: requestRecord.id,
-      reference_code: requestRecord.referenceCode,
-      type: requestRecord.type,
-      outlet_id: requestRecord.outletId || '',
-      outlet_sap_code: requestRecord.outletSapCode || '',
-      outlet_name: requestRecord.outletName,
-      priority: requestRecord.priority,
-      description: requestRecord.description,
-      planogram_id: requestRecord.planogramRef?.planogramId || '',
-      planogram_version: requestRecord.planogramRef?.version ?? '',
-      planogram_category: requestRecord.planogramRef?.category || '',
-      status: requestRecord.status,
-      created_by_name: requestRecord.createdByName,
-      created_by_rep_id: requestRecord.createdByRepId,
-      created_by_role: requestRecord.createdByRole,
-      created_at: requestRecord.createdAt,
-      updated_at: requestRecord.updatedAt,
-      manager_remarks: requestRecord.managerRemarks || '',
-      reviewed_by: requestRecord.reviewedBy || '',
-      reviewed_at: requestRecord.reviewedAt || ''
+    const declaredMime = match[1].trim().toLowerCase();
+    if (!REQUEST_ATTACHMENT_ALLOWED_MIMES.has(declaredMime)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Unsupported attachment image type. Allowed formats: JPEG, PNG, WebP, GIF.'
+      };
+    }
+
+    const cleanedBase64 = match[2].replace(/\s+/g, '');
+    if (!cleanedBase64 || cleanedBase64.length > 7_000_000) {
+      return {
+        ok: false,
+        status: 413,
+        error: 'Attachment exceeds the 5 MB maximum file size limit.'
+      };
+    }
+
+    const buf = Buffer.from(cleanedBase64, 'base64');
+    if (buf.length === 0) {
+      return { ok: false, status: 400, error: 'Attachment image data is empty.' };
+    }
+    if (buf.length > MAX_REQUEST_ATTACHMENT_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        error: 'Decoded attachment exceeds the 5 MB maximum file size limit.'
+      };
+    }
+
+    // Verify binary magic bytes match an allowed image format
+    const isJpeg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isPng =
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a;
+    const isGif =
+      buf.length >= 6 &&
+      buf[0] === 0x47 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x38 &&
+      (buf[4] === 0x37 || buf[4] === 0x39) &&
+      buf[5] === 0x61;
+    const isWebp =
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP';
+
+    if (!isJpeg && !isPng && !isGif && !isWebp) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Attachment file signature does not match a valid JPEG, PNG, WebP, or GIF image.'
+      };
+    }
+
+    const canonicalMime = isPng
+      ? 'image/png'
+      : isWebp
+      ? 'image/webp'
+      : isGif
+      ? 'image/gif'
+      : 'image/jpeg';
+
+    return {
+      ok: true,
+      mimeType: canonicalMime,
+      base64Data: cleanedBase64,
+      byteLength: buf.length
     };
+  };
+
+  const callSheetsV2RequestsAction = async (
+    action: string,
+    payload: Record<string, any> = {},
+    timeoutMs = 25000
+  ): Promise<
+    | { ok: true; data: any }
+    | {
+        ok: false;
+        status: number;
+        retryable: boolean;
+        conflict?: boolean;
+        data?: any;
+        error: string;
+      }
+  > => {
+    const allowedScriptHosts = [
+      'script.google.com',
+      'script.googleusercontent.com',
+      extractHostnameSafe(sheetsV2Url),
+      extractHostnameSafe(runtimeAppsScriptUrl)
+    ].filter(Boolean);
+
+    if (!useSheetsV2 || !sheetsV2Url || !sheetsV2ApiKey) {
+      return {
+        ok: false,
+        status: 503,
+        retryable: true,
+        error:
+          'Google Sheets V2 backend (USE_SHEETS_V2, SHEETS_V2_URL, SHEETS_V2_API_KEY) is not configured.'
+      };
+    }
+
+    if (!isAllowedProxyTarget(sheetsV2Url, allowedScriptHosts)) {
+      return {
+        ok: false,
+        status: 403,
+        retryable: false,
+        error: 'Disallowed Google Sheets V2 target host.'
+      };
+    }
 
     try {
-      const payload = useSheetsV2
-        ? {
-            api_key: sheetsV2ApiKey,
-            action,
-            request: rowPayload,
-            tables: {
-              field_requests: [rowPayload]
-            }
-          }
-        : {
-            action,
-            request: rowPayload,
-            tables: {
-              field_requests: [rowPayload]
-            }
-          };
-
-      const res = await fetch(targetUrl, {
+      const response = await fetch(sheetsV2Url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000)
+        body: JSON.stringify({
+          api_key: sheetsV2ApiKey,
+          action,
+          ...payload
+        }),
+        signal: AbortSignal.timeout(timeoutMs)
       });
-      return res.ok;
+
+      if (!response.ok) {
+        return {
+          ok: false,
+          status: response.status >= 500 ? 502 : response.status,
+          retryable: response.status >= 500 || response.status === 429,
+          error: `Google Sheets V2 returned HTTP ${response.status}`
+        };
+      }
+
+      const json: any = await response.json().catch(() => null);
+      if (!json || typeof json !== 'object') {
+        return {
+          ok: false,
+          status: 502,
+          retryable: true,
+          error: 'Google Sheets V2 returned an invalid non-JSON response.'
+        };
+      }
+
+      // Strictly require json.ok === true (Apps Script returns HTTP 200 even on errors)
+      if (json.ok !== true) {
+        const rawCode = Number(json.status_code);
+        const mappedStatus = [400, 401, 403, 404, 409, 413, 422, 503].includes(rawCode)
+          ? rawCode
+          : 502;
+        return {
+          ok: false,
+          status: mappedStatus,
+          retryable: mappedStatus >= 500,
+          conflict: Boolean(json.conflict || mappedStatus === 409),
+          data: json,
+          error: String(json.error || `Google Sheets V2 rejected action '${action}'.`)
+        };
+      }
+
+      return { ok: true, data: json };
     } catch (err: any) {
-      console.warn(`[Requests Sheets Sync] ${action} warning:`, err?.message);
-      return false;
+      return {
+        ok: false,
+        status: 504,
+        retryable: true,
+        error: err?.message || 'Google Sheets V2 endpoint unreachable'
+      };
     }
+  };
+
+  const normalizeSheetRequestRecord = (r: any) => {
+    const id = sanitizeExternalText(r?.request_id || r?.id || '', 100);
+    const driveId =
+      sanitizeExternalText(r?.attachment_drive_id || '', 120) ||
+      extractDriveFileIdFromCandidate('', String(r?.attachment_drive_url || ''));
+
+    const planogramId = sanitizeExternalText(r?.planogram_id || '', 100);
+    const planogramCategory = sanitizeExternalText(r?.category || '', 60);
+    const rawVer = r?.planogram_version;
+    const planogramVersion =
+      rawVer !== '' && rawVer !== null && rawVer !== undefined && Number.isFinite(Number(rawVer))
+        ? Number(rawVer)
+        : undefined;
+
+    let diagnostics: Record<string, any> | undefined;
+    if (typeof r?.diagnostics_json === 'string' && r.diagnostics_json.trim()) {
+      try {
+        const parsed = JSON.parse(r.diagnostics_json);
+        if (parsed && typeof parsed === 'object') diagnostics = parsed;
+      } catch {
+        // Ignore malformed diagnostics JSON
+      }
+    }
+
+    const rawHistory = Array.isArray(r?.status_history) ? r.status_history : [];
+    const statusHistory = rawHistory.map((h: any) => ({
+      historyId: sanitizeExternalText(h?.history_id || '', 120) || undefined,
+      transitionId: sanitizeExternalText(h?.transition_id || '', 120) || undefined,
+      fromStatus: sanitizeExternalText(h?.from_status || '', 40) || undefined,
+      status: sanitizeExternalText(h?.to_status || h?.status || 'Pending', 40),
+      actor: sanitizeExternalText(h?.actor_name || h?.actor || '', 120),
+      actorRepId: sanitizeExternalText(h?.actor_rep_id || '', 40) || undefined,
+      actorRole: sanitizeExternalText(h?.actor_role || '', 100),
+      timestamp: String(h?.timestamp || ''),
+      note: sanitizeExternalText(h?.note || '', 1000) || undefined
+    }));
+
+    return {
+      id,
+      clientRequestId: sanitizeExternalText(r?.client_request_id || '', 120) || undefined,
+      referenceCode: sanitizeExternalText(r?.reference_code || id, 60),
+      type: sanitizeExternalText(r?.type || 'Other', 80),
+      outletId: sanitizeExternalText(r?.outlet_id || '', 80) || undefined,
+      outletSapCode: sanitizeExternalText(r?.outlet_sap_code || '', 60) || undefined,
+      outletName: sanitizeExternalText(r?.outlet_name || 'Application / General', 200),
+      category: planogramCategory || undefined,
+      priority: sanitizeExternalText(r?.priority || 'Normal', 30),
+      description: sanitizeExternalText(r?.description || '', 4000),
+      attachmentDriveId: driveId || undefined,
+      attachmentProxyUrl: driveId ? `/api/drive/image?id=${encodeURIComponent(driveId)}` : undefined,
+      planogramRef:
+        planogramId || planogramVersion !== undefined
+          ? {
+              ...(planogramId ? { planogramId } : {}),
+              ...(planogramVersion !== undefined ? { version: planogramVersion } : {}),
+              ...(planogramCategory ? { category: planogramCategory } : {})
+            }
+          : undefined,
+      diagnostics,
+      status: sanitizeExternalText(r?.status || 'Pending', 40),
+      createdByName: sanitizeExternalText(r?.created_by_name || '', 120),
+      createdByRepId: sanitizeExternalText(r?.created_by_rep_id || '', 40),
+      createdByRole: sanitizeExternalText(r?.created_by_role || 'Modern Trade Executive', 100),
+      createdAt: String(r?.created_at || ''),
+      updatedAt: String(r?.updated_at || r?.created_at || ''),
+      managerRemarks: sanitizeExternalText(r?.manager_remarks || '', 1000) || undefined,
+      reviewedBy: sanitizeExternalText(r?.reviewed_by_name || '', 120) || undefined,
+      reviewedByRepId: sanitizeExternalText(r?.reviewed_by_rep_id || '', 40) || undefined,
+      reviewedAt: String(r?.reviewed_at || '') || undefined,
+      resolvedAt: String(r?.resolved_at || '') || undefined,
+      statusHistory,
+      syncState: 'synced' as const
+    };
   };
 
   app.get('/api/requests', requireAuth, async (req, res) => {
     try {
       const session = req.authSession!;
-      const canViewAll = isServerSupervisorRole(session.role);
-      const localList = readPersistedRequests();
-      const targetUrl =
-        (useSheetsV2 && sheetsV2Url ? sheetsV2Url : '') ||
-        runtimeAppsScriptUrl ||
-        process.env.APPS_SCRIPT_URL ||
-        '';
+      const scope = resolveScopedExecutiveFilter(session, req.query.repId);
+      const statusFilter = sanitizeExternalText(req.query.status || '', 40);
+      const typeFilter = sanitizeExternalText(req.query.type || '', 80);
+      const sapFilter = sanitizeExternalText(req.query.sapCode || '', 60);
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
 
-      let merged = localList;
+      const payload: Record<string, any> = {
+        ...(scope.rep_id ? { rep_id: scope.rep_id } : {}),
+        ...(scope.rep_name ? { rep_name: scope.rep_name } : {}),
+        ...(statusFilter && statusFilter !== 'All' ? { status: statusFilter } : {}),
+        ...(typeFilter && typeFilter !== 'All' ? { type: typeFilter } : {}),
+        ...(sapFilter ? { sap_code: sapFilter } : {})
+      };
 
-      if (targetUrl) {
-        try {
-          const gasRes = await fetch(targetUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(
-              useSheetsV2
-                ? { api_key: sheetsV2ApiKey, action: 'get_requests' }
-                : { action: 'get_requests' }
-            ),
-            signal: AbortSignal.timeout(8000)
-          });
+      const cacheKey = `requests:${scope.scopeRole}:${scope.rep_id || 'all'}:${statusFilter}:${typeFilter}:${sapFilter}`;
+      let gasData: any;
+      let fromCache = false;
 
-          if (gasRes.ok) {
-            const json: any = await gasRes.json().catch(() => null);
-            const remoteList: any[] = Array.isArray(json?.requests) ? json.requests : [];
-            if (remoteList.length > 0) {
-              const byId = new Map<string, any>();
-              localList.forEach((item) => {
-                if (item?.id) byId.set(item.id, item);
-              });
-              remoteList.forEach((r) => {
-                const id = sanitizeExternalText(r.id || r.reference_code || '', 100);
-                if (!id) return;
-                const normalized = {
-                  id,
-                  referenceCode: sanitizeExternalText(r.referenceCode || r.reference_code || id, 60),
-                  type: sanitizeExternalText(r.type || 'Other', 80),
-                  outletId: r.outletId || r.outlet_id ? sanitizeExternalText(r.outletId || r.outlet_id, 80) : undefined,
-                  outletSapCode: r.outletSapCode || r.outlet_sap_code ? sanitizeExternalText(r.outletSapCode || r.outlet_sap_code, 60) : undefined,
-                  outletName: sanitizeExternalText(r.outletName || r.outlet_name || 'General', 200),
-                  priority: sanitizeExternalText(r.priority || 'Normal', 30),
-                  description: sanitizeExternalText(r.description || '', 2000),
-                  status: sanitizeExternalText(r.status || 'Pending', 40),
-                  createdByName: sanitizeExternalText(r.createdByName || r.created_by_name || '', 120),
-                  createdByRepId: sanitizeExternalText(r.createdByRepId || r.created_by_rep_id || '', 40),
-                  createdByRole: sanitizeExternalText(r.createdByRole || r.created_by_role || 'Modern Trade Executive', 100),
-                  createdAt: String(r.createdAt || r.created_at || new Date().toISOString()),
-                  updatedAt: String(r.updatedAt || r.updated_at || new Date().toISOString()),
-                  managerRemarks: r.managerRemarks || r.manager_remarks ? sanitizeExternalText(r.managerRemarks || r.manager_remarks, 1000) : undefined,
-                  reviewedBy: r.reviewedBy || r.reviewed_by ? sanitizeExternalText(r.reviewedBy || r.reviewed_by, 120) : undefined,
-                  reviewedAt: r.reviewedAt || r.reviewed_at || undefined,
-                  statusHistory: Array.isArray(r.statusHistory) ? r.statusHistory : []
-                };
-                const existing = byId.get(id);
-                if (!existing || Date.parse(normalized.updatedAt) >= Date.parse(existing.updatedAt || '')) {
-                  byId.set(id, normalized);
-                }
-              });
-              merged = Array.from(byId.values());
-              writePersistedRequests(merged);
-            }
+      if (!forceRefresh) {
+        const cached = v2ReadCache.get(cacheKey);
+        if (cached && Date.now() - cached.fetchedAt < 30_000) {
+          const digest = await fetchLatestSyncDigest(false);
+          if (digest && digest.version === cached.digestVersion) {
+            gasData = cached.data;
+            fromCache = true;
           }
-        } catch {
-          // Non-fatal fallback to local persisted store
         }
       }
 
-      const visible = canViewAll
-        ? merged
-        : merged.filter((r) => matchesSessionIdentity(session, r?.createdByName, r?.createdByRepId));
+      if (!gasData) {
+        const liveRes = await callSheetsV2RequestsAction('get_requests', payload, 20000);
+        if (!liveRes.ok) {
+          return res.status(liveRes.status).json({
+            ok: false,
+            success: false,
+            sheetsSynced: false,
+            retryable: liveRes.retryable,
+            error: liveRes.error
+          });
+        }
+        gasData = liveRes.data;
+        const version = String(gasData?.sync_digest?.version || latestDigestCache?.version || Date.now());
+        if (gasData?.sync_digest?.version) {
+          latestDigestCache = {
+            version: String(gasData.sync_digest.version),
+            latest_synced_at: String(gasData.sync_digest.latest_synced_at || ''),
+            visits_count: Number(gasData.sync_digest.visits_count) || 0,
+            audits_count: Number(gasData.sync_digest.audits_count) || 0,
+            fetchedAt: Date.now()
+          };
+        }
+        v2ReadCache.set(cacheKey, { digestVersion: version, fetchedAt: Date.now(), data: gasData });
+      }
 
-      const sorted = [...visible].sort(
-        (a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0)
-      );
+      const rawList = Array.isArray(gasData?.requests) ? gasData.requests : [];
+      const normalized = rawList
+        .map(normalizeSheetRequestRecord)
+        .filter((r: any) => Boolean(r.id))
+        .filter((r: any) =>
+          scope.scopeRole === 'supervisor'
+            ? true
+            : matchesSessionIdentity(session, r.createdByName, r.createdByRepId)
+        );
 
       return res.json({
+        ok: true,
         success: true,
-        requests: sorted
+        source: 'sheets_v2',
+        fromCache,
+        total: normalized.length,
+        requests: normalized,
+        syncDigest: gasData?.sync_digest || null
       });
     } catch (err: any) {
       return res.status(500).json({
+        ok: false,
         success: false,
+        sheetsSynced: false,
         error: err?.message || 'Failed to load field requests'
+      });
+    }
+  });
+
+  app.get('/api/requests/:id', requireAuth, async (req, res) => {
+    try {
+      const session = req.authSession!;
+      const id = sanitizeExternalText(req.params.id || '', 100);
+      if (!id) {
+        return res.status(400).json({ ok: false, success: false, error: 'Request ID is required' });
+      }
+
+      const isSup = isServerSupervisorRole(session.role);
+      const liveRes = await callSheetsV2RequestsAction(
+        'get_request_by_id',
+        {
+          request_id: id,
+          ...(!isSup ? { rep_id: session.repId, rep_name: session.name } : {})
+        },
+        15000
+      );
+
+      if (!liveRes.ok) {
+        return res.status(liveRes.status).json({
+          ok: false,
+          success: false,
+          retryable: liveRes.retryable,
+          error: liveRes.error
+        });
+      }
+
+      if (!liveRes.data?.found || !liveRes.data?.request) {
+        return res.status(404).json({ ok: false, success: false, error: 'Request not found' });
+      }
+
+      const normalized = normalizeSheetRequestRecord(liveRes.data.request);
+      if (!isSup && !matchesSessionIdentity(session, normalized.createdByName, normalized.createdByRepId)) {
+        return res.status(403).json({
+          ok: false,
+          success: false,
+          error: 'Forbidden: request is outside your executive scope'
+        });
+      }
+
+      return res.json({
+        ok: true,
+        success: true,
+        source: 'sheets_v2',
+        request: normalized,
+        syncDigest: liveRes.data?.sync_digest || null
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        success: false,
+        error: err?.message || 'Failed to fetch field request'
       });
     }
   });
@@ -3716,139 +6279,654 @@ export function createApiApp(): express.Express {
     try {
       const session = req.authSession!;
       const body = req.body || {};
-      const type = sanitizeExternalText(body.type || '', 80);
-      const outletName = sanitizeExternalText(body.outletName || '', 200);
-      const priority = sanitizeExternalText(body.priority || 'Normal', 30) || 'Normal';
-      const description = sanitizeExternalText(body.description || '', 2000);
-      // Identity always derived from verified server session (never trust client-supplied createdBy*)
-      const createdByName = session.name;
-      const createdByRepId = session.repId;
-      const createdByRole = session.role;
 
-      if (!type || !outletName || !description) {
+      const type = sanitizeExternalText(body.type || '', 80);
+      const priority = sanitizeExternalText(body.priority || 'Normal', 30) || 'Normal';
+      const description = sanitizeExternalText(body.description || '', 4000);
+      const outletId = sanitizeExternalText(body.outletId || '', 80);
+      const outletSapCode = sanitizeExternalText(body.outletSapCode || '', 60);
+      const rawOutletName = sanitizeExternalText(body.outletName || '', 200);
+      const category = sanitizeExternalText(
+        body.category || body.planogramRef?.category || '',
+        60
+      );
+      const planogramId = sanitizeExternalText(
+        body.planogramId || body.planogramRef?.planogramId || '',
+        100
+      );
+      const rawPlanogramVersion =
+        body.planogramVersion !== undefined
+          ? body.planogramVersion
+          : body.planogramRef?.version;
+      const planogramVersion =
+        rawPlanogramVersion !== undefined &&
+        rawPlanogramVersion !== null &&
+        rawPlanogramVersion !== '' &&
+        Number.isFinite(Number(rawPlanogramVersion)) &&
+        Number(rawPlanogramVersion) > 0
+          ? Number(rawPlanogramVersion)
+          : '';
+
+      if (!APPROVED_REQUEST_TYPES.has(type)) {
         return res.status(400).json({
+          ok: false,
           success: false,
-          error: 'Missing required fields: type, outletName, or description'
+          sheetsSynced: false,
+          error: `Unsupported request type '${type}'.`
         });
       }
 
-      const existing = readPersistedRequests();
-      const nowIso = new Date().toISOString();
-      const seqNum = String(existing.length + 1).padStart(4, '0');
-      const id = sanitizeExternalText(
-        body.clientRequestId || `req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        100
+      if (!APPROVED_REQUEST_PRIORITIES.has(priority)) {
+        return res.status(400).json({
+          ok: false,
+          success: false,
+          sheetsSynced: false,
+          error: `Unsupported priority '${priority}'.`
+        });
+      }
+
+      if (!description) {
+        return res.status(400).json({
+          ok: false,
+          success: false,
+          sheetsSynced: false,
+          error: 'Description is required.'
+        });
+      }
+
+      if (type === 'Outlet Information Correction' && !outletSapCode) {
+        return res.status(400).json({
+          ok: false,
+          success: false,
+          sheetsSynced: false,
+          error: 'An existing SAP outlet code is required for Outlet Information Correction requests.'
+        });
+      }
+
+      if (type !== 'Technical Support' && !rawOutletName) {
+        return res.status(400).json({
+          ok: false,
+          success: false,
+          sheetsSynced: false,
+          error: 'Target outlet is required for this request type.'
+        });
+      }
+
+      const outletName = rawOutletName || 'Application / General';
+
+      const clientRequestId = sanitizeExternalText(
+        body.clientRequestId || `cid_${session.username}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+        120
       );
-      const referenceCode = `REQ-${nowIso.slice(0, 4)}-${seqNum}`;
-      const safeAttachment = sanitizeExternalUrl(body.attachmentDataUrl, true);
 
-      const record = {
-        id,
-        referenceCode,
-        type,
-        outletId: body.outletId ? sanitizeExternalText(body.outletId, 80) : undefined,
-        outletSapCode: body.outletSapCode ? sanitizeExternalText(body.outletSapCode, 60) : undefined,
-        outletName,
-        priority,
-        description,
-        attachmentDataUrl: safeAttachment ? safeAttachment.slice(0, 2_500_000) : undefined,
-        planogramRef: body.planogramRef && typeof body.planogramRef === 'object' ? body.planogramRef : undefined,
-        status: 'Pending',
-        createdByName,
-        createdByRepId,
-        createdByRole,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        statusHistory: [
-          {
-            status: 'Pending',
-            actor: createdByName,
-            actorRole: createdByRole,
-            timestamp: nowIso,
-            note: 'Submitted by field executive'
+      // Validate optional diagnostics payload (lightweight non-sensitive metadata only)
+      let diagnosticsJson = '';
+      if (body.diagnostics && typeof body.diagnostics === 'object') {
+        const cleanDiag = {
+          appVersion: sanitizeExternalText(body.diagnostics.appVersion || '', 40) || undefined,
+          route: sanitizeExternalText(body.diagnostics.route || '', 120) || undefined,
+          online: typeof body.diagnostics.online === 'boolean' ? body.diagnostics.online : undefined,
+          userAgent: sanitizeExternalText(body.diagnostics.userAgent || '', 240) || undefined,
+          capturedAt: sanitizeExternalText(body.diagnostics.capturedAt || '', 60) || undefined
+        };
+        diagnosticsJson = JSON.stringify(cleanDiag);
+      }
+
+      // Validate attachment BEFORE touching Google Drive or Sheets
+      let existingDriveId = sanitizeExternalText(body.attachmentDriveId || '', 120);
+      let existingDriveUrl = sanitizeExternalUrl(body.attachmentDriveUrl, false);
+      if (existingDriveUrl && !/^https:\/\//i.test(existingDriveUrl)) {
+        existingDriveUrl = '';
+      }
+      if (existingDriveUrl && !existingDriveId) {
+        existingDriveId = extractDriveFileIdFromCandidate('', existingDriveUrl);
+      }
+
+      let validatedImage:
+        | { ok: true; mimeType: string; base64Data: string; byteLength: number }
+        | null = null;
+      if (!existingDriveId && body.attachmentDataUrl) {
+        const imgCheck = validateRequestAttachmentImage(body.attachmentDataUrl);
+        if (!imgCheck.ok) {
+          return res.status(imgCheck.status).json({
+            ok: false,
+            success: false,
+            sheetsSynced: false,
+            error: imgCheck.error
+          });
+        }
+        validatedImage = imgCheck;
+      }
+
+      // Serialize concurrent retries for the same clientRequestId inside this Node instance
+      const result = await withAuditLock(`req_create:${clientRequestId}`, async () => {
+        let driveId = existingDriveId;
+        let driveUrl = existingDriveUrl;
+        let attachmentReused = Boolean(existingDriveId);
+
+        if (!driveId && validatedImage) {
+          const uploadRes = await callSheetsV2RequestsAction(
+            'upload_request_attachment',
+            {
+              client_request_id: clientRequestId,
+              mime_type: validatedImage.mimeType,
+              data_base64: validatedImage.base64Data
+            },
+            30000
+          );
+          if (!uploadRes.ok) {
+            return {
+              status: uploadRes.status,
+              payload: {
+                ok: false,
+                success: false,
+                sheetsSynced: false,
+                retryable: uploadRes.retryable,
+                stage: 'attachment_upload',
+                error: uploadRes.error
+              }
+            };
           }
-        ]
-      };
+          driveId = sanitizeExternalText(uploadRes.data?.file_id || '', 120);
+          driveUrl = sanitizeExternalUrl(uploadRes.data?.url || '', false);
+          attachmentReused = Boolean(uploadRes.data?.reused);
+          if (!driveId || !driveUrl || !/^https:\/\//i.test(driveUrl)) {
+            return {
+              status: 502,
+              payload: {
+                ok: false,
+                success: false,
+                sheetsSynced: false,
+                retryable: true,
+                stage: 'attachment_upload',
+                error: 'Google Drive upload did not return a confirmed file reference.'
+              }
+            };
+          }
+        }
 
-      const nextList = [record, ...existing.filter((r) => r.id !== id)];
-      writePersistedRequests(nextList);
+        // Identity ALWAYS derived from verified server session (never trust client-provided identity/role)
+        const createRes = await callSheetsV2RequestsAction(
+          'create_request',
+          {
+            client_request_id: clientRequestId,
+            type,
+            priority,
+            outlet_id: outletId,
+            outlet_sap_code: outletSapCode,
+            outlet_name: outletName,
+            category,
+            planogram_id: planogramId,
+            planogram_version: planogramVersion,
+            description,
+            attachment_drive_id: driveId,
+            attachment_drive_url: driveUrl,
+            diagnostics_json: diagnosticsJson,
+            created_by_rep_id: session.repId,
+            created_by_name: session.name,
+            created_by_role: session.role
+          },
+          25000
+        );
 
-      const sheetsSynced = await syncRequestToGoogleSheets('sync_request', record);
+        if (!createRes.ok) {
+          return {
+            status: createRes.status,
+            payload: {
+              ok: false,
+              success: false,
+              sheetsSynced: false,
+              retryable: createRes.retryable,
+              stage: 'sheet_write',
+              ...(driveId && driveUrl
+                ? { uploadedAttachment: { driveId, driveUrl } }
+                : {}),
+              error: createRes.error
+            }
+          };
+        }
 
-      return res.json({
-        success: true,
-        sheetsSynced,
-        request: record
+        const normalized = normalizeSheetRequestRecord(createRes.data?.request);
+        const newDigestVersion = createRes.data?.sync_digest?.version
+          ? String(createRes.data.sync_digest.version)
+          : undefined;
+        invalidateServerAuditCaches(newDigestVersion);
+
+        const deduplicated = Boolean(createRes.data?.deduplicated);
+        return {
+          status: deduplicated ? 200 : 201,
+          payload: {
+            ok: true,
+            success: true,
+            sheetsSynced: true,
+            deduplicated,
+            attachmentReused,
+            request: normalized,
+            syncDigest: createRes.data?.sync_digest || null
+          }
+        };
       });
+
+      return res.status(result.status).json(result.payload);
     } catch (err: any) {
       return res.status(500).json({
+        ok: false,
         success: false,
+        sheetsSynced: false,
+        retryable: true,
         error: err?.message || 'Failed to create field request'
       });
     }
   });
 
-  app.patch('/api/requests/:id', requireAuth, requireSupervisor, async (req, res) => {
+  app.patch('/api/requests/:id', requireAuth, async (req, res) => {
     try {
       const session = req.authSession!;
-      const id = String(req.params.id || '').trim();
-      const { status, managerRemarks } = req.body || {};
+      const isSup = isServerSupervisorRole(session.role);
+      const id = sanitizeExternalText(req.params.id || '', 100);
+      const body = req.body || {};
+      const status = sanitizeExternalText(body.status || '', 40);
+      const managerRemarks = sanitizeExternalText(body.managerRemarks || '', 1000);
+      const expectedStatus = sanitizeExternalText(body.expectedStatus || '', 40);
+      const expectedUpdatedAt = sanitizeExternalText(body.expectedUpdatedAt || '', 60);
+      const transitionId = sanitizeExternalText(body.transitionId || '', 120);
 
-      const validStatuses = ['Approved', 'Rejected', 'Completed'];
-      if (!validStatuses.includes(String(status))) {
+      if (!id) {
         return res.status(400).json({
+          ok: false,
           success: false,
-          error: 'Invalid target status'
+          sheetsSynced: false,
+          error: 'Request ID is required'
         });
       }
 
-      const existing = readPersistedRequests();
-      const idx = existing.findIndex((r) => r.id === id);
-      if (idx < 0) {
-        return res.status(404).json({
+      if (!APPROVED_REQUEST_TARGET_STATUSES.has(status)) {
+        return res.status(400).json({
+          ok: false,
           success: false,
-          error: 'Request not found'
+          sheetsSynced: false,
+          error: `Invalid target status '${status}'. Allowed: Approved, Rejected, Completed, Cancelled.`
         });
       }
 
-      const nowIso = new Date().toISOString();
-      const current = existing[idx];
-      const cleanRemarks = sanitizeExternalText(managerRemarks || '', 1000);
-      const updated = {
-        ...current,
-        status: String(status),
-        managerRemarks: cleanRemarks || current.managerRemarks,
-        reviewedBy: session.name,
-        reviewedAt: nowIso,
-        updatedAt: nowIso,
-        statusHistory: [
-          ...(Array.isArray(current.statusHistory) ? current.statusHistory : []),
+      // Role guard: non-supervisors may ONLY cancel their own Pending request
+      if (!isSup && status !== 'Cancelled') {
+        return res.status(403).json({
+          ok: false,
+          success: false,
+          sheetsSynced: false,
+          error: 'Forbidden: only supervisors can approve, reject, or complete requests.'
+        });
+      }
+
+      const result = await withAuditLock(`req_update:${id}`, async () => {
+        const updateRes = await callSheetsV2RequestsAction(
+          'update_request_status',
           {
-            status: String(status),
-            actor: session.name,
-            actorRole: session.role,
-            timestamp: nowIso,
-            note: cleanRemarks || `Marked as ${status}`
+            request_id: id,
+            status,
+            manager_remarks: managerRemarks,
+            ...(expectedStatus ? { expected_status: expectedStatus } : {}),
+            ...(expectedUpdatedAt ? { expected_updated_at: expectedUpdatedAt } : {}),
+            ...(transitionId ? { transition_id: transitionId } : {}),
+            // Actor identity & role strictly derived from verified server session
+            actor_rep_id: session.repId,
+            actor_name: session.name,
+            actor_role: session.role,
+            actor_is_supervisor: isSup
+          },
+          25000
+        );
+
+        if (!updateRes.ok) {
+          const latestReq = updateRes.data?.request
+            ? normalizeSheetRequestRecord(updateRes.data.request)
+            : undefined;
+          return {
+            status: updateRes.status,
+            payload: {
+              ok: false,
+              success: false,
+              sheetsSynced: false,
+              retryable: updateRes.retryable,
+              conflict: Boolean(updateRes.conflict),
+              ...(updateRes.data?.current_status
+                ? { currentStatus: String(updateRes.data.current_status) }
+                : {}),
+              ...(latestReq ? { request: latestReq } : {}),
+              error: updateRes.error
+            }
+          };
+        }
+
+        const normalized = normalizeSheetRequestRecord(updateRes.data?.request);
+        const newDigestVersion = updateRes.data?.sync_digest?.version
+          ? String(updateRes.data.sync_digest.version)
+          : undefined;
+        invalidateServerAuditCaches(newDigestVersion);
+
+        return {
+          status: 200,
+          payload: {
+            ok: true,
+            success: true,
+            sheetsSynced: true,
+            deduplicated: Boolean(updateRes.data?.deduplicated),
+            request: normalized,
+            syncDigest: updateRes.data?.sync_digest || null
           }
-        ]
-      };
-
-      existing[idx] = updated;
-      writePersistedRequests(existing);
-
-      const sheetsSynced = await syncRequestToGoogleSheets('update_request_status', updated);
-
-      return res.json({
-        success: true,
-        sheetsSynced,
-        request: updated
+        };
       });
+
+      return res.status(result.status).json(result.payload);
     } catch (err: any) {
       return res.status(500).json({
+        ok: false,
         success: false,
+        sheetsSynced: false,
+        retryable: true,
         error: err?.message || 'Failed to update field request'
       });
     }
+  });
+
+  // =========================================================================
+  // HEALTH & READ-ONLY INTEGRATION DIAGNOSTICS
+  // =========================================================================
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      status: 'healthy',
+      service: 'marviz-api',
+      timestamp: new Date().toISOString(),
+      uptimeSeconds: Math.round(process.uptime())
+    });
+  });
+
+  app.get('/api/diagnostics/integrations', requireAuth, requireSupervisor, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+
+    const withDeadline = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+      Promise.race([
+        promise,
+        new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))
+      ]);
+
+    const sheetsConfigured = Boolean(useSheetsV2 && sheetsV2Url && sheetsV2ApiKey);
+    const planogramsEndpoint = getPlanogramGasEndpoint();
+    const planogramsConfigured = Boolean(planogramsEndpoint);
+    const planogramsWriteKeyConfigured = Boolean(getPlanogramApiKey());
+
+    const mapsClientKeyConfigured = Boolean(
+      (process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '').trim()
+    );
+    const mapsServerKeyConfigured = Boolean(
+      (
+        process.env.GOOGLE_MAPS_SERVER_API_KEY ||
+        process.env.GOOGLE_MAPS_API_KEY ||
+        process.env.VITE_GOOGLE_MAPS_API_KEY ||
+        process.env.MAPS_API_KEY ||
+        ''
+      ).trim()
+    );
+
+    const n8nWebhookConfigured = Boolean(DEFAULT_N8N_WEBHOOK_URL);
+    const n8nCallbackSecretConfigured = Boolean((process.env.N8N_CALLBACK_SECRET || '').trim());
+    const n8nApiReconciliationConfigured = Boolean(
+      (process.env.N8N_API_URL || '').trim() && (process.env.N8N_API_KEY || '').trim()
+    );
+
+    const checkSheetsV2 = async () => {
+      if (!sheetsConfigured) {
+        return { configured: false, reachable: false, status: 'not_configured' };
+      }
+      const healthRes = await callSheetsV2ReadAction('query_sync_digest', {}, 4500);
+      if (healthRes.ok) {
+        return {
+          configured: true,
+          reachable: true,
+          status: sanitizeExternalText(healthRes.data?.status || 'ok', 40) || 'ok'
+        };
+      }
+      return {
+        configured: true,
+        reachable: false,
+        status: sanitizeExternalText(healthRes.reason || 'unreachable', 40) || 'unreachable'
+      };
+    };
+
+    const checkPlanograms = async () => {
+      if (!planogramsConfigured) {
+        return {
+          configured: false,
+          writeKeyConfigured: planogramsWriteKeyConfigured,
+          reachable: false,
+          activeCount: 0
+        };
+      }
+      try {
+        const gasRes = await fetch(planogramsEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'planograms',
+            api_key: getPlanogramApiKey(),
+            include_history: false
+          }),
+          signal: AbortSignal.timeout(4500)
+        });
+        if (!gasRes.ok) {
+          return {
+            configured: true,
+            writeKeyConfigured: planogramsWriteKeyConfigured,
+            reachable: false,
+            activeCount: Array.isArray(cachedPlanogramsPayload?.planograms)
+              ? cachedPlanogramsPayload!.planograms.filter(
+                  (p: any) => String(p?.status || 'active').toLowerCase() === 'active'
+                ).length
+              : 0
+          };
+        }
+        const json: any = await gasRes.json().catch(() => null);
+        if (!json || json.ok === false) {
+          return {
+            configured: true,
+            writeKeyConfigured: planogramsWriteKeyConfigured,
+            reachable: false,
+            activeCount: 0
+          };
+        }
+        const rawList = Array.isArray(json?.planograms)
+          ? json.planograms
+          : Array.isArray(json)
+            ? json
+            : [];
+        const activeCount = rawList.filter(
+          (p: any) => String(p?.status || 'active').toLowerCase() === 'active'
+        ).length;
+        return {
+          configured: true,
+          writeKeyConfigured: planogramsWriteKeyConfigured,
+          reachable: true,
+          activeCount
+        };
+      } catch {
+        return {
+          configured: true,
+          writeKeyConfigured: planogramsWriteKeyConfigured,
+          reachable: false,
+          activeCount: Array.isArray(cachedPlanogramsPayload?.planograms)
+            ? cachedPlanogramsPayload!.planograms.filter(
+                (p: any) => String(p?.status || 'active').toLowerCase() === 'active'
+              ).length
+            : 0
+        };
+      }
+    };
+
+    const checkPjpMaster = async () => {
+      const sheetConfigured = Boolean(PJP_MASTER_SHEET_ID);
+      if (!sheetConfigured) {
+        return {
+          sheetConfigured: false,
+          reachable: false,
+          executivesCount: 0,
+          scheduleCount: 0,
+          assignmentsCount: 0,
+          customerMasterCount: 0
+        };
+      }
+      try {
+        const execCsvUrl = `https://docs.google.com/spreadsheets/d/${PJP_MASTER_SHEET_ID}/export?format=csv&gid=${PJP_TAB_GIDS.executives}`;
+        const csvResp = await fetch(execCsvUrl, { signal: AbortSignal.timeout(4500) });
+        const reachable = csvResp.ok;
+        let executivesCount = Array.isArray(cachedPjpPayload?.executives)
+          ? cachedPjpPayload!.executives.length
+          : 0;
+        if (reachable && executivesCount === 0) {
+          const text = await csvResp.text().catch(() => '');
+          executivesCount = parseCsvTableObjects(text).length;
+        }
+        return {
+          sheetConfigured: true,
+          reachable,
+          executivesCount,
+          scheduleCount: Array.isArray(cachedPjpPayload?.scheduleRows)
+            ? cachedPjpPayload!.scheduleRows.length
+            : 0,
+          assignmentsCount: Array.isArray(cachedPjpPayload?.assignments)
+            ? cachedPjpPayload!.assignments.length
+            : 0,
+          customerMasterCount: Array.isArray(cachedPjpPayload?.customerMaster)
+            ? cachedPjpPayload!.customerMaster.length
+            : 0
+        };
+      } catch {
+        return {
+          sheetConfigured: true,
+          reachable: false,
+          executivesCount: Array.isArray(cachedPjpPayload?.executives)
+            ? cachedPjpPayload!.executives.length
+            : 0,
+          scheduleCount: Array.isArray(cachedPjpPayload?.scheduleRows)
+            ? cachedPjpPayload!.scheduleRows.length
+            : 0,
+          assignmentsCount: Array.isArray(cachedPjpPayload?.assignments)
+            ? cachedPjpPayload!.assignments.length
+            : 0,
+          customerMasterCount: Array.isArray(cachedPjpPayload?.customerMaster)
+            ? cachedPjpPayload!.customerMaster.length
+            : 0
+        };
+      }
+    };
+
+    const checkProductMaster = async () => {
+      const prodCacheFresh =
+        cachedProductMasterPayload && Date.now() - cachedProductMasterPayload.fetchedAt < 5 * 60 * 1000;
+      const assortCacheFresh =
+        cachedOutletAssortmentPayload &&
+        Date.now() - cachedOutletAssortmentPayload.fetchedAt < 5 * 60 * 1000;
+
+      const prodRes = prodCacheFresh
+        ? {
+            ok: true,
+            configured: cachedProductMasterPayload!.configured,
+            productsCount: cachedProductMasterPayload!.products.length
+          }
+        : await withDeadline(
+            fetchPjpNamedSheetCsv(
+              'Product_Master',
+              (process.env.PJP_GID_PRODUCT_MASTER || '').trim() || undefined
+            ).then((r) => ({
+              ok: r.ok,
+              configured: r.configured,
+              productsCount: r.configured ? parseCsvTableObjects(r.text).length : 0
+            })),
+            4500,
+            {
+              ok: false,
+              configured: Boolean(cachedProductMasterPayload?.configured),
+              productsCount: cachedProductMasterPayload?.products?.length ?? 0
+            }
+          );
+
+      const assortRes = assortCacheFresh
+        ? { ok: true, configured: cachedOutletAssortmentPayload!.configured }
+        : await withDeadline(
+            fetchPjpNamedSheetCsv(
+              'Outlet_Assortment',
+              (process.env.PJP_GID_OUTLET_ASSORTMENT || '').trim() || undefined
+            ).then((r) => ({ ok: r.ok, configured: r.configured })),
+            4500,
+            {
+              ok: false,
+              configured: Boolean(cachedOutletAssortmentPayload?.configured)
+            }
+          );
+
+      return {
+        productMasterConfigured: Boolean(prodRes.configured),
+        outletAssortmentConfigured: Boolean(assortRes.configured),
+        productsCount: prodRes.productsCount
+      };
+    };
+
+    const [sheetsSettled, planogramsSettled, pjpSettled, productSettled] = await Promise.allSettled([
+      checkSheetsV2(),
+      checkPlanograms(),
+      checkPjpMaster(),
+      checkProductMaster()
+    ]);
+
+    return res.status(200).json({
+      ok: true,
+      checkedAt: new Date().toISOString(),
+      integrations: {
+        sheetsV2:
+          sheetsSettled.status === 'fulfilled'
+            ? sheetsSettled.value
+            : { configured: sheetsConfigured, reachable: false, status: 'check_failed' },
+        planograms:
+          planogramsSettled.status === 'fulfilled'
+            ? planogramsSettled.value
+            : {
+                configured: planogramsConfigured,
+                writeKeyConfigured: planogramsWriteKeyConfigured,
+                reachable: false,
+                activeCount: 0
+              },
+        pjpMaster:
+          pjpSettled.status === 'fulfilled'
+            ? pjpSettled.value
+            : {
+                sheetConfigured: Boolean(PJP_MASTER_SHEET_ID),
+                reachable: false,
+                executivesCount: 0,
+                scheduleCount: 0,
+                assignmentsCount: 0,
+                customerMasterCount: 0
+              },
+        productMaster:
+          productSettled.status === 'fulfilled'
+            ? productSettled.value
+            : {
+                productMasterConfigured: false,
+                outletAssortmentConfigured: false,
+                productsCount: 0
+              },
+        googleMaps: {
+          clientKeyConfigured: mapsClientKeyConfigured,
+          serverKeyConfigured: mapsServerKeyConfigured
+        },
+        n8n: {
+          webhookConfigured: n8nWebhookConfigured,
+          callbackSecretConfigured: n8nCallbackSecretConfigured,
+          apiReconciliationConfigured: n8nApiReconciliationConfigured
+        }
+      }
+    });
   });
 
   return app;
