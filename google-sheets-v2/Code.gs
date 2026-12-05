@@ -1614,7 +1614,7 @@ function testSync() {
   var testVisitId = "test_visit_" + Utilities.formatDate(new Date(), "Asia/Qatar", "yyyyMMdd_HHmmss");
 
   var samplePayload = {
-    api_key: PropertiesService.getScriptProperties().getProperty("API_KEY") || "mta_secret_key_2026",
+    api_key: PropertiesService.getScriptProperties().getProperty("API_KEY"),
     action: "sync_visit",
     visit: {
       visit_id: testVisitId,
