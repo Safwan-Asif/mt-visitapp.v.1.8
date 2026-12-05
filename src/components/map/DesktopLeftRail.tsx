@@ -51,25 +51,25 @@ const QUICK_FILTER_BUTTONS: Array<{
     id: 'planned',
     label: 'Planned',
     activeClass: 'bg-[#1D8EFF] text-white border-sky-300/70 shadow-[0_4px_12px_rgba(29,142,255,0.45)]',
-    idleClass: 'bg-[#1D8EFF]/15 dark:bg-[#1D8EFF]/20 text-sky-700 dark:text-sky-200 border-sky-500/35 dark:border-sky-400/35 hover:bg-[#1D8EFF]/25 dark:hover:bg-[#1D8EFF]/35'
+    idleClass: 'bg-[#1D8EFF]/20 text-sky-200 border-sky-400/35 hover:bg-[#1D8EFF]/35'
   },
   {
     id: 'completed',
     label: 'Completed',
     activeClass: 'bg-[#16A34A] text-white border-emerald-300/70 shadow-[0_4px_12px_rgba(34,197,94,0.4)]',
-    idleClass: 'bg-[#16A34A]/15 dark:bg-[#16A34A]/20 text-emerald-700 dark:text-emerald-200 border-emerald-500/35 dark:border-emerald-400/35 hover:bg-[#16A34A]/25 dark:hover:bg-[#16A34A]/35'
+    idleClass: 'bg-[#16A34A]/20 text-emerald-200 border-emerald-400/35 hover:bg-[#16A34A]/35'
   },
   {
     id: 'attention',
     label: 'Attention',
     activeClass: 'bg-[#D97706] text-white border-amber-300/70 shadow-[0_4px_12px_rgba(245,158,11,0.4)]',
-    idleClass: 'bg-[#D97706]/15 dark:bg-[#D97706]/20 text-amber-700 dark:text-amber-200 border-amber-500/35 dark:border-amber-400/35 hover:bg-[#D97706]/25 dark:hover:bg-[#D97706]/35'
+    idleClass: 'bg-[#D97706]/20 text-amber-200 border-amber-400/35 hover:bg-[#D97706]/35'
   },
   {
     id: 'critical',
     label: 'Critical',
     activeClass: 'bg-[#DC2626] text-white border-red-300/70 shadow-[0_4px_12px_rgba(239,68,68,0.4)]',
-    idleClass: 'bg-[#DC2626]/15 dark:bg-[#DC2626]/20 text-red-700 dark:text-red-200 border-red-500/35 dark:border-red-400/35 hover:bg-[#DC2626]/25 dark:hover:bg-[#DC2626]/35'
+    idleClass: 'bg-[#DC2626]/20 text-red-200 border-red-400/35 hover:bg-[#DC2626]/35'
   }
 ];
 
@@ -105,20 +105,20 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
       className="hidden md:flex flex-col gap-2 w-[208px] lg:w-[228px] max-h-[calc(100%-70px)] overflow-y-auto no-scrollbar pointer-events-auto"
     >
       {/* 1. MAP LAYERS */}
-      <section className="ov-panel-elevated rounded-2xl overflow-hidden text-[var(--text-primary)] shrink-0">
+      <section className="ov-panel-elevated rounded-2xl overflow-hidden text-white shrink-0">
         <button
           type="button"
           onClick={() => setLayersExpanded((v) => !v)}
           aria-expanded={layersExpanded}
-          className="w-full px-3 py-2 flex items-center justify-between border-b border-black/[0.06] dark:border-white/[0.08] hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+          className="w-full px-3 py-2 flex items-center justify-between border-b border-white/[0.08] hover:bg-white/5 cursor-pointer"
         >
-          <span className="font-heading text-[12px] font-bold uppercase tracking-wider text-[var(--text-primary)]">
+          <span className="font-heading text-[12px] font-bold uppercase tracking-wider text-slate-100">
             MAP LAYERS
           </span>
           {layersExpanded ? (
-            <ChevronUp size={14} className="text-[var(--text-muted)]" />
+            <ChevronUp size={14} className="text-slate-400" />
           ) : (
-            <ChevronDown size={14} className="text-[var(--text-muted)]" />
+            <ChevronDown size={14} className="text-slate-400" />
           )}
         </button>
 
@@ -126,7 +126,7 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
           <div className="p-2 space-y-1">
             {/* Base Map Layout Selector: Satellite / Tactical Terrain / Dark Grid */}
             <div className="px-1 pb-1.5">
-              <div className="text-[9px] font-bold uppercase tracking-wider text-[var(--text-muted)] mb-1">
+              <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400 mb-1">
                 Map Mode
               </div>
               <div
@@ -147,7 +147,7 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
                       className={`min-h-[28px] px-1 rounded-lg text-[10.5px] font-semibold transition-all cursor-pointer ${
                         selected
                           ? 'bg-[#0066FF] text-white shadow-sm'
-                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/5'
+                          : 'text-slate-300 hover:text-white hover:bg-white/5'
                       }`}
                     >
                       {style.shortLabel}
@@ -163,20 +163,20 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
               role="switch"
               aria-checked={showJourneyPlan}
               onClick={onToggleJourneyPlan}
-              className="w-full px-2 py-1.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/5 flex items-center justify-between gap-2 cursor-pointer transition-colors"
+              className="w-full px-2 py-1.5 rounded-xl hover:bg-white/5 flex items-center justify-between gap-2 cursor-pointer transition-colors"
             >
               <span className="flex items-center gap-2 min-w-0">
                 <Route
                   size={13}
-                  className={showJourneyPlan ? 'text-[#0066FF] dark:text-sky-400 shrink-0' : 'text-[var(--text-muted)] shrink-0'}
+                  className={showJourneyPlan ? 'text-sky-400 shrink-0' : 'text-slate-400 shrink-0'}
                 />
-                <span className="text-[11px] font-medium text-[var(--text-primary)] truncate">
+                <span className="text-[11px] font-medium text-slate-200 truncate">
                   Journey Plan
                 </span>
               </span>
               <span
                 className={`w-8 h-[18px] rounded-full p-0.5 flex items-center transition-colors shrink-0 ${
-                  showJourneyPlan ? 'bg-[#0066FF]' : 'bg-slate-300 dark:bg-slate-700'
+                  showJourneyPlan ? 'bg-[#0066FF]' : 'bg-slate-700'
                 }`}
               >
                 <span
@@ -187,7 +187,7 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
               </span>
             </button>
 
-            <div className="h-px bg-black/10 dark:bg-slate-700/50 mx-1 my-1" />
+            <div className="h-px bg-slate-700/50 mx-1 my-1" />
 
             {/* Single-Active Performance Layer Switches */}
             {LAYER_ITEMS.map((item) => {
@@ -200,16 +200,16 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
                   role="radio"
                   aria-checked={isOn}
                   onClick={() => onSelectLayer(item.id)}
-                  className="w-full px-2 py-1.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/5 flex items-center justify-between gap-2 cursor-pointer transition-colors"
+                  className="w-full px-2 py-1.5 rounded-xl hover:bg-white/5 flex items-center justify-between gap-2 cursor-pointer transition-colors"
                 >
                   <span className="flex items-center gap-2 min-w-0">
                     <Icon
                       size={13}
-                      className={isOn ? 'text-[#0066FF] dark:text-sky-400 shrink-0' : 'text-[var(--text-muted)] shrink-0'}
+                      className={isOn ? 'text-sky-400 shrink-0' : 'text-slate-400 shrink-0'}
                     />
                     <span
                       className={`text-[11px] truncate ${
-                        isOn ? 'font-semibold text-[var(--text-primary)]' : 'font-medium text-[var(--text-secondary)]'
+                        isOn ? 'font-semibold text-white' : 'font-medium text-slate-300'
                       }`}
                     >
                       {item.label}
@@ -217,7 +217,7 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
                   </span>
                   <span
                     className={`w-8 h-[18px] rounded-full p-0.5 flex items-center transition-colors shrink-0 ${
-                      isOn ? 'bg-[#0066FF]' : 'bg-slate-300 dark:bg-slate-700'
+                      isOn ? 'bg-[#0066FF]' : 'bg-slate-700'
                     }`}
                   >
                     <span
@@ -234,20 +234,20 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
       </section>
 
       {/* 2. QUICK FILTERS */}
-      <section className="ov-panel-elevated rounded-2xl overflow-hidden text-[var(--text-primary)] shrink-0">
+      <section className="ov-panel-elevated rounded-2xl overflow-hidden text-white shrink-0">
         <button
           type="button"
           onClick={() => setFiltersExpanded((v) => !v)}
           aria-expanded={filtersExpanded}
-          className="w-full px-3 py-2 flex items-center justify-between border-b border-black/[0.06] dark:border-white/[0.08] hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+          className="w-full px-3 py-2 flex items-center justify-between border-b border-white/[0.08] hover:bg-white/5 cursor-pointer"
         >
-          <span className="font-heading text-[12px] font-bold uppercase tracking-wider text-[var(--text-primary)]">
+          <span className="font-heading text-[12px] font-bold uppercase tracking-wider text-slate-100">
             QUICK FILTERS
           </span>
           {filtersExpanded ? (
-            <ChevronUp size={14} className="text-[var(--text-muted)]" />
+            <ChevronUp size={14} className="text-slate-400" />
           ) : (
-            <ChevronDown size={14} className="text-[var(--text-muted)]" />
+            <ChevronDown size={14} className="text-slate-400" />
           )}
         </button>
 
@@ -275,22 +275,22 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
       </section>
 
       {/* 3. OUTLET LEGEND (Collapsible, closed by default) */}
-      <section className="ov-panel rounded-2xl overflow-hidden text-[var(--text-primary)] shrink-0">
+      <section className="ov-panel rounded-2xl overflow-hidden text-white shrink-0">
         <button
           type="button"
           onClick={() => setLegendExpanded((v) => !v)}
           aria-expanded={legendExpanded}
-          className={`w-full px-3 py-1.5 flex items-center justify-between hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer ${
-            legendExpanded ? 'border-b border-black/[0.06] dark:border-white/[0.08]' : ''
+          className={`w-full px-3 py-1.5 flex items-center justify-between hover:bg-white/5 cursor-pointer ${
+            legendExpanded ? 'border-b border-white/[0.08]' : ''
           }`}
         >
-          <span className="font-heading text-[11px] font-bold uppercase tracking-wider text-[var(--text-primary)]">
+          <span className="font-heading text-[11px] font-bold uppercase tracking-wider text-slate-200">
             OUTLET LEGEND
           </span>
           {legendExpanded ? (
-            <ChevronUp size={13} className="text-[var(--text-muted)]" />
+            <ChevronUp size={13} className="text-slate-400" />
           ) : (
-            <ChevronDown size={13} className="text-[var(--text-muted)]" />
+            <ChevronDown size={13} className="text-slate-400" />
           )}
         </button>
 
@@ -331,7 +331,7 @@ export const DesktopLeftRail: React.FC<DesktopLeftRailProps> = ({
                     )}
                   </svg>
                 </span>
-                <span className="text-[10.5px] text-[var(--text-secondary)] font-medium leading-none">
+                <span className="text-[10.5px] text-slate-200 font-medium leading-none">
                   {entry.label}
                 </span>
               </div>

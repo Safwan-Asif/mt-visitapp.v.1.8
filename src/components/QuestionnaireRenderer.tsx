@@ -720,11 +720,11 @@ export const QuestionnaireRenderer: React.FC<QuestionnaireRendererProps> = ({
                       : 'focus:ring-2 focus:ring-[#008DFF]/45'
                   }`}
                 >
-                  <option value="" className="bg-white text-[#0B1D36] dark:bg-[#04152B] dark:text-[#F1F5FF]">
+                  <option value="" className="bg-[#04152B] text-white">
                     Choose {q.shortLabel || 'option'}
                   </option>
                   {resolvedOptions.map((option) => (
-                    <option key={option} value={option} className="bg-white text-[#0B1D36] dark:bg-[#04152B] dark:text-[#F1F5FF]">
+                    <option key={option} value={option} className="bg-[#04152B] text-white">
                       {option}
                     </option>
                   ))}

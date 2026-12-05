@@ -814,7 +814,7 @@ export const GalleryModule: React.FC<GalleryModuleProps> = ({
                         onClick={() => openViewer(photo)}
                         className="group cockpit-panel rounded-[14px] overflow-hidden text-left hover:border-[#008DFF] transition-all cursor-pointer active:scale-[0.98]"
                       >
-                        <div className="relative aspect-[4/3] bg-[#EBF1FA] dark:bg-[#04152B] overflow-hidden">
+                        <div className="relative aspect-[4/3] bg-[#04152B] overflow-hidden">
                           <ResilientDriveImage
                             src={photo.analyzedUrl || photo.originalUrl}
                             alt={`${photo.outletName} ${photo.category}`}
@@ -871,13 +871,13 @@ export const GalleryModule: React.FC<GalleryModuleProps> = ({
 
       {/* FULL-SCREEN IMAGE VIEWER */}
       {activePhoto && (
-        <div className="fixed inset-0 z-50 bg-[#F4F7FB]/98 dark:bg-[#020D1F]/95 backdrop-blur-xl flex flex-col">
-          <div className="px-4 py-3 border-b border-[#D5E2F2] dark:border-[#104878] flex items-center justify-between gap-2">
+        <div className="fixed inset-0 z-50 bg-[#020D1F]/95 backdrop-blur-xl flex flex-col">
+          <div className="px-4 py-3 border-b border-[#104878] flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-[#0066FF] dark:text-[#00C8FF] truncate">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[#00C8FF] truncate">
                 {activePhoto.category} · {activePhoto.auditType}
               </p>
-              <h3 className="font-heading text-lg font-bold uppercase text-[var(--text-primary)] truncate">
+              <h3 className="font-heading text-lg font-bold uppercase text-[#F1F5FF] truncate">
                 {activePhoto.outletName}
               </h3>
             </div>
@@ -891,7 +891,7 @@ export const GalleryModule: React.FC<GalleryModuleProps> = ({
                     setActivePhoto(null);
                     onOpenVisit(vid);
                   }}
-                  className="min-h-[40px] px-3 rounded-[10px] cockpit-surface-elevated hover:border-[#008DFF] text-[11px] font-semibold text-[#0066FF] dark:text-[#00C8FF] flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[40px] px-3 rounded-[10px] bg-[#0B2542] border border-[#104878] hover:border-[#00C8FF] text-[11px] font-semibold text-[#00C8FF] flex items-center gap-1.5 cursor-pointer"
                 >
                   <ExternalLink size={13} />
                   <span className="hidden sm:inline">View Visit</span>
@@ -914,7 +914,7 @@ export const GalleryModule: React.FC<GalleryModuleProps> = ({
                 type="button"
                 onClick={() => setActivePhoto(null)}
                 aria-label="Close Viewer"
-                className="min-h-[44px] min-w-[44px] rounded-[12px] cockpit-surface-elevated flex items-center justify-center text-[var(--text-primary)] cursor-pointer"
+                className="min-h-[44px] min-w-[44px] rounded-[12px] bg-[#0B2542] border border-[#104878] flex items-center justify-center text-[#F1F5FF] cursor-pointer"
               >
                 <X size={18} />
               </button>
@@ -935,29 +935,29 @@ export const GalleryModule: React.FC<GalleryModuleProps> = ({
                 src={activePhoto.analyzedUrl || activePhoto.originalUrl}
                 alt={activePhoto.outletName}
                 loading="eager"
-                className="max-h-[62dvh] w-auto object-contain rounded-[12px] border border-[#D5E2F2] dark:border-[#104878]"
+                className="max-h-[62dvh] w-auto object-contain rounded-[12px] border border-[#104878]"
               />
             </div>
           </div>
 
           {/* Zoom Controls + Metadata */}
-          <div className="bg-white/95 dark:bg-[#04152B] border-t border-[#D5E2F2] dark:border-[#104878] p-4 space-y-3">
+          <div className="bg-[#04152B] border-t border-[#104878] p-4 space-y-3">
             <div className="flex items-center justify-between gap-2 max-w-4xl mx-auto">
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setZoomScale((z) => Math.max(1, Number((z - 0.5).toFixed(2))))}
-                  className="min-h-[38px] min-w-[38px] rounded-[10px] cockpit-surface-elevated flex items-center justify-center text-[var(--text-primary)] cursor-pointer"
+                  className="min-h-[38px] min-w-[38px] rounded-[10px] bg-[#0B2542] border border-[#104878] flex items-center justify-center text-[#F1F5FF] cursor-pointer"
                 >
                   <Minus size={15} />
                 </button>
-                <span className="text-xs font-mono text-[var(--text-secondary)] px-2 ov-tabular">
+                <span className="text-xs font-mono text-[#A5B8D5] px-2 ov-tabular">
                   {Math.round(zoomScale * 100)}%
                 </span>
                 <button
                   type="button"
                   onClick={() => setZoomScale((z) => Math.min(3.5, Number((z + 0.5).toFixed(2))))}
-                  className="min-h-[38px] min-w-[38px] rounded-[10px] cockpit-surface-elevated flex items-center justify-center text-[var(--text-primary)] cursor-pointer"
+                  className="min-h-[38px] min-w-[38px] rounded-[10px] bg-[#0B2542] border border-[#104878] flex items-center justify-center text-[#F1F5FF] cursor-pointer"
                 >
                   <Plus size={15} />
                 </button>
@@ -965,7 +965,7 @@ export const GalleryModule: React.FC<GalleryModuleProps> = ({
                   <button
                     type="button"
                     onClick={() => setZoomScale(1)}
-                    className="min-h-[38px] px-2.5 rounded-[10px] cockpit-surface-elevated text-[11px] text-[#0066FF] dark:text-[#00C8FF] flex items-center gap-1 cursor-pointer"
+                    className="min-h-[38px] px-2.5 rounded-[10px] bg-[#0B2542] border border-[#104878] text-[11px] text-[#00C8FF] flex items-center gap-1 cursor-pointer"
                   >
                     <RotateCcw size={12} />
                     Reset
@@ -974,35 +974,35 @@ export const GalleryModule: React.FC<GalleryModuleProps> = ({
               </div>
 
               <div className="flex items-center gap-3 text-xs ov-tabular">
-                <span className="text-[#0066FF] dark:text-[#00C8FF] font-bold">
+                <span className="text-[#00C8FF] font-bold">
                   SOS {formatKpiNumber(activePhoto.sosPct, '%')}
                 </span>
-                <span className="text-emerald-600 dark:text-[#22C55E] font-bold">
+                <span className="text-[#22C55E] font-bold">
                   Planogram {formatKpiNumber(activePhoto.planogramPct, '%')}
                 </span>
-                <span className="text-amber-600 dark:text-[#FFB800] font-bold">
+                <span className="text-[#FFB800] font-bold">
                   OOS {formatKpiNumber(activePhoto.oosCount)}
                 </span>
               </div>
             </div>
 
-            <div className="max-w-4xl mx-auto grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-[var(--text-secondary)]">
+            <div className="max-w-4xl mx-auto grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-[#A5B8D5]">
               <div>
-                <span className="text-[var(--text-muted)] block text-[10px] uppercase">Branch</span>
-                <span className="text-[var(--text-primary)] font-semibold">{activePhoto.branch}</span>
+                <span className="text-[#647D9E] block text-[10px] uppercase">Branch</span>
+                <span className="text-[#F1F5FF] font-semibold">{activePhoto.branch}</span>
               </div>
               <div>
-                <span className="text-[var(--text-muted)] block text-[10px] uppercase">Captured By</span>
-                <span className="text-[var(--text-primary)] font-semibold">{activePhoto.capturedBy}</span>
+                <span className="text-[#647D9E] block text-[10px] uppercase">Captured By</span>
+                <span className="text-[#F1F5FF] font-semibold">{activePhoto.capturedBy}</span>
               </div>
               <div>
-                <span className="text-[var(--text-muted)] block text-[10px] uppercase">Capture Time</span>
-                <span className="text-[var(--text-primary)] font-semibold ov-tabular">
+                <span className="text-[#647D9E] block text-[10px] uppercase">Capture Time</span>
+                <span className="text-[#F1F5FF] font-semibold ov-tabular">
                   {formatShortDateTime(activePhoto.capturedAt)}
                 </span>
               </div>
               <div>
-                <span className="text-[var(--text-muted)] block text-[10px] uppercase">Visit Ref</span>
+                <span className="text-[#647D9E] block text-[10px] uppercase">Visit Ref</span>
                 {onOpenVisit && activePhoto.visitId && activePhoto.visitId !== 'N/A' ? (
                   <button
                     type="button"
@@ -1011,12 +1011,12 @@ export const GalleryModule: React.FC<GalleryModuleProps> = ({
                       setActivePhoto(null);
                       onOpenVisit(vid);
                     }}
-                    className="text-[#0066FF] dark:text-[#00C8FF] hover:underline font-mono truncate block text-left cursor-pointer"
+                    className="text-[#00C8FF] hover:underline font-mono truncate block text-left cursor-pointer"
                   >
                     {activePhoto.visitId}
                   </button>
                 ) : (
-                  <span className="text-[var(--text-primary)] font-mono truncate block">{activePhoto.visitId}</span>
+                  <span className="text-[#F1F5FF] font-mono truncate block">{activePhoto.visitId}</span>
                 )}
               </div>
             </div>

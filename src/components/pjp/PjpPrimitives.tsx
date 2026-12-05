@@ -268,10 +268,10 @@ export const CategoryMonogramBadge: React.FC<CategoryMonogramBadgeProps> = ({
 
   const palette =
     category === 'Edible Oil'
-      ? 'bg-[#6366F1]/15 dark:bg-[#6366F1]/22 border-[#6366F1]/40 dark:border-[#818CF8]/45 text-[#4F46E5] dark:text-[#818CF8]'
+      ? 'bg-[#6366F1]/22 border-[#818CF8]/45 text-[#818CF8]'
       : category === 'Flour'
-      ? 'bg-[#008DFF]/14 dark:bg-[#00C8FF]/18 border-[#008DFF]/40 dark:border-[#00C8FF]/45 text-[#0066FF] dark:text-[#00C8FF]'
-      : 'bg-[#F59E0B]/15 dark:bg-[#F59E0B]/20 border-[#D97706]/40 dark:border-[#FBBF24]/45 text-[#B45309] dark:text-[#FBBF24]';
+      ? 'bg-[#00C8FF]/18 border-[#00C8FF]/45 text-[#00C8FF]'
+      : 'bg-[#F59E0B]/20 border-[#FBBF24]/45 text-[#FBBF24]';
 
   const dims = size === 'sm' ? 'w-8 h-8 rounded-xl text-[11px]' : 'w-11 h-11 rounded-2xl text-xs';
 
@@ -367,10 +367,10 @@ export const VisionAiStatusCapsule: React.FC<VisionAiStatusCapsuleProps> = ({
     const stageLabel =
       (processingStage && VISION_STAGE_LABELS[processingStage]) || 'AI analysis in progress';
     return (
-      <div className="w-full rounded-2xl px-3.5 py-2 border border-[#008DFF]/50 bg-[#0066FF]/12 dark:bg-[#0066FF]/16 flex items-center justify-between gap-2 text-xs shadow-[0_0_20px_-6px_rgba(0,141,255,0.45)]">
+      <div className="w-full rounded-2xl px-3.5 py-2 border border-[#008DFF]/50 bg-[#0066FF]/16 flex items-center justify-between gap-2 text-xs shadow-[0_0_20px_-6px_rgba(0,141,255,0.45)]">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="w-5 h-5 rounded-full bg-[#008DFF]/20 dark:bg-[#008DFF]/25 border border-[#008DFF]/40 dark:border-[#00C8FF]/45 flex items-center justify-center shrink-0">
-            <Sparkles size={11} className="text-[#0066FF] dark:text-[#00C8FF]" />
+          <span className="w-5 h-5 rounded-full bg-[#008DFF]/25 border border-[#00C8FF]/45 flex items-center justify-center shrink-0">
+            <Sparkles size={11} className="text-[#00C8FF]" />
           </span>
           <span className="font-bold text-[var(--text-primary)] truncate">
             Vision AI <span className="text-[#008DFF] dark:text-[#00C8FF]">— {stageLabel}</span>

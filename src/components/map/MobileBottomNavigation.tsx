@@ -40,14 +40,14 @@ export const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
               aria-current={isActive ? 'page' : undefined}
               className={`min-h-[48px] w-full flex flex-col items-center justify-center gap-1 rounded-xl transition-colors cursor-pointer active:scale-95 ${
                 isActive
-                  ? 'text-[#0066FF] dark:text-[#38BDF8] bg-[#0066FF]/10 dark:bg-[#1685FF]/14'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  ? 'text-[#38BDF8] bg-[#1685FF]/14'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               <Icon size={20} strokeWidth={isActive ? 2.3 : 1.8} />
               <span
                 className={`text-[10.5px] leading-none tracking-wide ${
-                  isActive ? 'font-bold text-[#0066FF] dark:text-white' : 'font-medium'
+                  isActive ? 'font-bold text-white' : 'font-medium'
                 }`}
               >
                 {tab.label}

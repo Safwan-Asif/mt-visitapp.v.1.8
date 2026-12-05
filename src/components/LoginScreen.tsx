@@ -111,26 +111,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
     setError(null);
   };
 
-  const keyDownHandlerRef = React.useRef<(e: KeyboardEvent) => void>(() => {});
-  keyDownHandlerRef.current = (e: KeyboardEvent) => {
-    if (e.metaKey || e.ctrlKey || e.altKey || isSubmitting) return;
-    if (/^[0-9]$/.test(e.key)) {
-      e.preventDefault();
-      handleKeyPress(e.key);
-    } else if (e.key === 'Backspace') {
-      e.preventDefault();
-      handleDelete();
-    } else if (e.key === 'Enter' && pin.length === 4) {
-      e.preventDefault();
-      void attemptLogin(selectedExecutiveUsername, pin);
-    }
-  };
-
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || isSubmitting) return;
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        handleKeyPress(e.key);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        handleDelete();
+      } else if (e.key === 'Enter' && pin.length === 4) {
+        e.preventDefault();
+        void attemptLogin(selectedExecutiveUsername, pin);
+      }
+    };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  });
 
   return (
     <div className="ov-scope flex-1 w-full h-full overflow-y-auto flex flex-col justify-between md:justify-center p-4 md:p-8 select-none ov-atmospheric-canvas">

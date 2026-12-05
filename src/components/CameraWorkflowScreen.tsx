@@ -1823,59 +1823,38 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     return `${baySig}|${duplicateReviewStatus}`;
   }, [capturedBaySessions, duplicateReviewStatus]);
 
-  const panoramaAttemptedKeyRef = useRef<string>('');
-
   // Clear cached panoramas when leaving RESULTS step
   useEffect(() => {
     if (step !== 'RESULTS') {
-      panoramaAttemptedKeyRef.current = '';
-      setPanoramaCache((prev) =>
-        prev.signature || prev.annotatedUrl || prev.rawUrl
-          ? { signature: '', annotatedUrl: null, rawUrl: null }
-          : prev
-      );
+      if (panoramaCache.signature || panoramaCache.annotatedUrl || panoramaCache.rawUrl) {
+        setPanoramaCache({ signature: '', annotatedUrl: null, rawUrl: null });
+      }
     }
-  }, [step]);
+  }, [step, panoramaCache.signature, panoramaCache.annotatedUrl, panoramaCache.rawUrl]);
 
   // Build and cache the requested comparison variant (Raw vs Annotated) independently
   useEffect(() => {
     if (step !== 'RESULTS') return;
 
-    const attemptKey = `${panoramaSignature}|${showRawPhotoComparison ? 'raw' : 'ann'}`;
-    if (panoramaAttemptedKeyRef.current === attemptKey) return;
-    panoramaAttemptedKeyRef.current = attemptKey;
+    const currentEntry = panoramaCache.signature === panoramaSignature ? panoramaCache : null;
+    const desiredCached = showRawPhotoComparison
+      ? currentEntry?.rawUrl
+      : currentEntry?.annotatedUrl;
+
+    if (desiredCached) return;
 
     if (capturedBaySessions.length <= 1) {
       const single = capturedBaySessions[0];
       const url = showRawPhotoComparison
         ? single?.capturedPhotoUrl || single?.annotatedPhotoUrl || null
         : single?.annotatedPhotoUrl || single?.capturedPhotoUrl || null;
-      setPanoramaCache((prev) => {
-        const nextAnnotated =
-          prev.signature === panoramaSignature && showRawPhotoComparison
-            ? prev.annotatedUrl
-            : !showRawPhotoComparison
-            ? url
-            : prev.annotatedUrl;
-        const nextRaw =
-          prev.signature === panoramaSignature && !showRawPhotoComparison
-            ? prev.rawUrl
-            : showRawPhotoComparison
-            ? url
-            : prev.rawUrl;
-        if (
-          prev.signature === panoramaSignature &&
-          prev.annotatedUrl === nextAnnotated &&
-          prev.rawUrl === nextRaw
-        ) {
-          return prev;
-        }
-        return {
-          signature: panoramaSignature,
-          annotatedUrl: nextAnnotated,
-          rawUrl: nextRaw
-        };
-      });
+      setPanoramaCache((prev) => ({
+        signature: panoramaSignature,
+        annotatedUrl:
+          prev.signature === panoramaSignature && showRawPhotoComparison ? prev.annotatedUrl : !showRawPhotoComparison ? url : prev.annotatedUrl,
+        rawUrl:
+          prev.signature === panoramaSignature && !showRawPhotoComparison ? prev.rawUrl : showRawPhotoComparison ? url : prev.rawUrl
+      }));
       return;
     }
 
@@ -1941,7 +1920,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [step, capturedBaySessions, panoramaSignature, showRawPhotoComparison, duplicateReviewStatus]);
+  }, [step, capturedBaySessions, panoramaCache, panoramaSignature, showRawPhotoComparison, duplicateReviewStatus]);
 
   // Live preview of Planogram Compliance & OOS count for Screen 14 KPI tiles
   const livePlanogramMetrics = useMemo(() => {

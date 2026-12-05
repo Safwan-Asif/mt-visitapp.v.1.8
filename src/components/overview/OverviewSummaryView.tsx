@@ -348,9 +348,7 @@ export const OverviewSummaryView: React.FC<{
           subtitle={
             canonicalPlanogram.hasData
               ? `${canonicalPlanogram.evaluatedStores}/${canonicalPlanogram.totalPlannedStores} stores`
-              : canonicalPlanogram.activePlanogramTemplates > 0
-              ? `${canonicalPlanogram.activePlanogramTemplates} templates ready`
-              : 'No planograms'
+              : `${canonicalPlanogram.activePlanogramTemplates} templates ready`
           }
           provenance={
             canonicalPlanogram.liveAuditCount > 0

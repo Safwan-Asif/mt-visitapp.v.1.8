@@ -181,13 +181,13 @@ export const HelpSupportModule: React.FC<HelpSupportModuleProps> = ({
     switch (status) {
       case 'Completed':
       case 'Approved':
-        return 'bg-emerald-500/15 text-emerald-700 dark:text-[#22C55E] border-emerald-500/35';
+        return 'bg-[#22C55E]/15 text-[#22C55E] border-[#22C55E]/35';
       case 'Rejected':
-        return 'bg-rose-500/15 text-rose-700 dark:text-[#FF3B5C] border-rose-500/35';
+        return 'bg-[#FF3B5C]/15 text-[#FF3B5C] border-[#FF3B5C]/35';
       case 'Cancelled':
-        return 'bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/35';
+        return 'bg-slate-500/15 text-slate-400 border-slate-500/35';
       default:
-        return 'bg-amber-500/15 text-amber-700 dark:text-[#FFB800] border-amber-500/35';
+        return 'bg-[#FFB800]/15 text-[#FFB800] border-[#FFB800]/35';
     }
   };
 
@@ -225,10 +225,10 @@ export const HelpSupportModule: React.FC<HelpSupportModuleProps> = ({
               <div
                 className={`rounded-[12px] px-3.5 py-2.5 text-xs flex items-start gap-2 border ${
                   submitBanner.tone === 'ok'
-                    ? 'bg-emerald-500/12 border-emerald-500/40 text-emerald-700 dark:text-[#22C55E]'
+                    ? 'bg-[#22C55E]/12 border-[#22C55E]/40 text-[#22C55E]'
                     : submitBanner.tone === 'warn'
-                    ? 'bg-amber-500/12 border-amber-500/40 text-amber-700 dark:text-[#FFB800]'
-                    : 'bg-rose-500/12 border-rose-500/40 text-rose-700 dark:text-[#FF3B5C]'
+                    ? 'bg-[#FFB800]/12 border-[#FFB800]/40 text-[#FFB800]'
+                    : 'bg-[#FF3B5C]/12 border-[#FF3B5C]/40 text-[#FF3B5C]'
                 }`}
               >
                 {submitBanner.tone === 'ok' ? (

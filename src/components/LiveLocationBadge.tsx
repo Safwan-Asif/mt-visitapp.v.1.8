@@ -101,9 +101,7 @@ export const LiveLocationBadge: React.FC<LiveLocationBadgeProps> = ({
                 ? isDark
                   ? 'bg-[#0066FF]/20 text-[#00C8FF]'
                   : 'bg-[#0066FF]/12 text-[#0066FF]'
-                : isDark
-                ? 'bg-[#FFB800]/15 text-[#FFB800]'
-                : 'bg-amber-500/15 text-amber-700'
+                : 'bg-[#FFB800]/15 text-[#FFB800]'
             }`}
           >
             <MapPin size={15} />

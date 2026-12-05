@@ -41,7 +41,7 @@ export const MapFilterChips: React.FC<MapFilterChipsProps> = ({
             className={`min-h-[34px] px-1 rounded-xl text-[10px] sm:text-[10.5px] font-semibold flex items-center justify-center gap-1 transition-all cursor-pointer active:scale-95 border whitespace-nowrap ${
               isActive
                 ? 'btn-electric-blue border-[#008DFF]/80 shadow-[0_4px_16px_rgba(0,102,255,0.48)]'
-                : 'ov-panel text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[#008DFF]/50'
+                : 'ov-panel text-[#A5B8D5] hover:text-[#F1F5FF] hover:border-[#00C8FF]/45'
             }`}
           >
             {opt.dotColor && (
@@ -56,7 +56,7 @@ export const MapFilterChips: React.FC<MapFilterChipsProps> = ({
             {opt.id === 'all' && (
               <span
                 className={`text-[9.5px] ov-tabular px-1 rounded shrink-0 ${
-                  isActive ? 'bg-white/20 text-white' : 'ov-glass-recessed text-[var(--text-secondary)]'
+                  isActive ? 'bg-white/20 text-white' : 'ov-glass-recessed text-[#A5B8D5]'
                 }`}
               >
                 {counts[opt.id]}

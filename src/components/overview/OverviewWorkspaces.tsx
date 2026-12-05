@@ -1214,7 +1214,8 @@ export const ExecutionWorkspace: React.FC<{
                 No Planogram Audits Recorded Yet
               </div>
               <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-                Complete an outlet audit to stream canonical 85/70 Planogram scores{canonicalPlanogram.activePlanogramTemplates > 0 ? ` (${canonicalPlanogram.activePlanogramTemplates} templates active).` : '.'}
+                Complete an outlet audit to stream canonical 85/70 Planogram scores (
+                {canonicalPlanogram.activePlanogramTemplates} templates active).
               </p>
             </div>
             <button

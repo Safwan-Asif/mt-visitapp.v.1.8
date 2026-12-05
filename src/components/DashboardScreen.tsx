@@ -1391,9 +1391,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                   <div
                     className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
                       isProcessing
-                        ? isDark
-                          ? 'bg-[#FFB800]/16 text-[#FFB800]'
-                          : 'bg-amber-500/15 text-amber-700'
+                        ? 'bg-[#FFB800]/16 text-[#FFB800]'
                         : isDark
                         ? 'bg-[#22C55E]/18 text-[#22C55E]'
                         : 'bg-[#22C55E]/12 text-[#16A34A]'

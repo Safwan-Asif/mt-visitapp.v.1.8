@@ -406,40 +406,9 @@
 }
 
 /* =========================================================
-   Native <select> option fallback colors for Light & Dark
-   ========================================================= */
-select option {
-  background-color: #FFFFFF;
-  color: #0B1D36;
-}
-.dark select option {
-  background-color: #04152B;
-  color: #F1F5FF;
-}
-
-/* =========================================================
    MARVIZ AI — MT Field Sales Tactical Map Design Tokens
    ========================================================= */
 :root {
-  --map-glass-bg: rgba(255, 255, 255, 0.88);
-  --map-glass-strong: rgba(255, 255, 255, 0.96);
-  --map-glass-border: rgba(15, 41, 78, 0.14);
-  --map-glass-border-strong: rgba(0, 102, 255, 0.38);
-  --map-text-primary: #0B1D36;
-  --map-text-secondary: #435776;
-  --map-text-muted: #647D9E;
-  --map-blue: #0066FF;
-  --map-cyan: #008DFF;
-  --map-teal: #008DFF;
-  --map-green: #22C55E;
-  --map-amber: #FFB800;
-  --map-red: #EF4444;
-  --map-grey: #647D9E;
-  --map-cta-blue: #0066FF;
-  --map-cta-blue-hover: #008DFF;
-}
-
-.dark {
   --map-glass-bg: rgba(6, 28, 53, 0.84);
   --map-glass-strong: rgba(11, 37, 66, 0.94);
   --map-glass-border: rgba(16, 72, 120, 0.82);
@@ -450,32 +419,26 @@ select option {
   --map-blue: #0066FF;
   --map-cyan: #00C8FF;
   --map-teal: #008DFF;
+  --map-green: #22C55E;
+  --map-amber: #FFB800;
+  --map-red: #EF4444;
+  --map-grey: #647D9E;
+  --map-cta-blue: #0066FF;
+  --map-cta-blue-hover: #008DFF;
 }
 
 .marviz-glass {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.90) 0%, rgba(244, 247, 251, 0.94) 100%);
+  background: linear-gradient(180deg, rgba(8, 30, 58, 0.88) 0%, rgba(5, 21, 44, 0.92) 100%);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(15, 41, 78, 0.12);
-  box-shadow: 0 12px 28px -14px rgba(15, 41, 78, 0.22), 0 1px 0 0 rgba(255, 255, 255, 0.85) inset;
-}
-
-.dark .marviz-glass {
-  background: linear-gradient(180deg, rgba(8, 30, 58, 0.88) 0%, rgba(5, 21, 44, 0.92) 100%);
   border: 1px solid rgba(148, 185, 232, 0.14);
   box-shadow: 0 14px 32px -16px rgba(1, 7, 19, 0.90), 0 1px 0 0 rgba(0, 200, 255, 0.08) inset;
 }
 
 .marviz-glass-strong {
-  background: linear-gradient(165deg, rgba(255, 255, 255, 0.96) 0%, rgba(240, 245, 252, 0.98) 100%);
+  background: linear-gradient(165deg, rgba(11, 39, 72, 0.95) 0%, rgba(5, 22, 46, 0.97) 100%);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(0, 102, 255, 0.24);
-  box-shadow: 0 18px 36px -14px rgba(15, 41, 78, 0.28), 0 1px 0 0 rgba(255, 255, 255, 0.9) inset;
-}
-
-.dark .marviz-glass-strong {
-  background: linear-gradient(165deg, rgba(11, 39, 72, 0.95) 0%, rgba(5, 22, 46, 0.97) 100%);
   border: 1px solid rgba(0, 200, 255, 0.24);
   box-shadow: 0 18px 40px -16px rgba(0, 8, 24, 0.95), 0 1px 0 0 rgba(0, 200, 255, 0.14) inset;
 }
@@ -484,67 +447,31 @@ select option {
 .marviz-leaflet-container {
   width: 100%;
   height: 100%;
-  background-color: #E8EFF8;
+  background-color: #020813;
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240' fill='none'%3E%3Cpath d='M0 120 L120 0 M120 240 L240 120 M0 240 L240 0' stroke='rgba(0,102,255,0.06)' stroke-width='0.75'/%3E%3Cpath d='M0 48 Q60 22 120 48 T240 48' stroke='rgba(0,102,255,0.11)' stroke-width='1'/%3E%3Cpath d='M0 108 Q60 134 120 108 T240 108' stroke='rgba(0,141,255,0.09)' stroke-width='0.9'/%3E%3Cpath d='M0 168 Q60 144 120 168 T240 168' stroke='rgba(99,102,241,0.09)' stroke-width='0.9'/%3E%3Cpath d='M116 120 H124 M120 116 V124' stroke='rgba(0,102,255,0.20)' stroke-width='1'/%3E%3C/svg%3E"),
-    linear-gradient(160deg, #EDF2FA 0%, #E3ECF8 46%, #D9E5F5 78%, #EAEFF7 100%);
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240' fill='none'%3E%3Cpath d='M0 120 L120 0 M120 240 L240 120 M0 240 L240 0' stroke='rgba(56,189,248,0.065)' stroke-width='0.75'/%3E%3Cpath d='M0 48 Q60 22 120 48 T240 48' stroke='rgba(0,212,255,0.14)' stroke-width='1'/%3E%3Cpath d='M0 108 Q60 134 120 108 T240 108' stroke='rgba(20,184,166,0.12)' stroke-width='0.9'/%3E%3Cpath d='M0 168 Q60 144 120 168 T240 168' stroke='rgba(129,140,248,0.11)' stroke-width='0.9'/%3E%3Cpath d='M116 120 H124 M120 116 V124' stroke='rgba(0,212,255,0.28)' stroke-width='1'/%3E%3C/svg%3E"),
+    linear-gradient(160deg, #020813 0%, #051225 46%, #031B30 78%, #020916 100%);
   background-size: 240px 240px, 100% 100%;
   font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
   outline: none;
 }
 
-.dark .marviz-leaflet-container {
-  background-color: #020813;
-  background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240' fill='none'%3E%3Cpath d='M0 120 L120 0 M120 240 L240 120 M0 240 L240 0' stroke='rgba(56,189,248,0.065)' stroke-width='0.75'/%3E%3Cpath d='M0 48 Q60 22 120 48 T240 48' stroke='rgba(0,212,255,0.14)' stroke-width='1'/%3E%3Cpath d='M0 108 Q60 134 120 108 T240 108' stroke='rgba(20,184,166,0.12)' stroke-width='0.9'/%3E%3Cpath d='M0 168 Q60 144 120 168 T240 168' stroke='rgba(129,140,248,0.11)' stroke-width='0.9'/%3E%3Cpath d='M116 120 H124 M120 116 V124' stroke='rgba(0,212,255,0.28)' stroke-width='1'/%3E%3C/svg%3E"),
-    linear-gradient(160deg, #020813 0%, #051225 46%, #031B30 78%, #020916 100%);
-}
-
 .marviz-tiles-satellite .leaflet-tile-pane {
-  filter: brightness(0.95) contrast(1.04) saturate(0.96);
-}
-.dark .marviz-tiles-satellite .leaflet-tile-pane {
   filter: brightness(0.78) contrast(1.08) saturate(0.88);
 }
 
-/* Topographic terrain grading: crisp architectural light in Light Mode, dark inverted contour in Dark Mode */
+/* Call of Duty / GTA V style dark topographic terrain grading */
 .marviz-tiles-tactical-terrain .leaflet-tile-pane {
-  filter: brightness(0.98) contrast(1.06) saturate(0.92);
-}
-.dark .marviz-tiles-tactical-terrain .leaflet-tile-pane {
   filter: invert(93%) hue-rotate(194deg) brightness(0.84) contrast(1.24) saturate(0.55);
 }
 
-/* Street vector grading */
+/* Clean GTA V dark street vector grading */
 .marviz-tiles-tactical-dark .leaflet-tile-pane {
-  filter: brightness(1.04) contrast(1.1) saturate(1.02);
-}
-.dark .marviz-tiles-tactical-dark .leaflet-tile-pane {
   filter: brightness(1.08) contrast(1.16) saturate(1.05);
 }
 
 /* Subtle architectural contour & telemetry horizon overlay for GeoIntel map */
 .marviz-tactical-grid {
-  background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240' fill='none'%3E%3Cpath d='M0 120 L120 0 M120 240 L240 120 M0 240 L240 0' stroke='rgba(0,102,255,0.05)' stroke-width='0.75'/%3E%3Cpath d='M0 48 Q60 22 120 48 T240 48' stroke='rgba(0,102,255,0.08)' stroke-width='0.9'/%3E%3Cpath d='M0 168 Q60 144 120 168 T240 168' stroke='rgba(0,141,255,0.07)' stroke-width='0.85'/%3E%3Cpath d='M116 120 H124 M120 116 V124' stroke='rgba(0,102,255,0.16)' stroke-width='0.9'/%3E%3C/svg%3E"),
-    repeating-radial-gradient(
-      circle at 88% 12%,
-      transparent 0,
-      transparent 62px,
-      rgba(0, 102, 255, 0.04) 62px,
-      rgba(0, 102, 255, 0.04) 63px
-    ),
-    linear-gradient(
-      126deg,
-      transparent 20%,
-      rgba(0, 102, 255, 0.05) 39%,
-      rgba(16, 185, 129, 0.03) 45%,
-      transparent 66%
-    );
-  background-size: 240px 240px, 100% 100%, 100% 100%;
-}
-
-.dark .marviz-tactical-grid {
   background-image:
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240' fill='none'%3E%3Cpath d='M0 120 L120 0 M120 240 L240 120 M0 240 L240 0' stroke='rgba(56,189,248,0.06)' stroke-width='0.75'/%3E%3Cpath d='M0 48 Q60 22 120 48 T240 48' stroke='rgba(0,212,255,0.12)' stroke-width='0.9'/%3E%3Cpath d='M0 168 Q60 144 120 168 T240 168' stroke='rgba(20,184,166,0.10)' stroke-width='0.85'/%3E%3Cpath d='M116 120 H124 M120 116 V124' stroke='rgba(0,212,255,0.22)' stroke-width='0.9'/%3E%3C/svg%3E"),
     repeating-radial-gradient(
@@ -561,32 +488,26 @@ select option {
       rgba(16, 185, 129, 0.05) 45%,
       transparent 66%
     );
+  background-size: 240px 240px, 100% 100%, 100% 100%;
 }
 
 .marviz-leaflet-container .leaflet-control-attribution {
-  background: rgba(255, 255, 255, 0.85) !important;
-  color: rgba(51, 65, 85, 0.88) !important;
+  background: rgba(7, 17, 31, 0.78) !important;
+  color: rgba(203, 213, 225, 0.86) !important;
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   font-size: 9px !important;
   line-height: 1.25 !important;
   padding: 2px 6px !important;
   border-radius: 6px 0 0 0;
-  border-top: 1px solid rgba(15, 41, 78, 0.14);
-  border-left: 1px solid rgba(15, 41, 78, 0.14);
+  border-top: 1px solid rgba(56, 189, 248, 0.16);
+  border-left: 1px solid rgba(56, 189, 248, 0.16);
   max-width: 68vw;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   margin-bottom: calc(74px + env(safe-area-inset-bottom, 0px)) !important;
   z-index: 390 !important;
-}
-
-.dark .marviz-leaflet-container .leaflet-control-attribution {
-  background: rgba(7, 17, 31, 0.78) !important;
-  color: rgba(203, 213, 225, 0.86) !important;
-  border-top: 1px solid rgba(56, 189, 248, 0.16);
-  border-left: 1px solid rgba(56, 189, 248, 0.16);
 }
 
 @media (min-width: 768px) {
@@ -596,9 +517,6 @@ select option {
 }
 
 .marviz-leaflet-container .leaflet-control-attribution a {
-  color: #0066FF !important;
-}
-.dark .marviz-leaflet-container .leaflet-control-attribution a {
   color: #7dd3fc !important;
 }
 

@@ -346,12 +346,6 @@ const PjpRouteAdapter: React.FC<PjpRouteAdapterProps> = ({
   const navigate = useNavigate();
   const location = useLocation();
 
-  const pjpFilterParam = (searchParams.get('filter') || '').toUpperCase();
-  const requestedFilter = useMemo(
-    () => (pjpFilterParam === 'PENDING' ? { value: 'PENDING' as const, nonce: 1 } : null),
-    [pjpFilterParam]
-  );
-
   if (routeStage === 'route' && !isValidPjpRouteId(routeId)) {
     return (
       <RouteNotFoundScreen
@@ -362,6 +356,9 @@ const PjpRouteAdapter: React.FC<PjpRouteAdapterProps> = ({
       />
     );
   }
+  const pjpFilterParam = (searchParams.get('filter') || '').toUpperCase();
+  const requestedFilter =
+    pjpFilterParam === 'PENDING' ? { value: 'PENDING' as const, nonce: 1 } : null;
 
   return (
     <PJPScreen

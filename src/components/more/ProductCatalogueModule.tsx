@@ -39,7 +39,7 @@ const PackshotFrame: React.FC<{ sku: ProductMasterRecord; large?: boolean }> = (
   if (sku.packshotUrl) {
     return (
       <div
-        className={`relative w-full ${frameClass} rounded-[12px] overflow-hidden border border-[var(--border-glass)] bg-[#EBF1FA] dark:bg-[#04152B] flex items-center justify-center`}
+        className={`relative w-full ${frameClass} rounded-[12px] overflow-hidden border border-[#104878]/50 bg-[#04152B] flex items-center justify-center`}
       >
         <ResilientDriveImage
           src={sku.packshotUrl}
@@ -52,7 +52,7 @@ const PackshotFrame: React.FC<{ sku: ProductMasterRecord; large?: boolean }> = (
 
   return (
     <div
-      className={`relative w-full ${frameClass} rounded-[12px] overflow-hidden border border-[var(--border-glass)] bg-gradient-to-br from-[#EBF1FA] via-[#F4F8FD] to-[#E2ECF8] dark:from-[#061C35] dark:via-[#0B2542] dark:to-[#04152B] flex flex-col items-center justify-center gap-1.5 text-center px-3`}
+      className={`relative w-full ${frameClass} rounded-[12px] overflow-hidden border border-[#104878]/40 bg-gradient-to-br from-[#061C35] via-[#0B2542] to-[#04152B] flex flex-col items-center justify-center gap-1.5 text-center px-3`}
     >
       <div
         className="w-10 h-10 rounded-[10px] border flex items-center justify-center"
@@ -61,12 +61,12 @@ const PackshotFrame: React.FC<{ sku: ProductMasterRecord; large?: boolean }> = (
           backgroundColor: `${sku.brandColor || '#008DFF'}22`
         }}
       >
-        <Package size={18} style={{ color: sku.brandColor || '#008DFF' }} />
+        <Package size={18} style={{ color: sku.brandColor || '#00C8FF' }} />
       </div>
-      <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+      <span className="text-[10px] font-bold uppercase tracking-wider text-[#A5B8D5]">
         {sku.brand || 'QFI'} · {sku.packSize || 'No Packshot'}
       </span>
-      <span className="text-[9px] text-[var(--text-muted)]">Official packshot URL not uploaded</span>
+      <span className="text-[9px] text-[#647D9E]">Official packshot URL not uploaded</span>
     </div>
   );
 };
@@ -459,7 +459,7 @@ export const ProductCatalogueModule: React.FC<ProductCatalogueModuleProps> = ({
               </div>
             ) : filtered.length === 0 ? (
               <div className="cockpit-panel rounded-[16px] p-8 text-center space-y-2">
-                <BookOpen size={24} className="mx-auto text-amber-600 dark:text-[#FFB800]" />
+                <BookOpen size={24} className="mx-auto text-[#FFB800]" />
                 <p className="font-heading text-lg font-bold uppercase text-[var(--text-primary)]">
                   No Matching SKUs
                 </p>
