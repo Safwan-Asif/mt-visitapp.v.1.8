@@ -54,7 +54,7 @@ export const ALL_EXECUTIVE_PROFILES: ExecutiveProfile[] = [
     "username": "safwan_asif",
     "repId": "#19",
     "territory": "Qatar Modern Trade",
-    "role": "Senior Merchandiser Executive"
+    "role": "Senior Executive"
   },
   {
     "name": "SHYJU PUTHALATH KUNIYIL",
