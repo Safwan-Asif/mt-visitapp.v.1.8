@@ -73,7 +73,7 @@ Follow these steps to set up the new Google Sheet and Google Apps Script Web App
 1. In the Apps Script left sidebar, click the **Gear icon (Project Settings)**.
 2. Scroll down to **Script Properties** &rarr; click **Edit script properties** &rarr; **Add script property**.
    - **Property**: `API_KEY`
-   - **Value**: `mta_secret_key_2026` (or any custom secret key)
+   - **Value**: A unique, randomly generated secret. If setup already created one, use that value.
 3. Click **Save script properties**.
 
 ---
@@ -114,7 +114,7 @@ Set the following in `.env` or in the server configuration:
 ```env
 USE_SHEETS_V2="true"
 SHEETS_V2_URL="https://script.google.com/macros/s/YOUR_DEPLOYED_URL/exec"
-SHEETS_V2_API_KEY="mta_secret_key_2026"
+SHEETS_V2_API_KEY="YOUR_SCRIPT_PROPERTY_API_KEY"
 ```
 
 To switch back to the old Sheet at any time, simply set `USE_SHEETS_V2="false"`.
