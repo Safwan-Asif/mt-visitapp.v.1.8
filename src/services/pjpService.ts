@@ -122,24 +122,16 @@ function hydratePjpFromStorage(): LivePjpDataset | null {
 
 export function getFallbackPjpDataset(): LivePjpDataset {
   return {
-    visits: PJP_SCHEDULE_VISITS,
-    masterOutlets: MASTER_PJP_OUTLETS,
+    visits: [],
+    masterOutlets: [],
     customerMaster: [],
     assignments: [],
     scheduleRows: [],
-    executives: ALL_EXECUTIVE_PROFILES.map((e, idx) => ({
-      repRoster: String(idx + 1),
-      repId: e.repId,
-      rawRepId: String(e.repId || '').replace(/^#/, ''),
-      name: e.name,
-      username: e.username,
-      territory: e.territory,
-      role: e.role
-    })),
+    executives: [],
     sheet2Visits: [],
     sheet2Audits: [],
     fetchedAt: 0,
-    source: 'static_fallback'
+    source: 'empty'
   };
 }
 
