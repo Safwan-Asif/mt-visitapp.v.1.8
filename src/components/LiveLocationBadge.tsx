@@ -13,8 +13,8 @@ interface LiveLocationBadgeProps {
 
 export const LiveLocationBadge: React.FC<LiveLocationBadgeProps> = ({
   outletName,
-  targetLatitude = 25.2854,
-  targetLongitude = 51.531,
+  targetLatitude,
+  targetLongitude,
   onLocationCaptured,
   compact = false
 }) => {
@@ -52,13 +52,18 @@ export const LiveLocationBadge: React.FC<LiveLocationBadgeProps> = ({
     return () => unsubscribe();
   }, [targetLatitude, targetLongitude]);
 
-  const currentLat = location?.latitude ?? targetLatitude;
-  const currentLng = location?.longitude ?? targetLongitude;
+  const currentLat =
+    location?.latitude ??
+    (typeof targetLatitude === 'number' && Number.isFinite(targetLatitude) ? targetLatitude : null);
+  const currentLng =
+    location?.longitude ??
+    (typeof targetLongitude === 'number' && Number.isFinite(targetLongitude) ? targetLongitude : null);
+  const hasCoords = currentLat !== null && currentLng !== null;
   const isGps = location?.source === 'device_gps';
   const accuracy = location?.accuracyMeters || 4;
   const distMeters = location?.distanceFromOutletMeters;
 
-  const mapsUrl = `https://www.google.com/maps?q=${currentLat},${currentLng}`;
+  const mapsUrl = hasCoords ? `https://www.google.com/maps?q=${currentLat},${currentLng}` : '';
 
   if (compact) {
     return (
@@ -72,21 +77,27 @@ export const LiveLocationBadge: React.FC<LiveLocationBadgeProps> = ({
         }`}
       >
         <Navigation size={11} className={isRefreshing ? 'animate-spin' : ''} />
-        <span className="font-mono font-bold tabular-nums">
-          {currentLat.toFixed(4)}°N, {currentLng.toFixed(4)}°E
-        </span>
-        <span className="opacity-75 tabular-nums">
-          ({isGps ? `±${accuracy}m` : 'Mapped'})
-        </span>
-        <a
-          href={mapsUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="hover:underline flex items-center ml-0.5 font-bold"
-          title="Open in Google Maps"
-        >
-          <ExternalLink size={9} />
-        </a>
+        {hasCoords ? (
+          <>
+            <span className="font-mono font-bold tabular-nums">
+              {currentLat.toFixed(4)}°N, {currentLng.toFixed(4)}°E
+            </span>
+            <span className="opacity-75 tabular-nums">
+              ({isGps ? `±${accuracy}m` : 'Mapped'})
+            </span>
+            <a
+              href={mapsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:underline flex items-center ml-0.5 font-bold"
+              title="Open in Google Maps"
+            >
+              <ExternalLink size={9} />
+            </a>
+          </>
+        ) : (
+          <span className="font-mono font-bold">GPS Unavailable</span>
+        )}
       </div>
     );
   }
@@ -101,14 +112,16 @@ export const LiveLocationBadge: React.FC<LiveLocationBadgeProps> = ({
                 ? isDark
                   ? 'bg-[#0066FF]/20 text-[#00C8FF]'
                   : 'bg-[#0066FF]/12 text-[#0066FF]'
-                : 'bg-[#FFB800]/15 text-[#FFB800]'
+                : isDark
+                ? 'bg-[#FFB800]/15 text-[#FFB800]'
+                : 'bg-amber-500/15 text-amber-700'
             }`}
           >
             <MapPin size={15} />
           </div>
           <div className="min-w-0">
             <h4 className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-primary)] truncate">
-              Exact GPS Coordinates &middot; {isGps ? 'Live GPS' : 'Store Mapped'}
+              Exact GPS Coordinates &middot; {isGps ? 'Live GPS' : hasCoords ? 'Store Mapped' : 'Unavailable'}
             </h4>
             <p className="text-[11px] text-[var(--text-secondary)] truncate">{outletName}</p>
           </div>
@@ -132,7 +145,7 @@ export const LiveLocationBadge: React.FC<LiveLocationBadgeProps> = ({
             Latitude
           </span>
           <span className="text-xs font-extrabold text-[var(--accent-primary)] tabular-nums">
-            {currentLat.toFixed(6)}° N
+            {currentLat !== null ? `${currentLat.toFixed(6)}° N` : 'Unavailable'}
           </span>
         </div>
 
@@ -141,7 +154,7 @@ export const LiveLocationBadge: React.FC<LiveLocationBadgeProps> = ({
             Longitude
           </span>
           <span className="text-xs font-extrabold text-[var(--accent-primary)] tabular-nums">
-            {currentLng.toFixed(6)}° E
+            {currentLng !== null ? `${currentLng.toFixed(6)}° E` : 'Unavailable'}
           </span>
         </div>
       </div>
@@ -152,19 +165,23 @@ export const LiveLocationBadge: React.FC<LiveLocationBadgeProps> = ({
           <span className="tabular-nums">
             {isGps
               ? `Precision: ±${accuracy}m${distMeters !== undefined ? ` (${distMeters}m away)` : ''}`
-              : 'Store Gondola fallback active'}
+              : hasCoords
+              ? 'Store Gondola fallback active'
+              : 'Device GPS unavailable'}
           </span>
         </div>
 
-        <a
-          href={mapsUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-[var(--accent-primary)] font-bold flex items-center gap-1 hover:underline"
-        >
-          <span>Google Maps</span>
-          <ExternalLink size={10} />
-        </a>
+        {hasCoords && (
+          <a
+            href={mapsUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[var(--accent-primary)] font-bold flex items-center gap-1 hover:underline"
+          >
+            <span>Google Maps</span>
+            <ExternalLink size={10} />
+          </a>
+        )}
       </div>
     </div>
   );

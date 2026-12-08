@@ -28,57 +28,46 @@ declare global {
 export const SESSION_COOKIE_NAME = 'marviz_session';
 export const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 
-// Ephemeral per-process fallback secret when SESSION_SECRET & deployment env are unset (never hardcoded)
+// Ephemeral per-process dev-only fallback secret when running locally without SESSION_SECRET
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 const EPHEMERAL_SHEET_PIN_SALT = crypto.randomBytes(16).toString('hex');
 
 const revokedTokenJtis = new Map<string, number>();
-let cachedDeploymentSigningKey: string | null = null;
+
+export function isAuthProductionRuntime(): boolean {
+  return process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';
+}
+
+export function hasValidProductionSessionSecret(): boolean {
+  const configured = (process.env.SESSION_SECRET || '').trim();
+  return configured.length >= 32;
+}
 
 function getSessionSigningKey(): string {
   const configured = (process.env.SESSION_SECRET || '').trim();
-  if (configured) return configured;
-  if (cachedDeploymentSigningKey) return cachedDeploymentSigningKey;
-
-  const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
-  if (isVercel) {
-    // Derive a stable per-deployment key across concurrent Vercel serverless instances from runtime env
-    const material = [
-      process.env.VERCEL_DEPLOYMENT_ID,
-      process.env.VERCEL_GIT_COMMIT_SHA,
-      process.env.VERCEL_PROJECT_PRODUCTION_URL,
-      process.env.VERCEL_URL,
-      process.env.AWS_LAMBDA_FUNCTION_NAME,
-      process.env.ADMIN_CONFIG_SECRET,
-      process.env.SHEETS_V2_API_KEY,
-      process.env.GOOGLE_MAPS_API_KEY,
-      process.env.GEMINI_API_KEY,
-      process.env.APP_URL
-    ]
-      .filter((v): v is string => Boolean(v && v.trim()))
-      .join('|');
-
-    if (material) {
-      const runtimeSalt = `${process.env.VERCEL_ENV || 'vercel'}:${process.cwd()}`;
-      cachedDeploymentSigningKey = crypto
-        .createHmac('sha256', runtimeSalt)
-        .update(material)
-        .digest('hex');
-      return cachedDeploymentSigningKey;
+  if (configured) {
+    if (isAuthProductionRuntime() && configured.length < 32) {
+      throw new Error('SESSION_SECRET must be at least 32 characters in production.');
     }
+    return configured;
   }
-
+  if (isAuthProductionRuntime()) {
+    throw new Error('SESSION_SECRET is required in production.');
+  }
   return EPHEMERAL_SESSION_SECRET;
 }
 
 function getSheetPinSalt(): string {
-  const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
-  if (isVercel || (process.env.SESSION_SECRET || '').trim()) {
+  const configured = (process.env.SESSION_SECRET || '').trim();
+  if (configured) {
     return crypto
-      .createHmac('sha256', getSessionSigningKey())
+      .createHmac('sha256', configured)
       .update('qfi-sheet-pin-salt-v1')
       .digest('hex')
       .slice(0, 32);
+  }
+  if (isAuthProductionRuntime()) {
+    throw new Error('SESSION_SECRET is required for PIN verification in production.');
   }
   return EPHEMERAL_SHEET_PIN_SALT;
 }
@@ -140,7 +129,7 @@ export function verifyCredentialScrypt(candidate: string, storedScryptHash: stri
 }
 
 /**
- * Optional JSON map from env: EXEC_PIN_HASHES_JSON='{"safwan_asif":"scrypt$..."}'
+ * Optional JSON map from env: EXEC_PIN_HASHES_JSON='{"username":"scrypt$..."}'
  */
 export function getEnvConfiguredPinHash(username: string): string {
   const raw = (process.env.EXEC_PIN_HASHES_JSON || '').trim();
@@ -159,15 +148,13 @@ export function getEnvConfiguredPinHash(username: string): string {
 }
 
 export function isDemoLoginEnabled(): boolean {
-  const explicit = (process.env.ALLOW_DEMO_LOGIN || '').trim().toLowerCase();
-  if (explicit === 'true') return true;
-  if (explicit === 'false') return false;
-  // Default: allowed only in local development environments (never production or Vercel preview)
   const isProdOrPreview =
     process.env.VERCEL_ENV === 'production' ||
     process.env.VERCEL_ENV === 'preview' ||
     process.env.NODE_ENV === 'production';
-  return !isProdOrPreview;
+  if (isProdOrPreview) return false;
+  const explicit = (process.env.ALLOW_DEMO_LOGIN || '').trim().toLowerCase();
+  return explicit === 'true';
 }
 
 // ============================================================================
@@ -329,10 +316,10 @@ export function verifySessionToken(token: string | undefined | null): VerifiedAu
   const [, payloadB64, sigB64] = parts;
   if (!payloadB64 || !sigB64) return null;
 
-  const expectedSig = signTokenSegment(payloadB64);
-  if (!timingSafeStringEqual(sigB64, expectedSig)) return null;
-
   try {
+    const expectedSig = signTokenSegment(payloadB64);
+    if (!timingSafeStringEqual(sigB64, expectedSig)) return null;
+
     const parsed = JSON.parse(base64UrlDecode(payloadB64)) as VerifiedAuthSession;
     if (!parsed || !parsed.username || !parsed.role || !parsed.jti) return null;
     const nowSec = Math.floor(Date.now() / 1000);
@@ -442,12 +429,14 @@ function getTrustedProductionHosts(expectedHost: string): Set<string> {
   const hosts = new Set<string>();
   if (expectedHost) hosts.add(expectedHost.toLowerCase());
   const candidates = [
-    'https://mt-visitapp-v-1-8.vercel.app',
     process.env.APP_URL,
+    ...(process.env.TRUSTED_APP_ORIGINS ? process.env.TRUSTED_APP_ORIGINS.split(',') : []),
     process.env.VERCEL_PROJECT_PRODUCTION_URL
-      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.replace(/^https?:\/\//i, '')}`
       : '',
-    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : ''
+    process.env.VERCEL_URL
+      ? `https://${process.env.VERCEL_URL.replace(/^https?:\/\//i, '')}`
+      : ''
   ];
   for (const raw of candidates) {
     if (!raw || !raw.trim()) continue;

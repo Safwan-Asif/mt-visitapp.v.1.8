@@ -458,7 +458,7 @@ const ResolvedEvidenceImage: React.FC<{
 
   if (isDriveUrl && isResolving) {
     return (
-      <div className="flex flex-col items-center justify-center p-6 text-slate-300 text-xs">
+      <div className="flex flex-col items-center justify-center p-6 text-[var(--text-secondary)] text-xs">
         Loading shelf image…
       </div>
     );
@@ -527,13 +527,19 @@ export const ShelfEvidenceViewerModal: React.FC<{
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[90] flex flex-col bg-[#020D1F]/96 text-[#F5F7FA] backdrop-blur-2xl"
+      className={`fixed inset-0 z-[90] flex flex-col backdrop-blur-2xl ${
+        isDark ? 'bg-[#020D1F]/96 text-[#F5F7FA]' : 'bg-[#F4F7FB]/98 text-[#0B1D36]'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label={`Shelf Evidence Viewer for ${payload.outletName} ${payload.category}`}
     >
       {/* Top Bar */}
-      <div className="px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
+      <div
+        className={`px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] border-b flex items-center justify-between gap-3 shrink-0 ${
+          isDark ? 'border-white/10' : 'border-[#D5E2F2]'
+        }`}
+      >
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h3 className="font-heading text-lg sm:text-xl font-bold truncate">
@@ -541,7 +547,7 @@ export const ShelfEvidenceViewerModal: React.FC<{
             </h3>
             <ProvenanceInline label={prov.text} tone={prov.tone} />
           </div>
-          <p className="text-[11px] text-[#A4B8D4] ov-tabular truncate">
+          <p className={`text-[11px] ov-tabular truncate ${isDark ? 'text-[#A4B8D4]' : 'text-[#435776]'}`}>
             {payload.sapCode ? `SAP ${payload.sapCode} · ` : ''}
             Audited {payload.lastAuditLabel}
           </p>
@@ -551,16 +557,22 @@ export const ShelfEvidenceViewerModal: React.FC<{
           type="button"
           onClick={onClose}
           aria-label="Close evidence viewer"
-          className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/15 flex items-center justify-center cursor-pointer shrink-0"
+          className={`w-10 h-10 rounded-full flex items-center justify-center cursor-pointer shrink-0 ${
+            isDark ? 'bg-white/10 hover:bg-white/15' : 'bg-[#0066FF]/10 hover:bg-[#0066FF]/18 text-[#0B1D36]'
+          }`}
         >
           <X size={18} />
         </button>
       </div>
 
       {/* Mode Switcher Tabs (Only tabs with verified images) */}
-      <div className="px-4 py-2.5 flex items-center justify-between gap-3 border-b border-white/[0.07] shrink-0">
+      <div
+        className={`px-4 py-2.5 flex items-center justify-between gap-3 border-b shrink-0 ${
+          isDark ? 'border-white/[0.07]' : 'border-[#D5E2F2]'
+        }`}
+      >
         {availableTabs.length > 0 ? (
-          <div className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.06]">
+          <div className={`flex items-center gap-1 p-1 rounded-xl ${isDark ? 'bg-white/[0.06]' : 'bg-black/[0.05]'}`}>
             {availableTabs.map((t) => (
               <button
                 key={t.id}
@@ -573,7 +585,9 @@ export const ShelfEvidenceViewerModal: React.FC<{
                 className={`min-h-[36px] px-3 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
                   activeTab?.id === t.id
                     ? 'btn-electric-blue text-white'
-                    : 'text-[#A4B8D4] hover:text-white'
+                    : isDark
+                    ? 'text-[#A4B8D4] hover:text-white'
+                    : 'text-[#435776] hover:text-[#0B1D36]'
                 }`}
               >
                 {t.label}
@@ -581,7 +595,7 @@ export const ShelfEvidenceViewerModal: React.FC<{
             ))}
           </div>
         ) : (
-          <span className="text-xs text-[#A4B8D4]">
+          <span className={`text-xs ${isDark ? 'text-[#A4B8D4]' : 'text-[#435776]'}`}>
             No shelf photo captured for {payload.category}
           </span>
         )}
@@ -594,7 +608,9 @@ export const ShelfEvidenceViewerModal: React.FC<{
               if (zoom <= 1.5) setPan({ x: 0, y: 0 });
             }}
             aria-label="Zoom out"
-            className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer ${
+              isDark ? 'bg-white/10 hover:bg-white/15' : 'bg-black/[0.06] hover:bg-black/10 text-[#0B1D36]'
+            }`}
           >
             <Minus size={14} />
           </button>
@@ -605,7 +621,9 @@ export const ShelfEvidenceViewerModal: React.FC<{
             type="button"
             onClick={() => setZoom((z) => Math.min(3.5, Number((z + 0.5).toFixed(1))))}
             aria-label="Zoom in"
-            className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer ${
+              isDark ? 'bg-white/10 hover:bg-white/15' : 'bg-black/[0.06] hover:bg-black/10 text-[#0B1D36]'
+            }`}
           >
             <Plus size={14} />
           </button>
@@ -616,7 +634,9 @@ export const ShelfEvidenceViewerModal: React.FC<{
                 setZoom(1);
                 setPan({ x: 0, y: 0 });
               }}
-              className="min-h-[36px] px-2.5 rounded-xl bg-white/10 text-[11px] font-bold cursor-pointer"
+              className={`min-h-[36px] px-2.5 rounded-xl text-[11px] font-bold cursor-pointer ${
+                isDark ? 'bg-white/10' : 'bg-black/[0.06] text-[#0066FF]'
+              }`}
             >
               Reset
             </button>
@@ -665,40 +685,48 @@ export const ShelfEvidenceViewerModal: React.FC<{
             }}
           />
         ) : (
-          <div className="max-w-sm rounded-3xl border border-white/10 bg-white/[0.04] p-6 text-center space-y-2">
-            <Camera size={24} className="mx-auto text-[#00C8FF] opacity-80" />
+          <div
+            className={`max-w-sm rounded-3xl border p-6 text-center space-y-2 ${
+              isDark ? 'border-white/10 bg-white/[0.04]' : 'border-[#D5E2F2] bg-white/85'
+            }`}
+          >
+            <Camera size={24} className="mx-auto text-[#0066FF] dark:text-[#00C8FF] opacity-80" />
             <div className="text-sm font-bold">
               No {payload.category} photo captured
             </div>
-            <p className="text-xs text-[#A4B8D4]">
-              Complete a live {payload.category} audit at {payload.branch} to inspect Original and AI Annotated shelf imagery here.
+            <p className={`text-xs ${isDark ? 'text-[#A4B8D4]' : 'text-[#435776]'}`}>
+              Complete a live {payload.category} audit at {payload.branch} to inspect AI Annotated shelf imagery here.
             </p>
           </div>
         )}
       </div>
 
       {/* Bottom Glass Telemetry Strip */}
-      <div className="px-4 py-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t border-white/10 bg-[#04152B]/90 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs ov-tabular shrink-0">
+      <div
+        className={`px-4 py-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs ov-tabular shrink-0 ${
+          isDark ? 'border-white/10 bg-[#04152B]/90' : 'border-[#D5E2F2] bg-white/95'
+        }`}
+      >
         <div>
-          <div className="text-[10px] text-[#A4B8D4]">Category SOS</div>
+          <div className={`text-[10px] ${isDark ? 'text-[#A4B8D4]' : 'text-[#647D9E]'}`}>Category SOS</div>
           <div className="font-bold text-sm mt-0.5">
             {payload.sosPct !== null ? `${payload.sosPct}%` : 'No data'}
           </div>
         </div>
         <div>
-          <div className="text-[10px] text-[#A4B8D4]">Planogram Score</div>
+          <div className={`text-[10px] ${isDark ? 'text-[#A4B8D4]' : 'text-[#647D9E]'}`}>Planogram Score</div>
           <div className="font-bold text-sm mt-0.5">
             {payload.complianceScore !== null ? `${payload.complianceScore}%` : 'Not scored'}
           </div>
         </div>
         <div>
-          <div className="text-[10px] text-[#A4B8D4]">Missing Planned Brands</div>
-          <div className="font-bold text-sm mt-0.5 truncate text-amber-400">
+          <div className={`text-[10px] ${isDark ? 'text-[#A4B8D4]' : 'text-[#647D9E]'}`}>Missing Planned Brands</div>
+          <div className={`font-bold text-sm mt-0.5 truncate ${isDark ? 'text-amber-400' : 'text-amber-600'}`}>
             {payload.missingBrands.length > 0 ? payload.missingBrands.join(', ') : 'None flagged'}
           </div>
         </div>
         <div>
-          <div className="text-[10px] text-[#A4B8D4]">Unmapped Detections</div>
+          <div className={`text-[10px] ${isDark ? 'text-[#A4B8D4]' : 'text-[#647D9E]'}`}>Unmapped Detections</div>
           <div className="font-bold text-sm mt-0.5 truncate">
             {payload.unmappedBrands.length > 0 ? payload.unmappedBrands.join(', ') : 'None'}
           </div>

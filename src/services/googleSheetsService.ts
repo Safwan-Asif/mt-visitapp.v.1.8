@@ -1,18 +1,21 @@
-import { sendAuditToSheetWriteN8n, validateHttpsDriveUrl } from './n8nService';
+import { validateHttpsDriveUrl } from './n8nService';
 import { PlanogramComplianceResult } from '../types';
-import { getDohaDateKey, getDohaTimeKey } from '../utils/dohaTime';
+import { getDohaClockShort, getDohaDateKey, getDohaTimeKey } from '../utils/dohaTime';
 import { resolveQuestionnairePhotoUrlsForPayload } from '../utils/photoStorage';
 import { apiFetch } from '../utils/authSession';
+import { getLegacyAppsScriptUrl } from '../config/env';
 
-// Target Google Sheet & Drive Folder provided by user for Audits
-export const TARGET_SPREADSHEET_ID = '1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8';
-export const TARGET_SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8/edit?usp=sharing';
-export const TARGET_DRIVE_FOLDER_ID = '19gOKo7bgAMoB4zu_DBSbodeEr_wMGJCL';
-export const TARGET_DRIVE_FOLDER_URL = 'https://drive.google.com/drive/folders/19gOKo7bgAMoB4zu_DBSbodeEr_wMGJCL?usp=sharing';
+export const TARGET_SPREADSHEET_ID = '';
+export const TARGET_SPREADSHEET_URL = '';
+export const TARGET_DRIVE_FOLDER_ID = '';
+export const TARGET_DRIVE_FOLDER_URL = '';
 
-// Master PJP Journey Plan Google Sheet (canonical unified ID)
-export const PJP_SPREADSHEET_ID = '1utP_XvGTmAmduJOujPZO31BWVnd9kRV1lez-8Wh5FTI';
-export const PJP_SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/1utP_XvGTmAmduJOujPZO31BWVnd9kRV1lez-8Wh5FTI/edit?usp=sharing';
+export const PJP_SPREADSHEET_ID = '';
+export const PJP_SPREADSHEET_URL = '';
+
+export const getTargetSpreadsheetUrl = (): string => '';
+export const getTargetDriveFolderUrl = (): string => '';
+export const getPjpSpreadsheetUrl = (): string => '';
 
 import {
   toDirectDriveImageUrl,
@@ -71,9 +74,9 @@ export interface AuditSheetRowPayload {
   originalAiCounts?: Record<string, number>;
   discrepancyLog?: string;
   unmappedRemark?: string;
-  latitude?: number;
-  longitude?: number;
-  locationSource?: 'device_gps' | 'outlet_fallback';
+  latitude?: number | null;
+  longitude?: number | null;
+  locationSource?: 'device_gps' | 'outlet_fallback' | 'unavailable';
   priceTagOk: boolean;
   posmShelfSticker: boolean;
   posmWobblers: boolean;
@@ -141,6 +144,13 @@ export async function sendAuditToAppsScriptProxy(
   };
 
   try {
+    const resolvedLocationSource =
+      auditInput.locationSource ||
+      (typeof auditInput.latitude === 'number' && typeof auditInput.longitude === 'number'
+        ? 'device_gps'
+        : 'unavailable');
+    payload.LocationSource = resolvedLocationSource;
+
     const response = await apiFetch('/api/sheets/apps-script-proxy', {
       method: 'POST',
       headers: {
@@ -148,7 +158,7 @@ export async function sendAuditToAppsScriptProxy(
       },
       body: JSON.stringify({
         payload,
-        appsScriptUrl: appsScriptEndpointUrl || (import.meta as any).env?.VITE_APPS_SCRIPT_URL || ''
+        appsScriptUrl: appsScriptEndpointUrl || getLegacyAppsScriptUrl() || ''
       })
     });
 
@@ -178,135 +188,27 @@ export async function sendAuditToAppsScriptProxy(
 
 /**
  * Automatically logs an audit record to the Google Sheet and Drive Folder.
- * 1. If Google Workspace Access Token is available, directly uploads image to Google Drive folder 19gOKo7bgAMoB4zu_DBSbodeEr_wMGJCL and appends row to Google Sheet 1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8.
- * 2. Simultaneously forwards to backend Express proxy (/api/sheets/log) and Apps Script proxy.
  */
 export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload): Promise<AutoSaveResult> {
+  const resolvedLat =
+    typeof auditData.latitude === 'number' && Number.isFinite(auditData.latitude)
+      ? auditData.latitude
+      : null;
+  const resolvedLng =
+    typeof auditData.longitude === 'number' && Number.isFinite(auditData.longitude)
+      ? auditData.longitude
+      : null;
+  const resolvedLocationSource: 'device_gps' | 'outlet_fallback' | 'unavailable' =
+    auditData.locationSource ||
+    (resolvedLat !== null && resolvedLng !== null ? 'device_gps' : 'unavailable');
+
   const rawPhotoCandidate = auditData.driveUrl || auditData.photoUrl || auditData.photoDataUrl || '';
-  let safeHttpsPhotoUrl = validateHttpsDriveUrl(rawPhotoCandidate);
-  let preservedDriveId = auditData.driveId || '';
+  const safeHttpsPhotoUrl = validateHttpsDriveUrl(rawPhotoCandidate);
+  const preservedDriveId = auditData.driveId || '';
   const timestampStr = auditData.timestamp || new Date().toLocaleString();
   const outletCode = auditData.outletCode || auditData.outletId || 'STORE';
-  const brandBreakdownStr = auditData.counts
-    ? Object.entries(auditData.counts)
-        .map(([b, c]) => `${b}: ${c}`)
-        .join(' | ')
-    : '';
 
-  let driveImageUrl = safeHttpsPhotoUrl;
-  let directDriveSuccess = false;
-  let directSheetsSuccess = false;
-
-  let googleWorkspaceMod: typeof import('./googleAuthService') | null = null;
-  let accessToken: string | null = null;
-  try {
-    const hasWorkspaceSession =
-      typeof sessionStorage !== 'undefined' &&
-      sessionStorage.getItem('marviz_google_workspace_active') === '1';
-    if (hasWorkspaceSession) {
-      googleWorkspaceMod = await import('./googleAuthService');
-      accessToken = googleWorkspaceMod.getGoogleAccessToken();
-    }
-  } catch {
-    accessToken = null;
-  }
-
-  // Only upload directly if user has Workspace token AND no confirmed HTTPS Drive URL exists yet
-  if (accessToken && googleWorkspaceMod) {
-    try {
-      if (!safeHttpsPhotoUrl && rawPhotoCandidate.startsWith('data:image')) {
-        const fileName = `Audit_${outletCode}_${auditData.category.replace(/\s+/g, '_')}_${Date.now()}.png`;
-        const uploadResult = await googleWorkspaceMod.uploadImageToGoogleDrive(
-          accessToken,
-          rawPhotoCandidate,
-          fileName,
-          TARGET_DRIVE_FOLDER_ID
-        );
-        const uploadedSafe = validateHttpsDriveUrl(uploadResult.webViewLink);
-        if (uploadedSafe) {
-          driveImageUrl = uploadedSafe;
-          safeHttpsPhotoUrl = uploadedSafe;
-          preservedDriveId = uploadResult.fileId || preservedDriveId;
-          directDriveSuccess = true;
-          console.log('[GoogleWorkspaceSync] Direct Drive upload success:', uploadedSafe);
-        }
-      }
-
-      const rowValues = [
-        timestampStr,
-        auditData.repId || '',
-        auditData.repName || '',
-        auditData.accountName || '',
-        outletCode,
-        auditData.outletName,
-        auditData.category,
-        auditData.totalFacings,
-        `${auditData.shareOfShelfPct}%`,
-        brandBreakdownStr,
-        auditData.discrepancyLog || 'No manual overrides (AI counts accepted)',
-        auditData.latitude ?? 25.2854,
-        auditData.longitude ?? 51.5310,
-        auditData.locationSource || 'device_gps',
-        auditData.priceTagOk ? 'Yes' : 'No',
-        auditData.posmShelfSticker ? 'Yes' : 'No',
-        auditData.posmWobblers ? 'Yes' : 'No',
-        auditData.needsReview ? 'Yes' : 'No',
-        safeHttpsPhotoUrl || 'No Photo Link'
-      ];
-
-      await googleWorkspaceMod.appendRowToGoogleSheetDirect(
-        accessToken,
-        TARGET_SPREADSHEET_ID,
-        'A:Z',
-        rowValues
-      );
-      directSheetsSuccess = true;
-      console.log('[GoogleWorkspaceSync] Direct Sheets append success!');
-    } catch (directErr) {
-      console.warn('[GoogleWorkspaceSync] Direct API call note:', directErr);
-    }
-  }
-
-  // 1. PRIMARY PERSISTENCE: Call n8n mt-sheet-write production webhook once with HTTPS-only URL
-  let n8nResult = { success: false, message: '' };
-  try {
-    console.log('[autoSaveAuditToGoogleSheet] Triggering n8n mt-sheet-write webhook...');
-    n8nResult = await sendAuditToSheetWriteN8n({
-      auditId: auditData.auditId,
-      forceRetry: auditData.forceRetry,
-      outletId: auditData.outletId,
-      outletName: auditData.outletName,
-      accountName: auditData.accountName || '',
-      outletCode: outletCode,
-      category: auditData.category as any,
-      repName: auditData.repName || '',
-      repId: auditData.repId || '',
-      totalFacings: auditData.totalFacings,
-      primarySharePct: auditData.shareOfShelfPct,
-      shareOfShelfPct: auditData.shareOfShelfPct,
-      shareOfShelfLabel: auditData.shareOfShelfLabel,
-      counts: auditData.counts,
-      originalAiCounts: auditData.originalAiCounts,
-      discrepancyLog: auditData.discrepancyLog || 'No manual overrides (AI counts accepted)',
-      unmappedRemark: auditData.unmappedRemark || '',
-      latitude: auditData.latitude ?? 25.2854,
-      longitude: auditData.longitude ?? 51.5310,
-      locationSource: auditData.locationSource || 'device_gps',
-      priceTagOk: auditData.priceTagOk,
-      posmShelfSticker: auditData.posmShelfSticker,
-      posmWobblers: auditData.posmWobblers,
-      needsReview: auditData.needsReview,
-      timestamp: timestampStr,
-      driveId: preservedDriveId,
-      driveUrl: safeHttpsPhotoUrl,
-      photoUrl: safeHttpsPhotoUrl,
-      replyText: auditData.replyText || 'QFI Visit Audit Record'
-    });
-  } catch (n8nErr: any) {
-    console.warn('[autoSaveAuditToGoogleSheet] n8n dispatch exception:', n8nErr);
-  }
-
-  // 2. SERVER AUDIT LOG PERSISTENCE (/api/sheets/log)
+  // Route authenticated audit writes strictly through backend (/api/sheets/log)
   const payload = {
     auditId: auditData.auditId,
     skipAppsScriptForward: auditData.skipAppsScriptForward ?? true,
@@ -326,9 +228,9 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
     originalAiCounts: auditData.originalAiCounts,
     discrepancyLog: auditData.discrepancyLog || 'No manual overrides (AI counts accepted)',
     unmappedRemark: auditData.unmappedRemark || '',
-    latitude: auditData.latitude ?? 25.2854,
-    longitude: auditData.longitude ?? 51.5310,
-    locationSource: auditData.locationSource || 'device_gps',
+    latitude: resolvedLat,
+    longitude: resolvedLng,
+    locationSource: resolvedLocationSource,
     priceTagOk: auditData.priceTagOk,
     posmShelfSticker: auditData.posmShelfSticker,
     posmWobblers: auditData.posmWobblers,
@@ -341,13 +243,15 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
   };
 
   let logPersistedOk = false;
+  let serverResult: any = null;
   try {
     const logRes = await apiFetch('/api/sheets/log', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    logPersistedOk = logRes.ok;
+    serverResult = await logRes.json().catch(() => null);
+    logPersistedOk = Boolean(logRes.ok && serverResult?.success !== false);
   } catch {
     logPersistedOk = false;
   }
@@ -365,28 +269,23 @@ export async function autoSaveAuditToGoogleSheet(auditData: AuditSheetRowPayload
       originalAiCounts: payload.originalAiCounts,
       discrepancyLog: payload.discrepancyLog,
       unmappedRemark: payload.unmappedRemark,
-      latitude: payload.latitude,
-      longitude: payload.longitude,
+      latitude: payload.latitude ?? undefined,
+      longitude: payload.longitude ?? undefined,
       locationSource: payload.locationSource,
       photoDataUrl: safeHttpsPhotoUrl
     }).catch(() => {});
   }
 
-  const anySuccess = n8nResult.success || directSheetsSuccess || logPersistedOk;
-  const statusMsg = n8nResult.success
-    ? '✓ Audit row & photo sent to n8n Google Sheet webhook!'
-    : directSheetsSuccess
-    ? '✓ Recorded directly to Google Sheet'
-    : n8nResult.message || (logPersistedOk ? 'Saved to audit log cache; remote webhook unreachable.' : 'Auto-sync failed');
-
   return {
-    success: anySuccess && (n8nResult.success || directSheetsSuccess),
-    message: statusMsg,
-    spreadsheetId: TARGET_SPREADSHEET_ID,
-    spreadsheetUrl: TARGET_SPREADSHEET_URL,
-    driveFolderId: TARGET_DRIVE_FOLDER_ID,
-    driveFolderUrl: TARGET_DRIVE_FOLDER_URL,
-    driveImageUrl: driveImageUrl
+    success: logPersistedOk,
+    message:
+      serverResult?.message ||
+      (logPersistedOk ? '✓ Recorded via authenticated audit backend' : 'Authenticated backend audit write failed'),
+    spreadsheetId: serverResult?.spreadsheetId || undefined,
+    spreadsheetUrl: serverResult?.spreadsheetUrl || undefined,
+    driveFolderId: serverResult?.driveFolderId || undefined,
+    driveFolderUrl: serverResult?.driveFolderUrl || undefined,
+    driveImageUrl: safeHttpsPhotoUrl
   };
 }
 
@@ -971,6 +870,7 @@ export async function syncFieldIntelToGoogleSheets(
       }
     }
 
+    const nowClock = getDohaClockShort();
     const payload = {
       action: 'sync_visit',
       audit_id: options?.auditId || `${visitId}|${category}`,
@@ -979,8 +879,8 @@ export async function syncFieldIntelToGoogleSheets(
       visit: visitMetadata ? {
         visit_id: visitId,
         date: visitMetadata.date || getDohaDateKey(),
-        start_time: visitMetadata.start_time || '09:00',
-        end_time: visitMetadata.end_time || '09:30',
+        start_time: visitMetadata.start_time || nowClock,
+        end_time: visitMetadata.end_time || nowClock,
         rep: visitMetadata.rep || '',
         rep_id: visitMetadata.rep_id || auditRecord?.repId || '',
         outlet: visitMetadata.outlet || outletId,
@@ -1191,11 +1091,13 @@ export async function syncPlanogramScorecardAck(params: {
  * to automatically record rows across Audit_Logs and the 5 new tabs.
  */
 export function getAppsScriptTemplateCode(): string {
+  const sheetId = 'YOUR_AUDIT_SPREADSHEET_ID';
+  const folderId = 'YOUR_DRIVE_FOLDER_ID';
   return `function doPost(e) {
   try {
     var data = JSON.parse(e.postData.contents);
-    var targetSheetId = "${TARGET_SPREADSHEET_ID}";
-    var targetDriveFolderId = "${TARGET_DRIVE_FOLDER_ID}";
+    var targetSheetId = "${sheetId}";
+    var targetDriveFolderId = "${folderId}";
     var ss = SpreadsheetApp.openById(targetSheetId);
 
     // Dedicated Google Drive Photo Upload Action
@@ -1364,9 +1266,9 @@ export function getAppsScriptTemplateCode(): string {
       (data.shareOfShelfPct || 0) + "%",
       data.brandBreakdown || JSON.stringify(data.counts || {}),
       data.discrepancyLog || "No manual overrides (AI counts accepted)",
-      data.latitude || 25.2854,
-      data.longitude || 51.5310,
-      data.locationSource || "device_gps",
+      data.latitude != null ? data.latitude : "",
+      data.longitude != null ? data.longitude : "",
+      data.locationSource || ((data.latitude != null && data.longitude != null) ? "device_gps" : "unavailable"),
       data.priceTagOk ? "Yes" : "No",
       data.posmShelfSticker ? "Yes" : "No",
       data.posmWobblers ? "Yes" : "No",

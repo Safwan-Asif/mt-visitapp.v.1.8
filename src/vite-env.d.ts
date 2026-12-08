@@ -1,11 +1,14 @@
+/// <reference types="vite/client" />
+
 interface ImportMetaEnv {
   readonly VITE_N8N_WEBHOOK_URL?: string;
   readonly VITE_GOOGLE_MAPS_API_KEY?: string;
+  readonly VITE_GOOGLE_MAPS_MAP_ID?: string;
+  readonly VITE_PERFORMANCE_APP_URL?: string;
   readonly VITE_APPS_SCRIPT_URL?: string;
-  readonly MODE: string;
-  readonly DEV: boolean;
-  readonly PROD: boolean;
-  readonly [key: string]: string | boolean | undefined;
+  readonly VITE_SUPPORT_CONTACT_EMAIL?: string;
+  readonly VITE_SUPPORT_CONTACT_PHONE?: string;
+  readonly VITE_GOOGLE_CLIENT_ID?: string;
 }
 
 interface ImportMeta {

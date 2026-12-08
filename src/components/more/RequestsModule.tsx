@@ -1135,9 +1135,9 @@ export const RequestsModule: React.FC<RequestsModuleProps> = ({
             <div className="grid grid-cols-4 gap-2.5">
               {[
                 { label: 'Total', value: counts.All, tone: 'text-[var(--text-primary)]' },
-                { label: 'Pending', value: counts.Pending, tone: 'text-[#FFB800]' },
+                { label: 'Pending', value: counts.Pending, tone: 'text-amber-600 dark:text-[#FFB800]' },
                 { label: 'Approved', value: counts.Approved, tone: 'text-[#008DFF] dark:text-[#00C8FF]' },
-                { label: 'Done', value: counts.Completed, tone: 'text-[#22C55E]' }
+                { label: 'Done', value: counts.Completed, tone: 'text-emerald-600 dark:text-[#22C55E]' }
               ].map((stat) => (
                 <div
                   key={stat.label}

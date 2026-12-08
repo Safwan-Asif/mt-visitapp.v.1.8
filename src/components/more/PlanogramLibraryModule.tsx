@@ -56,11 +56,11 @@ interface PlanogramLibraryModuleProps {
 type StatusTab = 'active' | 'draft' | 'approved' | 'scheduled' | 'superseded' | 'all';
 
 const STATUS_BADGE_STYLES: Record<string, string> = {
-  active: 'bg-[#020D1F]/85 border-[#22C55E]/55 text-[#22C55E]',
-  approved: 'bg-[#020D1F]/85 border-[#00C8FF]/55 text-[#00C8FF]',
-  scheduled: 'bg-[#020D1F]/85 border-[#FFB800]/55 text-[#FFB800]',
-  draft: 'bg-[#020D1F]/85 border-slate-400/50 text-slate-300',
-  superseded: 'bg-[#020D1F]/85 border-slate-500/45 text-slate-400'
+  active: 'bg-white/92 dark:bg-[#020D1F]/85 border-emerald-500/45 dark:border-[#22C55E]/55 text-emerald-700 dark:text-[#22C55E]',
+  approved: 'bg-white/92 dark:bg-[#020D1F]/85 border-[#008DFF]/45 dark:border-[#00C8FF]/55 text-[#0066FF] dark:text-[#00C8FF]',
+  scheduled: 'bg-white/92 dark:bg-[#020D1F]/85 border-amber-500/50 dark:border-[#FFB800]/55 text-amber-700 dark:text-[#FFB800]',
+  draft: 'bg-white/92 dark:bg-[#020D1F]/85 border-slate-400/50 text-slate-700 dark:text-slate-300',
+  superseded: 'bg-white/92 dark:bg-[#020D1F]/85 border-slate-400/45 text-slate-600 dark:text-slate-400'
 };
 
 interface DraftRowInput {
@@ -444,16 +444,20 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
             >
               <RefreshCw size={15} className={isLoadingHistory ? 'animate-spin' : ''} />
             </button>
-            {isSupervisor && (
-              <button
-                type="button"
-                onClick={() => openCreateModal()}
-                className="min-h-[40px] px-3.5 rounded-[12px] btn-electric-blue font-heading text-xs font-bold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Plus size={14} />
-                <span>New Version</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                onRequestPlanogramChange({
+                  type: 'Planogram Change',
+                  priority: 'High',
+                  description: 'Planogram change requested from Planogram Library.'
+                });
+              }}
+              className="min-h-[40px] px-3.5 rounded-[12px] btn-electric-blue font-heading text-xs font-bold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <FileEdit size={14} />
+              <span>Request Change</span>
+            </button>
           </div>
         }
       />
@@ -587,7 +591,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                     onClick={() => openPlanogram(p)}
                     className="cockpit-panel rounded-[16px] overflow-hidden text-left hover:border-[#008DFF] transition-all cursor-pointer active:scale-[0.99] flex flex-col"
                   >
-                    <div className="relative h-36 bg-[#04152B] border-b border-[#104878] overflow-hidden">
+                    <div className="relative h-36 bg-[#EBF1FA] dark:bg-[#04152B] border-b border-[#D5E2F2] dark:border-[#104878] overflow-hidden">
                       {thumbUrl ? (
                         <ResilientDriveImage
                           src={thumbUrl}
@@ -636,7 +640,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                       >
                         {p.status} · v{p.version}
                       </span>
-                      <span className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-[6px] bg-[#020D1F]/85 text-[10px] font-semibold text-[#F1F5FF]">
+                      <span className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-[6px] bg-white/92 dark:bg-[#020D1F]/85 border border-[#D5E2F2] dark:border-[#104878] text-[10px] font-semibold text-[#0B1D36] dark:text-[#F1F5FF]">
                         {p.category}
                       </span>
                     </div>
@@ -673,14 +677,14 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
 
       {/* FULL-SCREEN PLANOGRAM DETAIL, VERSION HISTORY & SUPERVISOR GOVERNANCE VIEWER */}
       {selectedPlanogram && (
-        <div className="fixed inset-0 z-50 bg-[#020D1F]/96 backdrop-blur-xl flex flex-col">
-          <div className="px-4 py-3 border-b border-[#104878] flex items-center justify-between gap-2">
+        <div className="fixed inset-0 z-50 bg-[#F4F7FB]/98 dark:bg-[#020D1F]/96 backdrop-blur-xl flex flex-col">
+          <div className="px-4 py-3 border-b border-[#D5E2F2] dark:border-[#104878] flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-[#22C55E] truncate">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-600 dark:text-[#22C55E] truncate">
                 {selectedPlanogram.status.toUpperCase()} PLANOGRAM · v{selectedPlanogram.version} ·{' '}
                 {selectedPlanogram.category}
               </p>
-              <h3 className="font-heading text-xl font-bold uppercase text-[#F1F5FF] truncate">
+              <h3 className="font-heading text-xl font-bold uppercase text-[var(--text-primary)] truncate">
                 {selectedPlanogram.cust_name}
               </h3>
             </div>
@@ -688,7 +692,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
               type="button"
               onClick={() => setSelectedPlanogram(null)}
               aria-label="Close Planogram Viewer"
-              className="min-h-[44px] min-w-[44px] rounded-[12px] bg-[#0B2542] border border-[#104878] flex items-center justify-center text-[#F1F5FF] cursor-pointer"
+              className="min-h-[44px] min-w-[44px] rounded-[12px] cockpit-surface-elevated flex items-center justify-center text-[var(--text-primary)] cursor-pointer"
             >
               <X size={18} />
             </button>
@@ -700,8 +704,8 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                 <div
                   className={`rounded-[12px] px-3.5 py-2.5 text-xs flex items-center gap-2 border ${
                     actionBanner.tone === 'ok'
-                      ? 'bg-[#22C55E]/12 border-[#22C55E]/40 text-[#22C55E]'
-                      : 'bg-[#FF3B5C]/12 border-[#FF3B5C]/40 text-[#FF3B5C]'
+                      ? 'bg-[#22C55E]/12 border-[#22C55E]/40 text-emerald-700 dark:text-[#22C55E]'
+                      : 'bg-[#FF3B5C]/12 border-[#FF3B5C]/40 text-rose-700 dark:text-[#FF3B5C]'
                   }`}
                 >
                   {actionBanner.tone === 'ok' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
@@ -711,11 +715,11 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
 
               {/* Supervisor Lifecycle Governance Actions */}
               {isSupervisor && (
-                <div className="rounded-[16px] bg-[#061C35] border border-[#008DFF]/45 p-4 space-y-3">
+                <div className="rounded-[16px] cockpit-panel border-[#008DFF]/45 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <ShieldCheck size={16} className="text-[#00C8FF]" />
-                      <h4 className="font-heading text-sm font-bold uppercase tracking-wider text-[#F1F5FF]">
+                      <ShieldCheck size={16} className="text-[#0066FF] dark:text-[#00C8FF]" />
+                      <h4 className="font-heading text-sm font-bold uppercase tracking-wider text-[var(--text-primary)]">
                         Supervisor Lifecycle Governance ({selectedPlanogram.status.toUpperCase()})
                       </h4>
                     </div>
@@ -726,7 +730,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                         setSelectedPlanogram(null);
                         openCreateModal(base);
                       }}
-                      className="min-h-[36px] px-3 rounded-[10px] bg-[#0B2542] border border-[#104878] hover:border-[#008DFF] text-xs font-semibold text-[#00C8FF] inline-flex items-center gap-1.5 cursor-pointer"
+                      className="min-h-[36px] px-3 rounded-[10px] cockpit-surface-elevated hover:border-[#008DFF] text-xs font-semibold text-[#0066FF] dark:text-[#00C8FF] inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <GitBranch size={13} />
                       <span>Clone as New Revision</span>
@@ -754,7 +758,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                           type="button"
                           disabled={isTransitioningId === selectedPlanogram.planogram_id}
                           onClick={() => void handleTransition(selectedPlanogram, 'Active')}
-                          className="min-h-[40px] px-4 rounded-[10px] bg-[#22C55E] hover:bg-emerald-500 text-xs font-bold uppercase text-[#020D1F] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                          className="min-h-[40px] px-4 rounded-[10px] bg-[#22C55E] hover:bg-emerald-500 text-xs font-bold uppercase text-white dark:text-[#020D1F] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                         >
                           {isTransitioningId === selectedPlanogram.planogram_id && (
                             <Loader2 size={13} className="animate-spin" />
@@ -764,7 +768,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                         <button
                           type="button"
                           onClick={() => setShowSchedulePicker((v) => !v)}
-                          className="min-h-[40px] px-4 rounded-[10px] bg-[#FFB800]/15 border border-[#FFB800]/50 text-xs font-bold uppercase text-[#FFB800] inline-flex items-center gap-1.5 cursor-pointer"
+                          className="min-h-[40px] px-4 rounded-[10px] bg-amber-500/15 border border-amber-500/45 text-xs font-bold uppercase text-amber-700 dark:text-[#FFB800] inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           <Calendar size={13} />
                           <span>Schedule Activation</span>
@@ -777,7 +781,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                         type="button"
                         disabled={isTransitioningId === selectedPlanogram.planogram_id}
                         onClick={() => void handleTransition(selectedPlanogram, 'Active')}
-                        className="min-h-[40px] px-4 rounded-[10px] bg-[#22C55E] hover:bg-emerald-500 text-xs font-bold uppercase text-[#020D1F] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        className="min-h-[40px] px-4 rounded-[10px] bg-[#22C55E] hover:bg-emerald-500 text-xs font-bold uppercase text-white dark:text-[#020D1F] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                       >
                         <span>Activate Now</span>
                       </button>
@@ -788,30 +792,30 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                         type="button"
                         disabled={isTransitioningId === selectedPlanogram.planogram_id}
                         onClick={() => void handleTransition(selectedPlanogram, 'Superseded')}
-                        className="min-h-[40px] px-4 rounded-[10px] bg-slate-600/25 border border-slate-500/45 text-xs font-bold uppercase text-slate-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        className="min-h-[40px] px-4 rounded-[10px] bg-slate-500/15 border border-slate-400/45 text-xs font-bold uppercase text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                       >
                         <span>Mark Superseded</span>
                       </button>
                     )}
 
                     {selectedPlanogram.status === 'superseded' && (
-                      <span className="text-xs text-[#94A3B8]">
+                      <span className="text-xs text-[var(--text-muted)]">
                         Archived immutable historical version. Historical audit scores remain preserved.
                       </span>
                     )}
                   </div>
 
                   {showSchedulePicker && selectedPlanogram.status === 'approved' && (
-                    <div className="flex flex-wrap items-end gap-2 pt-2 border-t border-[#104878]">
+                    <div className="flex flex-wrap items-end gap-2 pt-2 border-t border-[#D5E2F2] dark:border-[#104878]">
                       <div>
-                        <label className="text-[10px] uppercase text-[#94A3B8] block mb-1">
+                        <label className="text-[10px] uppercase text-[var(--text-muted)] block mb-1">
                           Effective From Date
                         </label>
                         <input
                           type="date"
                           value={scheduleDateInput}
                           onChange={(e) => setScheduleDateInput(e.target.value)}
-                          className="min-h-[38px] px-3 rounded-[10px] bg-[#0B2542] border border-[#104878] text-xs text-[#F1F5FF]"
+                          className="min-h-[38px] px-3 rounded-[10px] cockpit-surface-elevated text-xs text-[var(--text-primary)]"
                         />
                       </div>
                       <button
@@ -830,7 +834,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
               )}
 
               {(selectedPlanogram.image_annotated_url || selectedPlanogram.image_original_url) && (
-                <div className="rounded-[16px] bg-[#04152B] border border-[#104878] p-3 overflow-auto flex flex-col items-center gap-3">
+                <div className="rounded-[16px] cockpit-panel p-3 overflow-auto flex flex-col items-center gap-3">
                   <div
                     style={{ transform: `scale(${zoomScale})`, transformOrigin: 'top center' }}
                     className="transition-transform duration-150"
@@ -850,17 +854,17 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                     <button
                       type="button"
                       onClick={() => setZoomScale((z) => Math.max(1, Number((z - 0.5).toFixed(2))))}
-                      className="min-h-[38px] min-w-[38px] rounded-[10px] bg-[#0B2542] border border-[#104878] flex items-center justify-center text-[#F1F5FF] cursor-pointer"
+                      className="min-h-[38px] min-w-[38px] rounded-[10px] cockpit-surface-elevated flex items-center justify-center text-[var(--text-primary)] cursor-pointer"
                     >
                       <Minus size={14} />
                     </button>
-                    <span className="text-xs font-mono text-[#A5B8D5] ov-tabular">
+                    <span className="text-xs font-mono text-[var(--text-secondary)] ov-tabular">
                       {Math.round(zoomScale * 100)}%
                     </span>
                     <button
                       type="button"
                       onClick={() => setZoomScale((z) => Math.min(3, Number((z + 0.5).toFixed(2))))}
-                      className="min-h-[38px] min-w-[38px] rounded-[10px] bg-[#0B2542] border border-[#104878] flex items-center justify-center text-[#F1F5FF] cursor-pointer"
+                      className="min-h-[38px] min-w-[38px] rounded-[10px] cockpit-surface-elevated flex items-center justify-center text-[var(--text-primary)] cursor-pointer"
                     >
                       <Plus size={14} />
                     </button>
@@ -868,7 +872,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                       <button
                         type="button"
                         onClick={() => setZoomScale(1)}
-                        className="min-h-[38px] px-2.5 rounded-[10px] bg-[#0B2542] border border-[#104878] text-xs text-[#00C8FF] flex items-center gap-1 cursor-pointer"
+                        className="min-h-[38px] px-2.5 rounded-[10px] cockpit-surface-elevated text-xs text-[#0066FF] dark:text-[#00C8FF] flex items-center gap-1 cursor-pointer"
                       >
                         <RotateCcw size={12} />
                         Reset
@@ -879,12 +883,12 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
               )}
 
               {/* Shelf Layout Matrix */}
-              <div className="rounded-[16px] bg-[#061C35] border border-[#104878] p-4 space-y-3">
+              <div className="rounded-[16px] cockpit-panel p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="font-heading text-base font-bold uppercase tracking-wider text-[#F1F5FF]">
+                  <h4 className="font-heading text-base font-bold uppercase tracking-wider text-[var(--text-primary)]">
                     Approved Bay &amp; Shelf Allocation
                   </h4>
-                  <span className="text-xs font-mono text-[#00C8FF] ov-tabular">
+                  <span className="text-xs font-mono text-[#0066FF] dark:text-[#00C8FF] ov-tabular">
                     Total Planned: {selectedPlanogram.total_faces} facings
                     {selectedPlanogram.target_sos ? ` · Target SOS ${selectedPlanogram.target_sos}%` : ''}
                   </span>
@@ -895,9 +899,9 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                     {selectedPlanogram.bays_json.map((bay, idx) => (
                       <div
                         key={idx}
-                        className="rounded-[12px] bg-[#0B2542] border border-[#104878] p-3 space-y-2"
+                        className="rounded-[12px] cockpit-surface-elevated p-3 space-y-2"
                       >
-                        <p className="text-xs font-bold uppercase text-[#00C8FF]">
+                        <p className="text-xs font-bold uppercase text-[#0066FF] dark:text-[#00C8FF]">
                           {bay.label || `Bay ${bay.bayIndex || idx + 1}`}
                         </p>
                         {(bay.rows || bay.planRows || []).map((r: any, rIdx: number) => {
@@ -909,7 +913,7 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                           }
                           return (
                             <div key={rIdx} className="space-y-1">
-                              <span className="text-[10px] text-[#647D9E] uppercase ov-tabular">
+                              <span className="text-[10px] text-[var(--text-muted)] uppercase ov-tabular">
                                 Shelf Row {r.row || rIdx + 1}
                               </span>
                               <div className="flex gap-1">
@@ -948,15 +952,15 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
 
                 {selectedPlanogram.sku_requirements_json &&
                   selectedPlanogram.sku_requirements_json.length > 0 && (
-                    <div className="pt-3 border-t border-[#104878] space-y-2">
-                      <p className="text-[10px] font-bold uppercase tracking-wider text-[#00C8FF]">
+                    <div className="pt-3 border-t border-[#D5E2F2] dark:border-[#104878] space-y-2">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-[#0066FF] dark:text-[#00C8FF]">
                         Linked SKU Requirements ({selectedPlanogram.sku_requirements_json.length})
                       </p>
                       <div className="flex flex-wrap gap-1.5">
                         {selectedPlanogram.sku_requirements_json.map((req, idx) => (
                           <span
                             key={`${req.sku_code}-${idx}`}
-                            className="px-2.5 py-1 rounded-[8px] bg-[#0B2542] border border-[#104878] text-[11px] text-[#F1F5FF] ov-tabular"
+                            className="px-2.5 py-1 rounded-[8px] cockpit-surface-elevated text-[11px] text-[var(--text-primary)] ov-tabular"
                           >
                             {req.sku_code} {req.brand ? `· ${req.brand}` : ''} · {req.target_facings} faces
                             {req.mandatory ? ' · Mandatory' : ''}
@@ -968,37 +972,37 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
               </div>
 
               {/* Governance Metadata & Contextual Request CTA */}
-              <div className="rounded-[16px] bg-[#061C35] border border-[#104878] p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="rounded-[16px] cockpit-panel p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs flex-1">
                   <div>
-                    <span className="text-[10px] uppercase text-[#647D9E] block">Planogram ID</span>
-                    <span className="font-mono text-[#F1F5FF] truncate block">
+                    <span className="text-[10px] uppercase text-[var(--text-muted)] block">Planogram ID</span>
+                    <span className="font-mono text-[var(--text-primary)] truncate block">
                       {selectedPlanogram.planogram_id}
                     </span>
                   </div>
                   <div>
-                    <span className="text-[10px] uppercase text-[#647D9E] block">Applicable Outlet</span>
-                    <span className="text-[#F1F5FF] font-semibold">
+                    <span className="text-[10px] uppercase text-[var(--text-muted)] block">Applicable Outlet</span>
+                    <span className="text-[var(--text-primary)] font-semibold">
                       {selectedPlanogram.cust_name} (SAP {selectedPlanogram.sap_code})
                     </span>
                   </div>
                   <div>
-                    <span className="text-[10px] uppercase text-[#647D9E] block">Lifecycle / Window</span>
-                    <span className="text-[#22C55E] font-semibold uppercase block">
+                    <span className="text-[10px] uppercase text-[var(--text-muted)] block">Lifecycle / Window</span>
+                    <span className="text-emerald-600 dark:text-[#22C55E] font-semibold uppercase block">
                       {selectedPlanogram.status} · v{selectedPlanogram.version}
                     </span>
-                    <span className="text-[10px] text-[#94A3B8] ov-tabular">
+                    <span className="text-[10px] text-[var(--text-muted)] ov-tabular">
                       {selectedPlanogram.effective_from
                         ? `From ${formatDateOnly(selectedPlanogram.effective_from)}`
                         : 'Effective window N/A'}
                     </span>
                   </div>
                   <div>
-                    <span className="text-[10px] uppercase text-[#647D9E] block">Approval / Audit</span>
-                    <span className="text-[#F1F5FF] block truncate">
+                    <span className="text-[10px] uppercase text-[var(--text-muted)] block">Approval / Audit</span>
+                    <span className="text-[var(--text-primary)] block truncate">
                       {selectedPlanogram.approved_by || selectedPlanogram.updated_by || 'N/A'}
                     </span>
-                    <span className="text-[10px] text-[#94A3B8] ov-tabular">
+                    <span className="text-[10px] text-[var(--text-muted)] ov-tabular">
                       {selectedPlanogram.approved_at
                         ? formatDateOnly(selectedPlanogram.approved_at)
                         : formatDateOnly(selectedPlanogram.updated_at || selectedPlanogram.created_at)}
@@ -1033,10 +1037,10 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
 
               {/* Version History Timeline for Same Outlet + Category */}
               {selectedVersionHistory.length > 0 && (
-                <div className="rounded-[16px] bg-[#061C35] border border-[#104878] p-4 space-y-2.5">
+                <div className="rounded-[16px] cockpit-panel p-4 space-y-2.5">
                   <div className="flex items-center gap-2">
-                    <History size={15} className="text-[#00C8FF]" />
-                    <h4 className="font-heading text-sm font-bold uppercase tracking-wider text-[#F1F5FF]">
+                    <History size={15} className="text-[#0066FF] dark:text-[#00C8FF]" />
+                    <h4 className="font-heading text-sm font-bold uppercase tracking-wider text-[var(--text-primary)]">
                       Version History ({selectedVersionHistory.length})
                     </h4>
                   </div>
@@ -1050,23 +1054,23 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
                           onClick={() => openPlanogram(ver)}
                           className={`w-full rounded-[10px] px-3 py-2 text-left flex flex-wrap items-center justify-between gap-2 border cursor-pointer ${
                             isCurrent
-                              ? 'bg-[#0066FF]/15 border-[#008DFF] text-[#F1F5FF]'
-                              : 'bg-[#0B2542] border-[#104878] text-[#A5B8D5] hover:border-[#008DFF]/50'
+                              ? 'bg-[#0066FF]/12 dark:bg-[#0066FF]/15 border-[#008DFF] text-[var(--text-primary)]'
+                              : 'cockpit-surface-elevated text-[var(--text-secondary)] hover:border-[#008DFF]/50'
                           }`}
                         >
                           <div className="flex items-center gap-2 text-xs">
                             <span className="font-mono font-bold">v{ver.version}</span>
-                            <span className="uppercase text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#020D1F] border border-[#104878]">
+                            <span className="uppercase text-[10px] font-bold px-1.5 py-0.5 rounded bg-black/5 dark:bg-[#020D1F] border border-[#D5E2F2] dark:border-[#104878]">
                               {ver.status}
                             </span>
                             <span className="font-mono text-[11px]">{ver.planogram_id}</span>
                             {ver.change_request_id && (
-                              <span className="text-[10px] text-[#00C8FF]">
+                              <span className="text-[10px] text-[#0066FF] dark:text-[#00C8FF]">
                                 Req: {ver.change_request_id}
                               </span>
                             )}
                           </div>
-                          <div className="flex items-center gap-3 text-[11px] text-[#94A3B8] ov-tabular">
+                          <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)] ov-tabular">
                             <span>{ver.total_faces} faces</span>
                             <span className="inline-flex items-center gap-1">
                               <Clock size={11} />
@@ -1088,11 +1092,11 @@ export const PlanogramLibraryModule: React.FC<PlanogramLibraryModuleProps> = ({
 
       {/* SUPERVISOR CREATE / NEW VERSION MODAL */}
       {isSupervisor && showCreateModal && (
-        <div className="fixed inset-0 z-50 bg-[#020D1F]/90 backdrop-blur-md flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/45 dark:bg-[#020D1F]/90 backdrop-blur-md flex items-center justify-center p-4">
           <div className="w-full max-w-2xl max-h-[90dvh] overflow-y-auto cockpit-panel rounded-[20px] p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2 border-b border-[#104878] pb-3">
+            <div className="flex items-center justify-between gap-2 border-b border-[#D5E2F2] dark:border-[#104878] pb-3">
               <div>
-                <p className="text-[10px] font-bold uppercase tracking-wider text-[#00C8FF]">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[#0066FF] dark:text-[#00C8FF]">
                   SUPERVISOR PLANOGRAM AUTHORING
                 </p>
                 <h3 className="font-heading text-xl font-bold uppercase text-[var(--text-primary)]">

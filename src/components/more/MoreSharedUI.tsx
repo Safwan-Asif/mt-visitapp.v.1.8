@@ -105,7 +105,7 @@ export const ResilientDriveImage: React.FC<{
     return (
       <>
         {fallbackNode || (
-          <div className="w-full h-full flex items-center justify-center bg-[#061C35]/40 text-[10px] text-[var(--text-muted)]">
+          <div className="w-full h-full flex items-center justify-center bg-[#EBF1FA]/75 dark:bg-[#061C35]/40 text-[10px] text-[var(--text-muted)]">
             No preview
           </div>
         )}

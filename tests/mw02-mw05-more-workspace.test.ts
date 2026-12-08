@@ -24,7 +24,7 @@ const TEST_SHEETS_V2_URL = 'https://script.google.com/macros/s/mw-all-sheets-v2/
 const TEST_SHEETS_V2_KEY = 'mw_all_v2_key_001';
 const TEST_PLANOGRAM_URL = 'https://script.google.com/macros/s/mw04-planogram-gas/exec';
 const TEST_PLANOGRAM_KEY = 'mw04_planogram_secret_key_777';
-const TEST_PJP_SHEET_ID = '1utP_XvGTmAmduJOujPZO31BWVnd9kRV1lez-8Wh5FTI';
+const TEST_PJP_SHEET_ID = 'mw-test-pjp-sheet-id';
 
 process.env.USE_SHEETS_V2 = 'true';
 process.env.SHEETS_V2_URL = TEST_SHEETS_V2_URL;
@@ -32,6 +32,7 @@ process.env.SHEETS_V2_API_KEY = TEST_SHEETS_V2_KEY;
 process.env.PLANOGRAMS_WEB_APP_URL = TEST_PLANOGRAM_URL;
 process.env.PLANOGRAM_API_KEY = TEST_PLANOGRAM_KEY;
 process.env.PJP_MASTER_SHEET_ID = TEST_PJP_SHEET_ID;
+process.env.PJP_GID_EXECUTIVES = '111222333';
 process.env.SESSION_SECRET = 'mw_all_test_session_secret_0123456789abcdef';
 
 import { QFI_PRODUCT_CATALOGUE } from '../src/data/productCatalogue';
@@ -251,6 +252,21 @@ test('MW-01/MW-02/MW-03/MW-04/MW-05 Comprehensive Integration & Regression Suite
         status: 403,
         headers: { 'Content-Type': 'text/html' }
       });
+    }
+
+    // Intercept Executives CSV for authoritative session verification
+    if (url.includes(TEST_PJP_SHEET_ID) && url.includes('gid=111222333')) {
+      return new Response(
+        [
+          'rep_id,executive,username,role,territory,pin',
+          '101,Safwan Asif,safwan,Sales Executive,Doha North,2026',
+          '901,Tariq Al-Mansoor,tariq.sup,Modern Trade Supervisor,All Qatar,2026'
+        ].join('\n'),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'text/csv' }
+        }
+      );
     }
 
     // Intercept MW-03 PJP Master Data Google Sheet CSV exports
@@ -589,16 +605,22 @@ test('MW-01/MW-02/MW-03/MW-04/MW-05 Comprehensive Integration & Regression Suite
     assert.deepEqual(readStoredUserPrefs('bilal'), { theme: 'dark', textScale: 0.9 });
     assert.deepEqual(readStoredUserPrefs('newuser'), { theme: 'dark', textScale: 1.0 });
 
-    const safeDefault = buildSafePerformancePortalUrl(undefined, { repId: '#101', name: 'Safwan Asif' });
-    assert.match(safeDefault.url, /^https:\/\/mt-performance-app\.vercel\.app\//);
-    assert.match(safeDefault.url, /repId=%23101/);
+    const safeUnconfigured = buildSafePerformancePortalUrl(undefined, { repId: '#101', name: 'Safwan Asif' });
+    assert.equal(safeUnconfigured.configured, false);
+    assert.equal(safeUnconfigured.rejected, false);
+    assert.equal(safeUnconfigured.url, '');
 
     const blockedHttp = buildSafePerformancePortalUrl('http://evil.example.com/?token=secret123', { repId: '#101', name: 'Safwan' });
-    assert.equal(blockedHttp.usedFallback, true);
-    assert.match(blockedHttp.url, /^https:\/\/mt-performance-app\.vercel\.app\//);
+    assert.equal(blockedHttp.configured, true);
+    assert.equal(blockedHttp.rejected, true);
+    assert.equal(blockedHttp.url, '');
     assert.equal(blockedHttp.url.includes('secret123'), false);
 
-    const strippedToken = buildSafePerformancePortalUrl('https://mt-performance-app.vercel.app/?token=leak&api_key=bad', { repId: '#101', name: 'Safwan' });
+    const strippedToken = buildSafePerformancePortalUrl('https://portal.example.com/?token=leak&api_key=bad', { repId: '#101', name: 'Safwan' });
+    assert.equal(strippedToken.configured, true);
+    assert.equal(strippedToken.rejected, false);
+    assert.match(strippedToken.url, /^https:\/\/portal\.example\.com\//);
+    assert.match(strippedToken.url, /repId=%23101/);
     assert.equal(strippedToken.url.includes('leak'), false);
     assert.equal(strippedToken.url.includes('api_key'), false);
 

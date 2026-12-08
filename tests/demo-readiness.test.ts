@@ -28,8 +28,13 @@ process.env.SHEETS_V2_URL = TEST_SHEETS_V2_URL;
 process.env.SHEETS_V2_API_KEY = TEST_SHEETS_V2_KEY;
 process.env.PLANOGRAMS_WEB_APP_URL = TEST_PLANOGRAM_URL;
 process.env.PLANOGRAM_API_KEY = TEST_PLANOGRAM_KEY;
+process.env.PJP_MASTER_SHEET_ID = 'demo-readiness-pjp-sheet-id';
+process.env.PJP_GID_EXECUTIVES = '123456';
+process.env.PJP_GID_CUSTOMER_MASTER = '111111';
+process.env.PJP_GID_ASSIGNMENTS = '222222';
+process.env.PJP_GID_SCHEDULE = '333333';
 process.env.SESSION_SECRET = 'demo_readiness_test_session_secret_0123456789abcdef';
-process.env.ENABLE_DEMO_LOGIN = 'false';
+process.env.ALLOW_DEMO_LOGIN = 'false';
 
 test('Demo Readiness: Supervisor RBAC relies exclusively on role rather than user name', async () => {
   const { isSupervisorRole } = await import('../src/types');
@@ -53,11 +58,17 @@ test('Demo Readiness: Supervisor RBAC relies exclusively on role rather than use
   assert.doesNotMatch(loginScreenSrc, /handleQuickDemo/);
 });
 
-test('Demo Readiness: Safwan Asif maps consistently to #19 across profiles and server fallbacks without #9 leakage', async () => {
-  const { ALL_EXECUTIVE_PROFILES } = await import('../src/data/pjpMasterData');
-  const safwanProfile = ALL_EXECUTIVE_PROFILES.find((p) => p.username === 'safwan_asif');
-  assert.ok(safwanProfile, 'safwan_asif must exist in ALL_EXECUTIVE_PROFILES');
-  assert.equal(safwanProfile.repId, '#19');
+test('Demo Readiness: Hardcoded executive profiles, static #9 fallbacks, and synthetic outlets are completely removed', async () => {
+  const constantsMod = (await import('../src/constants')) as Record<string, unknown>;
+  const masterDataMod = (await import('../src/data/pjpMasterData')) as Record<string, unknown>;
+
+  assert.equal('ALL_EXECUTIVE_PROFILES' in masterDataMod, false);
+  assert.equal('ALL_EXECUTIVE_PROFILES' in constantsMod, false);
+  assert.equal('getInitialOutletsForExecutive' in constantsMod, false);
+  assert.equal('DEFAULT_AI_COUNTS' in constantsMod, false);
+  assert.equal('SAMPLE_BOUNDING_BOXES' in constantsMod, false);
+  assert.equal('CATEGORY_IMAGES' in constantsMod, false);
+  assert.deepEqual(constantsMod.INITIAL_OUTLETS, []);
 
   const checkedFiles = [
     'serverApp.ts',
@@ -73,15 +84,9 @@ test('Demo Readiness: Safwan Asif maps consistently to #19 across profiles and s
     const src = fs.readFileSync(path.resolve(rel), 'utf-8');
     assert.doesNotMatch(src, /repId\s*:\s*['"]#9['"]/, `${rel} must not contain #9 repId fallback`);
     assert.doesNotMatch(src, /\|\|\s*['"]#9['"]/, `${rel} must not default repId to #9`);
+    assert.doesNotMatch(src, /SERVER_FALLBACK_EXECUTIVES/, `${rel} must not contain SERVER_FALLBACK_EXECUTIVES`);
+    assert.doesNotMatch(src, /mergeExecutivesWithFallback/, `${rel} must not contain mergeExecutivesWithFallback`);
   }
-});
-
-test('Demo Readiness: Unscheduled executives receive empty outlet pools instead of stale INITIAL_OUTLETS fallback', async () => {
-  const { getInitialOutletsForExecutive } = await import('../src/constants');
-  const { getMasterOutletsForExecutive } = await import('../src/data/pjpMasterData');
-
-  assert.deepEqual(getInitialOutletsForExecutive('Nonexistent Unscheduled Rep'), []);
-  assert.deepEqual(getMasterOutletsForExecutive('Nonexistent Unscheduled Rep'), []);
 
   const dataSrc = fs.readFileSync(path.resolve('src/data/data.ts'), 'utf-8');
   assert.doesNotMatch(dataSrc, /MOCK_DOHA_OUTLETS/);
@@ -168,11 +173,18 @@ test('Demo Readiness: /api/health and /api/diagnostics/integrations enforce auth
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('export?format=csv')) {
-      return new Response('rep_roster,rep_id,username,pin,territory,role\n1,19,Safwan Asif,2026,Qatar,Senior Merchandiser Executive\n', {
-        status: 200,
-        headers: { 'Content-Type': 'text/csv' }
-      });
+    if (url.includes('export?format=csv') || (url.includes('gviz/tq?tqx=out:csv') && url.includes('gid=123456'))) {
+      return new Response(
+        [
+          'rep_roster,rep_id,executive,username,pin,territory,role',
+          '1,19,Safwan Asif,safwan_asif,2026,Qatar Modern Trade,Senior Merchandiser Executive',
+          '2,101,SHYJU PUTHALATH KUNIYIL,shyju_puthalath,2026,Al Meera & Safari Zone,Modern Trade Executive'
+        ].join('\n'),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'text/csv' }
+        }
+      );
     }
     if (url.includes('gviz/tq?tqx=out:csv')) {
       return new Response('cust_code,cust_name\n10310001,Sample Store\n', {

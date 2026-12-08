@@ -81,6 +81,7 @@ const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [activeUser, setActiveUserState] = useState<string | null>(null);
+  const activeUserRef = React.useRef<string | null>(null);
   const [theme, setThemeState] = useState<Theme>(() => readStoredUserPrefs(null).theme);
   const [textScale, setTextScaleState] = useState<TextScaleOption>(
     () => readStoredUserPrefs(null).textScale
@@ -88,13 +89,12 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const setActiveUser = useCallback((username: string | null) => {
     const normalized = username ? username.trim().toLowerCase() : null;
-    setActiveUserState((prev) => {
-      if (prev === normalized) return prev;
-      const loaded = readStoredUserPrefs(normalized);
-      setThemeState(loaded.theme);
-      setTextScaleState(loaded.textScale);
-      return normalized;
-    });
+    if (activeUserRef.current === normalized) return;
+    activeUserRef.current = normalized;
+    const loaded = readStoredUserPrefs(normalized);
+    setActiveUserState(normalized);
+    setThemeState(loaded.theme);
+    setTextScaleState(loaded.textScale);
   }, []);
 
   useEffect(() => {

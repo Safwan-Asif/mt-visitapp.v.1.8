@@ -5,13 +5,8 @@ import {
   PlanogramRecord,
   UserProfile
 } from '../types';
-import { CATEGORIES, INITIAL_OUTLETS, MasterOutletOption } from '../constants';
-import {
-  ALL_EXECUTIVE_PROFILES,
-  MASTER_PJP_OUTLETS,
-  PJP_SCHEDULE_VISITS,
-  PjpVisitRow
-} from '../data/pjpMasterData';
+import { CATEGORIES, MasterOutletOption } from '../constants';
+import { PjpVisitRow } from '../data/pjpMasterData';
 import { MapOutlet, OutletHealthStatus, VisitStatus } from '../data/data';
 import { normalizeSapCode } from './planogramService';
 import {
@@ -31,6 +26,8 @@ import { apiFetch } from '../utils/authSession';
 export { OLD_DOHA_PORT_FALLBACK };
 
 const PJP_LIVE_STORAGE_KEY = 'mta_live_pjp_cache_v2';
+
+export type DataSyncState = 'live' | 'empty' | 'stale_cache' | 'unavailable' | 'loading';
 
 export interface SyncedExecutiveProfile {
   repRoster?: string;
@@ -101,16 +98,37 @@ export interface LivePjpDataset {
   sheet2Audits?: SyncedSheet2CategoryAudit[];
   fetchedAt: number;
   source: string;
+  status?: DataSyncState;
+  ownerUsername?: string;
+  error?: string;
 }
 
 let memoryPjpCache: LivePjpDataset | null = null;
 
-function hydratePjpFromStorage(): LivePjpDataset | null {
+function getScopedPjpStorageKey(username?: string): string {
+  const clean = String(username || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '_');
+  return clean ? `${PJP_LIVE_STORAGE_KEY}_${clean}` : PJP_LIVE_STORAGE_KEY;
+}
+
+function hydratePjpFromStorage(ownerUsername?: string): LivePjpDataset | null {
   try {
-    const raw = localStorage.getItem(PJP_LIVE_STORAGE_KEY);
+    if (!ownerUsername) {
+      // Never hydrate unscoped shared cache when no authenticated user scope is provided
+      return null;
+    }
+    const scopedKey = getScopedPjpStorageKey(ownerUsername);
+    const raw = localStorage.getItem(scopedKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed?.visits) || Array.isArray(parsed?.customerMaster)) {
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      String(parsed.ownerUsername || '').toLowerCase() === ownerUsername.trim().toLowerCase() &&
+      (Array.isArray(parsed.visits) || Array.isArray(parsed.customerMaster))
+    ) {
       memoryPjpCache = parsed as LivePjpDataset;
       return memoryPjpCache;
     }
@@ -122,24 +140,17 @@ function hydratePjpFromStorage(): LivePjpDataset | null {
 
 export function getFallbackPjpDataset(): LivePjpDataset {
   return {
-    visits: PJP_SCHEDULE_VISITS,
-    masterOutlets: MASTER_PJP_OUTLETS,
+    visits: [],
+    masterOutlets: [],
     customerMaster: [],
     assignments: [],
     scheduleRows: [],
-    executives: ALL_EXECUTIVE_PROFILES.map((e, idx) => ({
-      repRoster: String(idx + 1),
-      repId: e.repId,
-      rawRepId: String(e.repId || '').replace(/^#/, ''),
-      name: e.name,
-      username: e.username,
-      territory: e.territory,
-      role: e.role
-    })),
+    executives: [],
     sheet2Visits: [],
     sheet2Audits: [],
     fetchedAt: 0,
-    source: 'static_fallback'
+    source: 'empty',
+    status: 'empty'
   };
 }
 
@@ -172,9 +183,22 @@ let inFlightPjpPromise: Promise<LivePjpDataset> | null = null;
 
 /**
  * Fetches live 4-tab MT PJP & GeoIntel Google Sheet dataset from backend proxy.
+ * Valid empty sheets cleanly overwrite prior cached data; only genuine upstream failures return stale_cache/unavailable.
  */
-export async function fetchLivePjpData(forceRefresh: boolean = false): Promise<LivePjpDataset> {
-  if (!forceRefresh && memoryPjpCache && Date.now() - memoryPjpCache.fetchedAt < 5 * 60 * 1000) {
+export async function fetchLivePjpData(
+  forceRefresh: boolean = false,
+  ownerUsername?: string
+): Promise<LivePjpDataset> {
+  const normalizedOwner = ownerUsername ? ownerUsername.trim().toLowerCase() : undefined;
+
+  if (
+    !forceRefresh &&
+    memoryPjpCache &&
+    (!normalizedOwner || memoryPjpCache.ownerUsername === normalizedOwner) &&
+    memoryPjpCache.status !== 'unavailable' &&
+    memoryPjpCache.status !== 'stale_cache' &&
+    Date.now() - memoryPjpCache.fetchedAt < 5 * 60 * 1000
+  ) {
     return memoryPjpCache;
   }
 
@@ -182,53 +206,91 @@ export async function fetchLivePjpData(forceRefresh: boolean = false): Promise<L
     return inFlightPjpPromise;
   }
 
-  const run = (async () => {
+  const run = (async (): Promise<LivePjpDataset> => {
+    let lastError = 'Unable to load PJP Google Sheet data.';
     try {
       const url = forceRefresh ? '/api/pjp/live?force=1' : '/api/pjp/live';
       const res = await apiFetch(url);
-      if (res.ok) {
-        const json = await res.json();
-        const customerMaster = Array.isArray(json?.customerMaster) ? json.customerMaster : [];
-        const assignments = Array.isArray(json?.assignments) ? json.assignments : [];
-        const scheduleRows = Array.isArray(json?.scheduleRows) ? json.scheduleRows : [];
-        const executives = Array.isArray(json?.executives) ? json.executives : [];
-        const visits = Array.isArray(json?.visits) ? json.visits : [];
-        const masterOutlets = Array.isArray(json?.masterOutlets) ? json.masterOutlets : [];
-        const sheet2Visits = Array.isArray(json?.sheet2Visits) ? json.sheet2Visits : [];
-        const sheet2Audits = Array.isArray(json?.sheet2Audits) ? json.sheet2Audits : [];
+      const json = await res.json().catch(() => null);
+      if (res.ok && json && json.ok !== false) {
+        const customerMaster = Array.isArray(json.customerMaster) ? json.customerMaster : [];
+        const assignments = Array.isArray(json.assignments) ? json.assignments : [];
+        const scheduleRows = Array.isArray(json.scheduleRows) ? json.scheduleRows : [];
+        const executives = Array.isArray(json.executives) ? json.executives : [];
+        const visits = Array.isArray(json.visits) ? json.visits : [];
+        const masterOutlets = Array.isArray(json.masterOutlets) ? json.masterOutlets : [];
+        const sheet2Visits = Array.isArray(json.sheet2Visits) ? json.sheet2Visits : [];
+        const sheet2Audits = Array.isArray(json.sheet2Audits) ? json.sheet2Audits : [];
 
-        if (
-          customerMaster.length > 0 ||
-          visits.length > 0 ||
-          executives.length > 0 ||
-          assignments.length > 0
-        ) {
-          const dataset: LivePjpDataset = {
-            visits,
-            masterOutlets,
-            customerMaster,
-            assignments,
-            scheduleRows,
-            executives,
-            sheet2Visits,
-            sheet2Audits,
-            fetchedAt: Number(json.fetchedAt) || Date.now(),
-            source: String(json.source || 'live_sheet')
-          };
-          memoryPjpCache = dataset;
+        const isAllEmpty =
+          customerMaster.length === 0 &&
+          assignments.length === 0 &&
+          scheduleRows.length === 0 &&
+          executives.length === 0 &&
+          visits.length === 0;
+        const resolvedStatus: DataSyncState =
+          json.status === 'stale_cache'
+            ? 'stale_cache'
+            : json.status === 'empty' || isAllEmpty
+            ? 'empty'
+            : 'live';
+
+        const dataset: LivePjpDataset = {
+          visits,
+          masterOutlets,
+          customerMaster,
+          assignments,
+          scheduleRows,
+          executives,
+          sheet2Visits,
+          sheet2Audits,
+          fetchedAt: Number(json.fetchedAt) || Date.now(),
+          source: String(json.source || 'live_sheet'),
+          status: resolvedStatus,
+          ownerUsername: normalizedOwner,
+          ...(typeof json.warning === 'string' ? { error: json.warning } : {})
+        };
+
+        memoryPjpCache = dataset;
+        if (normalizedOwner && resolvedStatus !== 'stale_cache') {
           try {
-            localStorage.setItem(PJP_LIVE_STORAGE_KEY, JSON.stringify(dataset));
+            localStorage.setItem(getScopedPjpStorageKey(normalizedOwner), JSON.stringify(dataset));
           } catch {
             // Ignore storage quota warnings
           }
-          return dataset;
         }
+        return dataset;
       }
-    } catch (err) {
-      console.warn('[PJPService] Live PJP fetch failed, using cached/fallback dataset:', err);
+      lastError =
+        (json && typeof json.error === 'string' && json.error) ||
+        `PJP sync failed (HTTP ${res.status}).`;
+    } catch (err: any) {
+      lastError = err?.message || lastError;
+      console.warn('[PJPService] Live PJP fetch failed:', lastError);
     }
 
-    return memoryPjpCache || hydratePjpFromStorage() || getFallbackPjpDataset();
+    const priorCached =
+      (memoryPjpCache &&
+      (!normalizedOwner || memoryPjpCache.ownerUsername === normalizedOwner)
+        ? memoryPjpCache
+        : null) || hydratePjpFromStorage(normalizedOwner);
+
+    if (priorCached) {
+      return {
+        ...priorCached,
+        status: 'stale_cache',
+        source: 'stale_cache',
+        error: lastError
+      };
+    }
+
+    return {
+      ...getFallbackPjpDataset(),
+      status: 'unavailable',
+      source: 'unavailable',
+      error: lastError,
+      ownerUsername: normalizedOwner
+    };
   })();
 
   inFlightPjpPromise = run;
@@ -241,25 +303,40 @@ export async function fetchLivePjpData(forceRefresh: boolean = false): Promise<L
   }
 }
 
-export function getCachedLivePjpData(): LivePjpDataset {
-  return memoryPjpCache || hydratePjpFromStorage() || getFallbackPjpDataset();
+export function getCachedLivePjpData(ownerUsername?: string): LivePjpDataset {
+  const normalizedOwner = ownerUsername ? ownerUsername.trim().toLowerCase() : undefined;
+  if (
+    memoryPjpCache &&
+    (!normalizedOwner || memoryPjpCache.ownerUsername === normalizedOwner)
+  ) {
+    return memoryPjpCache;
+  }
+  return hydratePjpFromStorage(normalizedOwner) || getFallbackPjpDataset();
 }
 
-export function clearLivePjpCache(): void {
+export function clearLivePjpCache(ownerUsername?: string): void {
   memoryPjpCache = null;
   try {
     localStorage.removeItem(PJP_LIVE_STORAGE_KEY);
+    if (ownerUsername) {
+      localStorage.removeItem(getScopedPjpStorageKey(ownerUsername));
+    }
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(`${PJP_LIVE_STORAGE_KEY}_`)) {
+        if (!ownerUsername || k === getScopedPjpStorageKey(ownerUsername)) {
+          localStorage.removeItem(k);
+        }
+      }
+    }
   } catch {
     // Ignore storage removal errors
   }
 }
 
 export function getCachedExecutives(dataset?: LivePjpDataset): SyncedExecutiveProfile[] {
-  const ds = dataset || getCachedLivePjpData();
-  if (Array.isArray(ds.executives) && ds.executives.length > 0) {
-    return ds.executives;
-  }
-  return getFallbackPjpDataset().executives || [];
+  const ds = dataset || memoryPjpCache || getFallbackPjpDataset();
+  return Array.isArray(ds.executives) ? ds.executives : [];
 }
 
 export function resolveOutletCoordinates(
@@ -504,6 +581,15 @@ export function reconcileOutletsWithLivePjp(
   );
 
   if (!hasLiveSchedule) {
+    // If live Google Sheet responded cleanly (empty or zero stops for this executive), clear stale scheduled outlets
+    // while keeping only manually added unmapped ad-hoc stores unless the dataset is completely empty.
+    if (dataset.status === 'live' || dataset.status === 'empty') {
+      const manualOnly =
+        dataset.status === 'empty' ? [] : existingOutlets.filter((o) => Boolean(o.isUnmapped));
+      return manualOnly.length > 0
+        ? enrichOutletsWithLivePjpSapCodes(manualOnly, dataset)
+        : [];
+    }
     const legacyFallbackIds = new Set(['out-1', 'out-2', 'out-3', 'out-4', 'out-5', 'out-6']);
     const cleanedExisting = existingOutlets.filter((o) => !legacyFallbackIds.has(o.id));
     return cleanedExisting.length > 0

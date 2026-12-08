@@ -7,9 +7,12 @@ import {
 import { apiFetch } from '../utils/authSession';
 import { normalizeSapCode } from './planogramService';
 
+export type CatalogSyncState = 'live' | 'empty' | 'stale_cache' | 'unavailable';
+
 export interface ProductMasterFetchResult {
   products: ProductMasterRecord[];
   configured: boolean;
+  status: CatalogSyncState;
   source: string;
   fetchedAt: number;
   error?: string;
@@ -18,6 +21,7 @@ export interface ProductMasterFetchResult {
 export interface OutletAssortmentFetchResult {
   assortment: OutletAssortmentRecord[];
   configured: boolean;
+  status: CatalogSyncState;
   source: string;
   fetchedAt: number;
   error?: string;
@@ -65,6 +69,8 @@ export async function fetchProductMaster(
     !options.force &&
     !options.category &&
     cachedProducts &&
+    cachedProducts.status !== 'stale_cache' &&
+    cachedProducts.status !== 'unavailable' &&
     Date.now() - cachedProducts.fetchedAt < 5 * 60 * 1000
   ) {
     return cachedProducts;
@@ -80,32 +86,61 @@ export async function fetchProductMaster(
     const json = await res.json().catch(() => null);
 
     if (res.ok && json?.ok === true && Array.isArray(json.products)) {
+      const products = json.products as ProductMasterRecord[];
+      const status: CatalogSyncState =
+        json.status === 'stale_cache'
+          ? 'stale_cache'
+          : json.status === 'empty' || products.length === 0
+          ? 'empty'
+          : 'live';
       const result: ProductMasterFetchResult = {
-        products: json.products as ProductMasterRecord[],
+        products,
         configured: Boolean(json.configured),
+        status,
         source: String(json.source || 'pjp_master_sheet'),
-        fetchedAt: Number(json.fetchedAt) || Date.now()
+        fetchedAt: Number(json.fetchedAt) || Date.now(),
+        ...(typeof json.warning === 'string' ? { error: json.warning } : {})
       };
-      if (!options.category || options.category === 'All') {
+      if ((!options.category || options.category === 'All') && status !== 'stale_cache') {
         cachedProducts = result;
       }
       return result;
     }
 
+    const errMsg = (json && typeof json.error === 'string' && json.error) || `HTTP ${res.status}`;
+    if (cachedProducts) {
+      return {
+        ...cachedProducts,
+        status: 'stale_cache',
+        source: 'stale_cache',
+        error: errMsg
+      };
+    }
     return {
-      products: cachedProducts?.products || [],
-      configured: Boolean(cachedProducts?.configured),
-      source: 'error_fallback',
+      products: [],
+      configured: false,
+      status: 'unavailable',
+      source: 'unavailable',
       fetchedAt: Date.now(),
-      error: (json && typeof json.error === 'string' && json.error) || `HTTP ${res.status}`
+      error: errMsg
     };
   } catch (err: any) {
+    const errMsg = err?.message || 'Unable to fetch Product Master';
+    if (cachedProducts) {
+      return {
+        ...cachedProducts,
+        status: 'stale_cache',
+        source: 'stale_cache',
+        error: errMsg
+      };
+    }
     return {
-      products: cachedProducts?.products || [],
-      configured: Boolean(cachedProducts?.configured),
-      source: 'offline_fallback',
+      products: [],
+      configured: false,
+      status: 'unavailable',
+      source: 'unavailable',
       fetchedAt: Date.now(),
-      error: err?.message || 'Unable to fetch Product Master'
+      error: errMsg
     };
   }
 }
@@ -117,7 +152,13 @@ export async function fetchOutletAssortment(
   const cacheKey = cleanSap || '__all__';
   const existing = cachedAssortmentByKey.get(cacheKey);
 
-  if (!options.force && existing && Date.now() - existing.fetchedAt < 5 * 60 * 1000) {
+  if (
+    !options.force &&
+    existing &&
+    existing.status !== 'stale_cache' &&
+    existing.status !== 'unavailable' &&
+    Date.now() - existing.fetchedAt < 5 * 60 * 1000
+  ) {
     return existing;
   }
 
@@ -131,30 +172,61 @@ export async function fetchOutletAssortment(
     const json = await res.json().catch(() => null);
 
     if (res.ok && json?.ok === true && Array.isArray(json.assortment)) {
+      const assortment = json.assortment as OutletAssortmentRecord[];
+      const status: CatalogSyncState =
+        json.status === 'stale_cache'
+          ? 'stale_cache'
+          : json.status === 'empty' || assortment.length === 0
+          ? 'empty'
+          : 'live';
       const result: OutletAssortmentFetchResult = {
-        assortment: json.assortment as OutletAssortmentRecord[],
+        assortment,
         configured: Boolean(json.configured),
+        status,
         source: String(json.source || 'pjp_master_sheet'),
-        fetchedAt: Number(json.fetchedAt) || Date.now()
+        fetchedAt: Number(json.fetchedAt) || Date.now(),
+        ...(typeof json.warning === 'string' ? { error: json.warning } : {})
       };
-      cachedAssortmentByKey.set(cacheKey, result);
+      if (status !== 'stale_cache') {
+        cachedAssortmentByKey.set(cacheKey, result);
+      }
       return result;
     }
 
+    const errMsg = (json && typeof json.error === 'string' && json.error) || `HTTP ${res.status}`;
+    if (existing) {
+      return {
+        ...existing,
+        status: 'stale_cache',
+        source: 'stale_cache',
+        error: errMsg
+      };
+    }
     return {
-      assortment: existing?.assortment || [],
-      configured: Boolean(existing?.configured),
-      source: 'error_fallback',
+      assortment: [],
+      configured: false,
+      status: 'unavailable',
+      source: 'unavailable',
       fetchedAt: Date.now(),
-      error: (json && typeof json.error === 'string' && json.error) || `HTTP ${res.status}`
+      error: errMsg
     };
   } catch (err: any) {
+    const errMsg = err?.message || 'Unable to fetch Outlet Assortment';
+    if (existing) {
+      return {
+        ...existing,
+        status: 'stale_cache',
+        source: 'stale_cache',
+        error: errMsg
+      };
+    }
     return {
-      assortment: existing?.assortment || [],
-      configured: Boolean(existing?.configured),
-      source: 'offline_fallback',
+      assortment: [],
+      configured: false,
+      status: 'unavailable',
+      source: 'unavailable',
       fetchedAt: Date.now(),
-      error: err?.message || 'Unable to fetch Outlet Assortment'
+      error: errMsg
     };
   }
 }

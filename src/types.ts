@@ -98,7 +98,7 @@ export interface CategoryAuditRecord {
   replyText?: string;
   latitude?: number;
   longitude?: number;
-  locationSource?: 'device_gps' | 'outlet_fallback';
+  locationSource?: 'device_gps' | 'outlet_fallback' | 'unavailable';
   aisles?: Partial<Record<AisleKey, AisleSessionData>>;
   activeAisleCount?: number;
   planogramCompliance?: PlanogramComplianceResult;
@@ -106,7 +106,7 @@ export interface CategoryAuditRecord {
   unmappedBrands?: string[];
   n8nStatus?: {
     success: boolean;
-    source: 'n8n_remote' | 'simulated_fallback';
+    source: 'n8n_remote' | 'error';
     message: string;
     latencyMs: number;
     retried?: boolean;

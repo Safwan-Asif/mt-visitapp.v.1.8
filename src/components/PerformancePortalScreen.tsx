@@ -1,11 +1,8 @@
 import React, { useMemo } from 'react';
-import { Award, ExternalLink, Lock, ShieldCheck } from 'lucide-react';
+import { Award, ExternalLink, Lock, ShieldCheck, AlertTriangle } from 'lucide-react';
 import { UserProfile } from '../types';
 import { MoreSubViewHeader } from './more/MoreSharedUI';
-
-const DEFAULT_PERFORMANCE_URL = 'https://mt-performance-app.vercel.app/';
-
-const ALLOWED_PERFORMANCE_HOST_SUFFIXES = ['mt-performance-app.vercel.app'];
+import { getPerformancePortalConfiguredUrl } from '../config/env';
 
 function sanitizeParam(raw?: string, maxLen = 80): string {
   return String(raw || '')
@@ -16,53 +13,37 @@ function sanitizeParam(raw?: string, maxLen = 80): string {
 }
 
 /**
- * Strictly validates that the performance portal destination uses HTTPS and an allowlisted host,
+ * Strictly validates that the configured performance portal destination uses HTTPS,
  * strips any accidental token/auth query parameters, and appends only safe rep context.
+ * Never falls back to a hardcoded external deployment URL.
  */
 export function buildSafePerformancePortalUrl(
   configuredUrl: string | undefined,
   executive: { repId?: string; name?: string }
-): { url: string; usedFallback: boolean } {
-  const candidates = [configuredUrl, DEFAULT_PERFORMANCE_URL];
-  let allowedHosts = [...ALLOWED_PERFORMANCE_HOST_SUFFIXES];
-
-  if (configuredUrl) {
-    try {
-      const parsedCfg = new URL(configuredUrl);
-      if (parsedCfg.protocol === 'https:' && parsedCfg.hostname) {
-        allowedHosts.push(parsedCfg.hostname.toLowerCase());
-      }
-    } catch {
-      // ignore invalid configured URL
-    }
+): { url: string; configured: boolean; rejected: boolean } {
+  const raw = String(configuredUrl || '').trim();
+  if (!raw) {
+    return { url: '', configured: false, rejected: false };
   }
-
-  for (let i = 0; i < candidates.length; i++) {
-    const raw = candidates[i];
-    if (!raw) continue;
-    try {
-      const target = new URL(raw);
-      const host = target.hostname.toLowerCase();
-      if (target.protocol !== 'https:') continue;
-      if (target.username || target.password) continue;
-      if (!allowedHosts.includes(host)) continue;
-
-      // Never transmit auth tokens or sensitive keys via URL
-      ['token', 'session', 'auth', 'api_key', 'apikey', 'pin', 'secret'].forEach((k) => {
-        target.searchParams.delete(k);
-      });
-
-      const safeRepId = sanitizeParam(executive.repId, 32);
-      const safeName = sanitizeParam(executive.name, 80);
-      if (safeRepId) target.searchParams.set('repId', safeRepId);
-      if (safeName) target.searchParams.set('executive', safeName);
-      return { url: target.toString(), usedFallback: i > 0 };
-    } catch {
-      continue;
+  try {
+    const target = new URL(raw);
+    if (target.protocol !== 'https:' || target.username || target.password || !target.hostname) {
+      return { url: '', configured: true, rejected: true };
     }
-  }
 
-  return { url: DEFAULT_PERFORMANCE_URL, usedFallback: true };
+    // Never transmit auth tokens or sensitive keys via URL
+    ['token', 'session', 'auth', 'api_key', 'apikey', 'pin', 'secret'].forEach((k) => {
+      target.searchParams.delete(k);
+    });
+
+    const safeRepId = sanitizeParam(executive.repId, 32);
+    const safeName = sanitizeParam(executive.name, 80);
+    if (safeRepId) target.searchParams.set('repId', safeRepId);
+    if (safeName) target.searchParams.set('executive', safeName);
+    return { url: target.toString(), configured: true, rejected: false };
+  } catch {
+    return { url: '', configured: true, rejected: true };
+  }
 }
 
 interface PerformancePortalScreenProps {
@@ -75,11 +56,7 @@ export const PerformancePortalScreen: React.FC<PerformancePortalScreenProps> = (
   onBack
 }) => {
   const portalResult = useMemo(
-    () =>
-      buildSafePerformancePortalUrl(
-        (import.meta as any).env?.VITE_PERFORMANCE_APP_URL,
-        executive
-      ),
+    () => buildSafePerformancePortalUrl(getPerformancePortalConfiguredUrl(), executive),
     [executive.name, executive.repId]
   );
 
@@ -104,26 +81,47 @@ export const PerformancePortalScreen: React.FC<PerformancePortalScreenProps> = (
                   Modern Trade KPI Scorecard Portal
                 </h2>
                 <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                  Opens the dedicated live scorecard portal for{' '}
-                  <span className="font-semibold text-[var(--text-primary)]">
-                    {executive.name}
-                  </span>{' '}
-                  ({executive.repId}) in a new browser tab.
+                  {portalResult.url
+                    ? (
+                      <>
+                        Opens the configured scorecard portal for{' '}
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {executive.name}
+                        </span>{' '}
+                        ({executive.repId}) in a new browser tab.
+                      </>
+                    )
+                    : portalResult.rejected
+                    ? 'The configured Performance Portal URL failed HTTPS security validation.'
+                    : 'Performance Portal URL is not configured for this environment (VITE_PERFORMANCE_APP_URL).'}
                 </p>
               </div>
             </div>
 
-            <div className="cockpit-surface-elevated rounded-[14px] p-3.5 flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                  Verified HTTPS Portal Destination
-                </p>
-                <p className="text-xs font-mono text-[var(--text-primary)] truncate mt-0.5">
-                  {portalResult.url}
+            {portalResult.url ? (
+              <div className="cockpit-surface-elevated rounded-[14px] p-3.5 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                    Verified HTTPS Portal Destination
+                  </p>
+                  <p className="text-xs font-mono text-[var(--text-primary)] truncate mt-0.5">
+                    {portalResult.url}
+                  </p>
+                </div>
+                <ShieldCheck size={16} className="text-[#22C55E] shrink-0" />
+              </div>
+            ) : (
+              <div className="cockpit-surface-elevated rounded-[14px] p-3.5 flex items-center gap-3 border border-amber-500/35 bg-amber-500/[0.06]">
+                <AlertTriangle size={16} className="text-amber-500 shrink-0" />
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Ask your administrator to configure a valid HTTPS portal URL in{' '}
+                  <span className="font-mono font-semibold text-[var(--text-primary)]">
+                    VITE_PERFORMANCE_APP_URL
+                  </span>{' '}
+                  to enable launching the external scorecard.
                 </p>
               </div>
-              <ShieldCheck size={16} className="text-[#22C55E] shrink-0" />
-            </div>
+            )}
 
             <div className="rounded-[12px] border border-[#008DFF]/25 bg-[#0066FF]/[0.06] px-3.5 py-2.5 flex items-start gap-2 text-[11px] text-[var(--text-secondary)]">
               <Lock size={14} className="text-[#0066FF] dark:text-[#00C8FF] shrink-0 mt-0.5" />
@@ -134,15 +132,17 @@ export const PerformancePortalScreen: React.FC<PerformancePortalScreenProps> = (
             </div>
 
             <div className="flex flex-col sm:flex-row gap-2.5">
-              <a
-                href={portalResult.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex-1 min-h-[48px] px-5 rounded-[14px] btn-electric-blue font-heading text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all active:scale-95"
-              >
-                <span>Launch Performance Portal</span>
-                <ExternalLink size={16} />
-              </a>
+              {portalResult.url && (
+                <a
+                  href={portalResult.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 min-h-[48px] px-5 rounded-[14px] btn-electric-blue font-heading text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all active:scale-95"
+                >
+                  <span>Launch Performance Portal</span>
+                  <ExternalLink size={16} />
+                </a>
+              )}
               <button
                 type="button"
                 onClick={onBack}

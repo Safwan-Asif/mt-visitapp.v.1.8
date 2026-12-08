@@ -46,7 +46,6 @@ import {
   VisionProcessingStage
 } from '../types';
 import {
-  CATEGORY_IMAGES,
   CATEGORIES,
   BRAND_COLORS,
   CATEGORY_BRANDS
@@ -1205,12 +1204,9 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isRetryingSync, setIsRetryingSync] = useState<boolean>(false);
 
-  // Debug flag for sample shelf link (only visible with ?debug=1 or #debug)
+  // Debug flag for diagnostic inspection (only visible with ?debug=1 or #debug)
   const isDebugMode = typeof window !== 'undefined' && 
     (new URLSearchParams(window.location.search).has('debug') || window.location.hash.includes('debug'));
-
-  // Fallback shelf photo
-  const fallbackShelfPhoto = CATEGORY_IMAGES[category];
 
   useEffect(() => {
     getAuditCoordinates({ latitude: outlet.latitude, longitude: outlet.longitude })
@@ -1823,38 +1819,59 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     return `${baySig}|${duplicateReviewStatus}`;
   }, [capturedBaySessions, duplicateReviewStatus]);
 
+  const panoramaAttemptedKeyRef = useRef<string>('');
+
   // Clear cached panoramas when leaving RESULTS step
   useEffect(() => {
     if (step !== 'RESULTS') {
-      if (panoramaCache.signature || panoramaCache.annotatedUrl || panoramaCache.rawUrl) {
-        setPanoramaCache({ signature: '', annotatedUrl: null, rawUrl: null });
-      }
+      panoramaAttemptedKeyRef.current = '';
+      setPanoramaCache((prev) =>
+        prev.signature || prev.annotatedUrl || prev.rawUrl
+          ? { signature: '', annotatedUrl: null, rawUrl: null }
+          : prev
+      );
     }
-  }, [step, panoramaCache.signature, panoramaCache.annotatedUrl, panoramaCache.rawUrl]);
+  }, [step]);
 
   // Build and cache the requested comparison variant (Raw vs Annotated) independently
   useEffect(() => {
     if (step !== 'RESULTS') return;
 
-    const currentEntry = panoramaCache.signature === panoramaSignature ? panoramaCache : null;
-    const desiredCached = showRawPhotoComparison
-      ? currentEntry?.rawUrl
-      : currentEntry?.annotatedUrl;
-
-    if (desiredCached) return;
+    const attemptKey = `${panoramaSignature}|${showRawPhotoComparison ? 'raw' : 'ann'}`;
+    if (panoramaAttemptedKeyRef.current === attemptKey) return;
+    panoramaAttemptedKeyRef.current = attemptKey;
 
     if (capturedBaySessions.length <= 1) {
       const single = capturedBaySessions[0];
       const url = showRawPhotoComparison
         ? single?.capturedPhotoUrl || single?.annotatedPhotoUrl || null
         : single?.annotatedPhotoUrl || single?.capturedPhotoUrl || null;
-      setPanoramaCache((prev) => ({
-        signature: panoramaSignature,
-        annotatedUrl:
-          prev.signature === panoramaSignature && showRawPhotoComparison ? prev.annotatedUrl : !showRawPhotoComparison ? url : prev.annotatedUrl,
-        rawUrl:
-          prev.signature === panoramaSignature && !showRawPhotoComparison ? prev.rawUrl : showRawPhotoComparison ? url : prev.rawUrl
-      }));
+      setPanoramaCache((prev) => {
+        const nextAnnotated =
+          prev.signature === panoramaSignature && showRawPhotoComparison
+            ? prev.annotatedUrl
+            : !showRawPhotoComparison
+            ? url
+            : prev.annotatedUrl;
+        const nextRaw =
+          prev.signature === panoramaSignature && !showRawPhotoComparison
+            ? prev.rawUrl
+            : showRawPhotoComparison
+            ? url
+            : prev.rawUrl;
+        if (
+          prev.signature === panoramaSignature &&
+          prev.annotatedUrl === nextAnnotated &&
+          prev.rawUrl === nextRaw
+        ) {
+          return prev;
+        }
+        return {
+          signature: panoramaSignature,
+          annotatedUrl: nextAnnotated,
+          rawUrl: nextRaw
+        };
+      });
       return;
     }
 
@@ -1920,7 +1937,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [step, capturedBaySessions, panoramaCache, panoramaSignature, showRawPhotoComparison, duplicateReviewStatus]);
+  }, [step, capturedBaySessions, panoramaSignature, showRawPhotoComparison, duplicateReviewStatus]);
 
   // Live preview of Planogram Compliance & OOS count for Screen 14 KPI tiles
   const livePlanogramMetrics = useMemo(() => {
@@ -1985,7 +2002,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         (s) =>
           Boolean(s?.isManualFallback) ||
           s?.status === 'error' ||
-          s?.n8nStatus?.source === 'simulated_fallback' ||
+          s?.n8nStatus?.source === 'error' ||
           s?.n8nStatus?.source === 'manual_fallback'
       );
 
@@ -2609,9 +2626,9 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
             originalAiCounts: {},
             discrepancyLog: '',
             unmappedRemark: outlet.unmappedRemark,
-            latitude: latestGps?.latitude ?? outlet.latitude ?? 25.2854,
-            longitude: latestGps?.longitude ?? outlet.longitude ?? 51.5310,
-            locationSource: latestGps?.source || 'device_gps',
+            latitude: latestGps?.latitude ?? outlet.latitude ?? undefined,
+            longitude: latestGps?.longitude ?? outlet.longitude ?? undefined,
+            locationSource: latestGps?.source || (outlet.latitude != null && outlet.longitude != null ? 'outlet_fallback' : 'unavailable'),
             priceTagOk,
             posmShelfSticker,
             posmWobblers,
@@ -2712,7 +2729,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
         const isFailed =
           !result.success ||
-          result.source === 'simulated_fallback' ||
+          result.source === 'error' ||
           !normalized.success ||
           Boolean(result.errorDetail);
 
@@ -2861,7 +2878,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         !s.isNetworkInterrupted &&
         (s.status === 'error' ||
           s.isManualFallback ||
-          s.n8nStatus?.source === 'simulated_fallback' ||
+          s.n8nStatus?.source === 'error' ||
           s.n8nStatus?.source === 'manual_fallback')
     );
 
@@ -3852,7 +3869,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           ''
       ) || '';
     const primaryPhoto =
-      primaryDriveUrl || primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || fallbackShelfPhoto;
+      primaryDriveUrl || primaryCompleted?.annotatedPhotoUrl || primaryCompleted?.capturedPhotoUrl || '';
 
     const baySummaryStr = completedAisles
       .map((k) => `${aisleSessions[k]?.label || k}: ${aisleSessions[k]?.totalFacings ?? 0}f`)
@@ -3937,14 +3954,14 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       originalAiCounts: combinedOrigCounts,
       discrepancyLog: fullDiscrepancyLog,
       unmappedRemark: outlet.unmappedRemark,
-      latitude: coords.latitude,
-      longitude: coords.longitude,
+      latitude: coords.latitude ?? undefined,
+      longitude: coords.longitude ?? undefined,
       locationSource: coords.source,
       totalFacings: combinedTotalFacings,
       primarySharePct: primarySharePct,
       shareOfShelfPct: primarySharePct,
       shareOfShelfLabel: primaryLabel,
-      photoUrl: primaryCompleted?.capturedPhotoUrl || primaryDriveUrl || fallbackShelfPhoto,
+      photoUrl: primaryCompleted?.capturedPhotoUrl || primaryDriveUrl || '',
       annotatedPhotoUrl: primaryDriveUrl || primaryCompleted?.annotatedPhotoUrl || undefined,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       auditDurationSeconds: elapsedSeconds,
@@ -3962,8 +3979,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       outletName: outlet.name,
       repIdOrName: userProfile?.repId || userProfile?.name || '',
       category,
-      latitude: coords.latitude,
-      longitude: coords.longitude,
+      latitude: coords.latitude ?? undefined,
+      longitude: coords.longitude ?? undefined,
       totalFacings: combinedTotalFacings,
       shareOfShelfPct: primarySharePct,
       oosSkus: detectedOosBrands.join(', ') || 'None',
@@ -3989,8 +4006,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       shareOfShelfLabel: primaryLabel,
       brandBreakdown: Object.entries(combinedCounts).map(([b, cnt]) => `${b}: ${cnt}`).join(' | '),
       discrepancyLog: fullDiscrepancyLog,
-      latitude: coords.latitude,
-      longitude: coords.longitude,
+      latitude: coords.latitude ?? undefined,
+      longitude: coords.longitude ?? undefined,
       locationSource: coords.source,
       priceTagOk,
       posmShelfSticker,
@@ -4007,8 +4024,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       date: dohaDate,
       rep: userProfile?.name || '',
       outlet: outlet.name,
-      gps_lat: coords.latitude,
-      gps_lng: coords.longitude,
+      gps_lat: coords.latitude ?? null,
+      gps_lng: coords.longitude ?? null,
       data_confidence: questionnaireAnswers.fo_confidence || 'High',
       categories_completed: category
     };
@@ -4032,8 +4049,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       originalAiCounts: combinedOrigCounts,
       discrepancyLog: fullDiscrepancyLog,
       unmappedRemark: outlet.unmappedRemark,
-      latitude: coords.latitude,
-      longitude: coords.longitude,
+      latitude: coords.latitude ?? null,
+      longitude: coords.longitude ?? null,
       locationSource: coords.source,
       priceTagOk,
       posmShelfSticker,
@@ -4187,8 +4204,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           outletName: outlet.name,
           repIdOrName: userProfile?.repId || userProfile?.name || '',
           category,
-          latitude: coords?.latitude ?? outlet.latitude ?? 25.2854,
-          longitude: coords?.longitude ?? outlet.longitude ?? 51.5310,
+          latitude: coords?.latitude ?? outlet.latitude ?? undefined,
+          longitude: coords?.longitude ?? outlet.longitude ?? undefined,
           totalFacings: combinedTotalFacings,
           shareOfShelfPct: primarySharePct,
           oosSkus: 'None',
@@ -4213,9 +4230,9 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           shareOfShelfLabel: primaryLabel,
           brandBreakdown: Object.entries(combinedCounts).map(([b, cnt]) => `${b}: ${cnt}`).join(' | '),
           discrepancyLog: formatDiscrepancyLog(combinedOrigCounts, combinedCounts),
-          latitude: coords?.latitude ?? outlet.latitude ?? 25.2854,
-          longitude: coords?.longitude ?? outlet.longitude ?? 51.5310,
-          locationSource: coords?.source || 'device_gps',
+          latitude: coords?.latitude ?? outlet.latitude ?? undefined,
+          longitude: coords?.longitude ?? outlet.longitude ?? undefined,
+          locationSource: coords?.source || (outlet.latitude != null && outlet.longitude != null ? 'outlet_fallback' : 'unavailable'),
           priceTagOk,
           posmShelfSticker,
           posmWobblers,
@@ -4227,8 +4244,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           date: getDohaDateKey(),
           rep: userProfile?.name || '',
           outlet: outlet.name,
-          gps_lat: coords?.latitude ?? outlet.latitude ?? 25.2854,
-          gps_lng: coords?.longitude ?? outlet.longitude ?? 51.5310,
+          gps_lat: coords?.latitude ?? outlet.latitude ?? null,
+          gps_lng: coords?.longitude ?? outlet.longitude ?? null,
           data_confidence: questionnaireAnswers.fo_confidence || 'High',
           categories_completed: category
         },
@@ -4250,9 +4267,9 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
           originalAiCounts: combinedOrigCounts,
           discrepancyLog: formatDiscrepancyLog(combinedOrigCounts, combinedCounts),
           unmappedRemark: outlet.unmappedRemark,
-          latitude: coords?.latitude ?? outlet.latitude ?? 25.2854,
-          longitude: coords?.longitude ?? outlet.longitude ?? 51.5310,
-          locationSource: coords?.source || 'device_gps',
+          latitude: coords?.latitude ?? outlet.latitude ?? null,
+          longitude: coords?.longitude ?? outlet.longitude ?? null,
+          locationSource: coords?.source || (outlet.latitude != null && outlet.longitude != null ? 'outlet_fallback' : 'unavailable'),
           priceTagOk,
           posmShelfSticker,
           posmWobblers,
@@ -4406,12 +4423,12 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
     if (resultsAisleView === 'ALL') {
       if (capturedBaySessions.length > 1) {
         const cachedRaw = panoramaCache.signature === panoramaSignature ? panoramaCache.rawUrl : null;
-        return cachedRaw || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
+        return cachedRaw || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || '';
       }
-      return (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
+      return (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || '';
     }
-    return viewSession?.capturedPhotoUrl || viewSession?.annotatedPhotoUrl || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
-  }, [resultsAisleView, capturedBaySessions, panoramaCache, panoramaSignature, capturedAisles, aisleSessions, viewSession, fallbackShelfPhoto]);
+    return viewSession?.capturedPhotoUrl || viewSession?.annotatedPhotoUrl || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || '';
+  }, [resultsAisleView, capturedBaySessions, panoramaCache, panoramaSignature, capturedAisles, aisleSessions, viewSession]);
 
   const displayAnnotatedPhoto = useMemo(() => {
     if (showRawPhotoComparison) return activePhotoDisplay;
@@ -4419,14 +4436,14 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       if (capturedBaySessions.length > 1) {
         const cachedAnnotated =
           panoramaCache.signature === panoramaSignature ? panoramaCache.annotatedUrl : null;
-        return cachedAnnotated || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.annotatedPhotoUrl || aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
+        return cachedAnnotated || (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.annotatedPhotoUrl || aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || '';
       }
-      return (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.annotatedPhotoUrl || aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || fallbackShelfPhoto;
+      return (capturedAisles[0] ? aisleSessions[capturedAisles[0]]?.annotatedPhotoUrl || aisleSessions[capturedAisles[0]]?.capturedPhotoUrl : null) || '';
     }
-    return viewSession?.annotatedPhotoUrl || viewSession?.capturedPhotoUrl || fallbackShelfPhoto;
-  }, [showRawPhotoComparison, activePhotoDisplay, resultsAisleView, capturedBaySessions, panoramaCache, panoramaSignature, capturedAisles, aisleSessions, viewSession, fallbackShelfPhoto]);
+    return viewSession?.annotatedPhotoUrl || viewSession?.capturedPhotoUrl || '';
+  }, [showRawPhotoComparison, activePhotoDisplay, resultsAisleView, capturedBaySessions, panoramaCache, panoramaSignature, capturedAisles, aisleSessions, viewSession]);
 
-  const rawDisplaySrc = displayAnnotatedPhoto || activePhotoDisplay || fallbackShelfPhoto;
+  const rawDisplaySrc = displayAnnotatedPhoto || activePhotoDisplay || '';
   const {
     resolvedUrl: driveResolvedBlobOrDirect,
     isDriveUrl: isDisplayDriveUrl,
@@ -4439,7 +4456,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
 
   const resolvedImgSrc = useMemo(() => {
     const rawSrc = rawDisplaySrc;
-    if (!rawSrc) return fallbackShelfPhoto;
+    if (!rawSrc) return '';
 
     // Directly return base64 Data URLs, blob URLs, and local workspace image paths
     if (
@@ -4456,13 +4473,13 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
       if (imgErrorLevel === 0) return driveResolvedBlobOrDirect || toDirectDriveImageUrl(rawSrc) || rawSrc;
       if (imgErrorLevel === 1) return toDirectDriveImageUrl(rawSrc) || rawSrc;
       if (imgErrorLevel === 2) return toAlternativeDriveImageUrl(rawSrc) || rawSrc;
-      return fallbackShelfPhoto;
+      return '';
     }
 
     if (imgErrorLevel === 0) return toDirectDriveImageUrl(rawSrc) || rawSrc;
     if (imgErrorLevel === 1) return toAlternativeDriveImageUrl(rawSrc) || rawSrc;
-    return rawSrc || fallbackShelfPhoto;
-  }, [rawDisplaySrc, isDisplayDriveUrl, isResolvingDrive, driveResolvedBlobOrDirect, imgErrorLevel, fallbackShelfPhoto]);
+    return rawSrc || '';
+  }, [rawDisplaySrc, isDisplayDriveUrl, isResolvingDrive, driveResolvedBlobOrDirect, imgErrorLevel]);
 
   // Lightbox Image resolution:
   // When in CAPTURE step, ALWAYS display the photo the user actually captured!
@@ -4473,8 +4490,8 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
         return capturedBay.capturedPhotoUrl;
       }
     }
-    return resolvedImgSrc || fallbackShelfPhoto;
-  }, [step, aisleSessions, lastCapturedAisle, currentAisle, resolvedImgSrc, fallbackShelfPhoto]);
+    return resolvedImgSrc || '';
+  }, [step, aisleSessions, lastCapturedAisle, currentAisle, resolvedImgSrc]);
 
   // Elapsed analysis seconds formatted quietly (multiples of 5s)
   const getQuietElapsedText = (session?: AisleSession) => {
@@ -4780,13 +4797,15 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                 }`}
               />
 
-              {/* Fallback Shelf Photo */}
+              {/* Camera Stream Placeholder when Hardware Stream Not Active */}
               {!cameraStreamActive && (
-                <img
-                  src={fallbackShelfPhoto}
-                  alt={`${category} Supermarket Shelf`}
-                  className="absolute inset-0 w-full h-full object-cover opacity-75"
-                />
+                <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-[#020B18]">
+                  <Camera size={28} className="text-[#008DFF]/70 mb-2" />
+                  <p className="text-xs font-bold text-white/85">Camera preview unavailable</p>
+                  <p className="text-[11px] text-white/55 mt-0.5 max-w-xs">
+                    Allow camera access or use gallery upload below to capture the {category} shelf.
+                  </p>
+                </div>
               )}
 
               {/* Subtle Edge Vignette */}
@@ -5325,7 +5344,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
             previewPhotoUrl={
               aisleSessions[posmActiveBayKey]?.capturedPhotoUrl ||
               capturedBaySessions[0]?.capturedPhotoUrl ||
-              fallbackShelfPhoto
+              null
             }
             onReconnectAi={() => {
               void handleReconnectAuditStatus();
@@ -5484,7 +5503,7 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                       {isStitchingPanorama ? 'Assembling Panorama…' : 'Loading Annotated Image…'}
                     </span>
                   </div>
-                ) : (
+                ) : resolvedImgSrc ? (
                   <img
                     ref={shelfImgRef}
                     src={resolvedImgSrc}
@@ -5494,6 +5513,14 @@ export const CameraWorkflowScreen: React.FC<CameraWorkflowScreenProps> = ({
                     onLoad={updateDisplayedImgRect}
                     onError={() => setImgErrorLevel((prev) => Math.min(3, prev + 1))}
                   />
+                ) : (
+                  <div className="flex flex-col items-center justify-center p-4 text-center">
+                    <ImageIcon size={24} className="mb-1.5 opacity-60 text-[#008DFF]" />
+                    <span className="text-xs font-bold text-white/90">Shelf photo unavailable</span>
+                    <span className="text-[11px] text-white/60 mt-0.5">
+                      Capture or retake a photo to view annotated detections.
+                    </span>
+                  </div>
                 )}
 
                 <div

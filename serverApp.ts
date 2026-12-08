@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import {
   AuthSessionProfile,
   checkLoginRateLimit,
@@ -9,12 +10,14 @@ import {
   extractTokenFromRequest,
   getClientIp,
   getEnvConfiguredPinHash,
+  hasValidProductionSessionSecret,
   isDemoLoginEnabled,
   isServerSupervisorRole,
   matchesSessionIdentity,
+  normalizeRepIdToken,
   normalizeToScryptHash,
   recordLoginFailure,
-  requireAuth,
+  requireAuth as requireAuthBase,
   requireSupervisor,
   resetLoginFailures,
   revokeSessionToken,
@@ -27,76 +30,13 @@ import {
   verifySessionToken,
   VerifiedAuthSession
 } from './serverAuth.js';
-
-// Target Google Spreadsheet & Drive Folder IDs
-const TARGET_SPREADSHEET_ID = '1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8';
-const TARGET_SPREADSHEET_URL =
-  'https://docs.google.com/spreadsheets/d/1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8/edit';
-const TARGET_DRIVE_FOLDER_ID = '19gOKo7bgAMoB4zu_DBSbodeEr_wMGJCL';
-const TARGET_DRIVE_FOLDER_URL =
-  'https://drive.google.com/drive/folders/19gOKo7bgAMoB4zu_DBSbodeEr_wMGJCL';
-
-const PLANOGRAMS_WEB_APP_URL =
-  process.env.PLANOGRAMS_WEB_APP_URL ||
-  'https://script.google.com/macros/s/AKfycbxK37aAtr99B6ulD2FxRklFYfO587iHceiJtE00OcDhxdfbdJqx3-b0UifjRcMf8RHQAQ/exec';
-
-const DEFAULT_N8N_WEBHOOK_URL =
-  process.env.N8N_WEBHOOK_URL || 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-visit-audit';
-
-const SERVER_FALLBACK_EXECUTIVES = [
-  { name: 'Safwan Asif', username: 'safwan_asif', repId: '#19', territory: 'Qatar Modern Trade', role: 'Senior Merchandiser Executive' },
-  { name: 'SHYJU PUTHALATH KUNIYIL', username: 'shyju_puthalath', repId: '#101', territory: 'Al Meera & Safari Zone', role: 'Modern Trade Executive' },
-  { name: 'NIZAMUDEEN ABDUL MAJEED ABDUL MAJEE', username: 'nizamudeen_abdul', repId: '#102', territory: 'FFC & Airport Modern Trade', role: 'Modern Trade Executive' },
-  { name: 'JOSEPH MEHAL VINCILO', username: 'joseph_mehal', repId: '#103', territory: 'Wakra & Grand Mall Sector', role: 'Modern Trade Executive' },
-  { name: 'SK IMRAN AHMED', username: 'sk_imran_ahmed', repId: '#104', territory: 'Carrefour & Monoprix Zone', role: 'Modern Trade Executive' },
-  { name: 'MOHAMED CASIM NISHAD', username: 'mohamed_casim', repId: '#105', territory: 'North & West Modern Trade', role: 'Modern Trade Executive' },
-  { name: 'JUNAID ABDUL KAREEM VADAKKAY AZHIKK', username: 'junaid_abdul_kareem', repId: '#106', territory: 'Rawabi & Budget Sector', role: 'Modern Trade Executive' },
-  { name: 'SHAFEEQ PUNNILATH ABDUL RAHIMAN', username: 'shafeeq_punnilath', repId: '#107', territory: 'Saudia & Regency Zone', role: 'Modern Trade Executive' },
-  { name: 'THAJUDEEN ABDUL MAJEED ALI AHMMED', username: 'thajudeen_abdul_majeed', repId: '#108', territory: 'Lulu Hypermarkets Sector', role: 'Modern Trade Executive' },
-  { name: 'SIRAJ MOHAMMED ABDUL AZIZ', username: 'siraj_mohammed', repId: '#109', territory: 'Central Modern Trade', role: 'Modern Trade Executive' }
-];
-
-function mergeExecutivesWithFallback(sheetExecs?: any[]): any[] {
-  const byUsername = new Map<string, any>();
-
-  if (Array.isArray(sheetExecs)) {
-    for (const rawExec of sheetExecs) {
-      if (!rawExec || typeof rawExec !== 'object') continue;
-      const username = String(rawExec.username || '').trim().toLowerCase();
-      const name = String(rawExec.name || '').trim();
-      if (!username && !name) continue;
-      const fallbackMatch = SERVER_FALLBACK_EXECUTIVES.find(
-        (fb) => fb.username.toLowerCase() === username || fb.name.toLowerCase() === name.toLowerCase()
-      );
-      const { pin: legacyPin, role: rawRole, ...rest } = rawExec;
-      const pinHash =
-        rawExec.pinHash ||
-        (legacyPin ? normalizeToScryptHash(String(legacyPin), username || fallbackMatch?.username || 'exec') : '');
-      const resolvedUsername = fallbackMatch?.username || username;
-      const resolvedRole =
-        rawRole && rawRole !== 'Modern Trade Executive'
-          ? String(rawRole)
-          : fallbackMatch?.role || String(rawRole || 'Modern Trade Executive');
-
-      byUsername.set(resolvedUsername, {
-        ...fallbackMatch,
-        ...rest,
-        username: resolvedUsername,
-        role: resolvedRole,
-        ...(pinHash ? { pinHash } : {})
-      });
-    }
-  }
-
-  for (const fb of SERVER_FALLBACK_EXECUTIVES) {
-    const key = fb.username.toLowerCase();
-    if (!byUsername.has(key)) {
-      byUsername.set(key, { ...fb, rawRepId: fb.repId.replace(/^#/, '') });
-    }
-  }
-
-  return Array.from(byUsername.values());
-}
+import {
+  getEnvValidationReport,
+  getServerConfig,
+  isExecutivesSheetConfigured,
+  isPjpCoreConfigured,
+  isProductionRuntime as isProdEnvRuntime
+} from './serverConfig.js';
 
 function isPrivateOrLocalHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
@@ -187,15 +127,6 @@ function getDohaIsoDisplay(date = new Date()): string {
     return date.toISOString();
   }
 }
-
-const PJP_MASTER_SHEET_ID =
-  process.env.PJP_MASTER_SHEET_ID || '1utP_XvGTmAmduJOujPZO31BWVnd9kRV1lez-8Wh5FTI';
-const PJP_TAB_GIDS = {
-  customerMaster: process.env.PJP_GID_CUSTOMER_MASTER || '0',
-  executiveAssignments: process.env.PJP_GID_ASSIGNMENTS || '1612685523',
-  pjpSchedule: process.env.PJP_GID_SCHEDULE || '1710652195',
-  executives: process.env.PJP_GID_EXECUTIVES || '1561394590'
-};
 
 interface PjpRouteStopInput {
   id: string;
@@ -431,6 +362,319 @@ export function createApiApp(): express.Express {
     };
   };
 
+  const parseCsvTableStrict = (
+    csvText: string | null,
+    schema: 'customer_master' | 'assignments' | 'schedule' | 'executives'
+  ): { ok: true; headers: string[]; rows: string[][] } | { ok: false; error: string } => {
+    if (!csvText || typeof csvText !== 'string') {
+      return { ok: false, error: `Empty or missing upstream response for ${schema} tab.` };
+    }
+    const clean = csvText.replace(/^\uFEFF/, '').trim();
+    if (!clean) {
+      return { ok: false, error: `Blank CSV response for ${schema} tab.` };
+    }
+    const lowerStart = clean.slice(0, 64).toLowerCase();
+    if (lowerStart.startsWith('<!doctype') || lowerStart.startsWith('<html') || lowerStart.startsWith('<')) {
+      return { ok: false, error: `Google Sheet returned HTML/redirect instead of CSV for ${schema} tab.` };
+    }
+    const lines = clean.split(/\r?\n/);
+    if (lines.length < 1 || !lines[0]?.trim()) {
+      return { ok: false, error: `Missing CSV header row for ${schema} tab.` };
+    }
+    const headers = parseCsvLineSafe(lines[0]).map((h) => h.replace(/^"|"$/g, '').toLowerCase().trim());
+    const hasCol = (candidates: string[]) =>
+      headers.some((h) => candidates.some((c) => h === c || h.includes(c)));
+
+    if (schema === 'executives') {
+      if (!hasCol(['username', 'name', 'executive']) || !hasCol(['rep_id', 'repid'])) {
+        return {
+          ok: false,
+          error: `Invalid Executives CSV schema: expected username/name and rep_id headers, got [${headers.join(', ')}].`
+        };
+      }
+    } else if (schema === 'customer_master') {
+      if (!hasCol(['sap_code', 'sap code', 'sap']) && !hasCol(['cust_name', 'customer name', 'outlet name'])) {
+        return {
+          ok: false,
+          error: `Invalid Customer_Master CSV schema: expected sap_code/cust_name headers, got [${headers.join(', ')}].`
+        };
+      }
+    } else if (schema === 'assignments') {
+      if (!hasCol(['sap_code', 'sap']) || !hasCol(['executive', 'username', 'rep_id', 'repid'])) {
+        return {
+          ok: false,
+          error: `Invalid Executive_Assignments CSV schema: got [${headers.join(', ')}].`
+        };
+      }
+    } else if (schema === 'schedule') {
+      if (!hasCol(['sap_code', 'sap']) || !hasCol(['date', 'executive', 'rep_id', 'repid'])) {
+        return {
+          ok: false,
+          error: `Invalid PJP_Schedule CSV schema: got [${headers.join(', ')}].`
+        };
+      }
+    }
+
+    const rows: string[][] = [];
+    for (let i = 1; i < lines.length; i++) {
+      if (!lines[i] || !lines[i].trim()) continue;
+      rows.push(parseCsvLineSafe(lines[i]));
+    }
+    return { ok: true, headers, rows };
+  };
+
+  const normalizeRepDisplay = (raw: string): string => {
+    const cleaned = String(raw || '').trim();
+    if (!cleaned) return '';
+    return cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
+  };
+
+  const parseExecutivesCsvStrict = (
+    csvText: string | null
+  ): { ok: true; executives: any[] } | { ok: false; error: string } => {
+    const table = parseCsvTableStrict(csvText, 'executives');
+    if (!table.ok) return table;
+    const findExCol = (candidates: string[], fallbackIdx: number) => {
+      const exact = table.headers.findIndex((h) => candidates.some((c) => h === c));
+      if (exact >= 0) return exact;
+      const partial = table.headers.findIndex((h) => candidates.some((c) => h.includes(c)));
+      return partial >= 0 ? partial : fallbackIdx;
+    };
+    const exRosterIdx = findExCol(['rep_roster', 'roster'], 0);
+    const exRepIdIdx = findExCol(['rep_id', 'repid'], 1);
+    const exDisplayIdx = findExCol(['executive', 'name', 'full_name', 'employee_name', 'username'], 2);
+    const exUsernameColIdx = table.headers.findIndex((h) =>
+      ['username', 'user_name', 'login'].includes(h)
+    );
+    const exPinIdx = findExCol(['pin'], 3);
+    const exTerrIdx = findExCol(['territory', 'area', 'account'], 4);
+    const exRoleIdx = table.headers.findIndex((h) =>
+      ['role', 'designation', 'title'].some((c) => h.includes(c))
+    );
+
+    const executives: any[] = [];
+    for (const cols of table.rows) {
+      const displayName = sanitizeExternalText(cols[exDisplayIdx] || '', 120);
+      const rawRepId = cleanSapString(cols[exRepIdIdx] || '');
+      if (!displayName && !rawRepId) continue;
+      const safeName = displayName || `Executive ${rawRepId}`;
+      const explicitUsernameRaw =
+        exUsernameColIdx >= 0 ? sanitizeExternalText(cols[exUsernameColIdx] || '', 80) : '';
+      const explicitUsername = explicitUsernameRaw
+        ? explicitUsernameRaw
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+        : '';
+      const slug =
+        explicitUsername ||
+        safeName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '') ||
+        `rep_${rawRepId}`;
+      const rawSheetPin = String(cols[exPinIdx] || '').trim();
+      const pinHash = rawSheetPin ? normalizeToScryptHash(rawSheetPin, slug) : '';
+      const csvRole = exRoleIdx >= 0 ? sanitizeExternalText(cols[exRoleIdx] || '', 80) : '';
+      executives.push({
+        repRoster: sanitizeExternalText(cols[exRosterIdx] || '', 40),
+        repId: normalizeRepDisplay(rawRepId),
+        rawRepId: rawRepId.replace(/^#/, ''),
+        name: safeName,
+        username: slug,
+        ...(pinHash ? { pinHash } : {}),
+        territory:
+          sanitizeExternalText(cols[exTerrIdx] || 'Qatar Modern Trade', 120) ||
+          'Qatar Modern Trade',
+        role: csvRole || 'Modern Trade Executive'
+      });
+    }
+    return { ok: true, executives };
+  };
+
+  interface AuthoritativeExecFetchResult {
+    ok: boolean;
+    status: 'live' | 'empty' | 'unavailable';
+    configured: boolean;
+    source: string;
+    fetchedAt: number;
+    executives: any[];
+    error?: string;
+  }
+
+  let cachedExecutivesDirectory: {
+    executives: any[];
+    fetchedAt: number;
+    sheetKey: string;
+  } | null = null;
+  let inFlightExecutivesFetch: Promise<AuthoritativeExecFetchResult> | null = null;
+
+  const fetchAuthoritativeExecutives = async (
+    opts: { force?: boolean } = {}
+  ): Promise<AuthoritativeExecFetchResult> => {
+    const cfg = getServerConfig();
+    if (!isExecutivesSheetConfigured(cfg)) {
+      cachedExecutivesDirectory = null;
+      return {
+        ok: false,
+        status: 'unavailable',
+        configured: false,
+        source: 'unconfigured',
+        fetchedAt: Date.now(),
+        executives: [],
+        error:
+          'Executives Google Sheet is not configured (set PJP_MASTER_SHEET_ID and PJP_GID_EXECUTIVES).'
+      };
+    }
+
+    const sheetKey = `${cfg.pjpMasterSheetId}:${cfg.pjpTabGids.executives}`;
+    if (!opts.force && inFlightExecutivesFetch) {
+      return inFlightExecutivesFetch;
+    }
+
+    const run = (async (): Promise<AuthoritativeExecFetchResult> => {
+      try {
+        const execUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+          cfg.pjpMasterSheetId
+        )}/export?format=csv&gid=${encodeURIComponent(cfg.pjpTabGids.executives)}`;
+        const r = await fetch(execUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
+        if (!r.ok) {
+          return {
+            ok: false,
+            status: 'unavailable',
+            configured: true,
+            source: 'upstream_http_error',
+            fetchedAt: Date.now(),
+            executives: [],
+            error: `Executives sheet returned HTTP ${r.status}.`
+          };
+        }
+        const text = await r.text();
+        const parsed = parseExecutivesCsvStrict(text);
+        if (!parsed.ok) {
+          return {
+            ok: false,
+            status: 'unavailable',
+            configured: true,
+            source: 'invalid_csv_schema',
+            fetchedAt: Date.now(),
+            executives: [],
+            error: parsed.error
+          };
+        }
+        const now = Date.now();
+        cachedExecutivesDirectory = {
+          executives: parsed.executives,
+          fetchedAt: now,
+          sheetKey
+        };
+        if (cachedPjpPayload) {
+          cachedPjpPayload.executives = parsed.executives;
+        }
+        return {
+          ok: true,
+          status: parsed.executives.length === 0 ? 'empty' : 'live',
+          configured: true,
+          source: 'live_sheet',
+          fetchedAt: now,
+          executives: parsed.executives
+        };
+      } catch (err: any) {
+        return {
+          ok: false,
+          status: 'unavailable',
+          configured: true,
+          source: 'network_error',
+          fetchedAt: Date.now(),
+          executives: [],
+          error: err?.message || 'Unable to reach Executives Google Sheet.'
+        };
+      }
+    })();
+
+    if (!opts.force) {
+      inFlightExecutivesFetch = run;
+    }
+    try {
+      return await run;
+    } finally {
+      if (inFlightExecutivesFetch === run) {
+        inFlightExecutivesFetch = null;
+      }
+    }
+  };
+
+  // Authoritative fail-closed authentication middleware (validates token + live Executives sheet roster)
+  const requireAuth: express.RequestHandler = (req, res, next) => {
+    requireAuthBase(req, res, () => {
+      const cfg = getServerConfig();
+      if (cfg.isProductionRuntime && !hasValidProductionSessionSecret()) {
+        return res.status(503).json({
+          ok: false,
+          success: false,
+          error: 'SESSION_SECRET is not configured for production authentication.'
+        });
+      }
+      if (!isExecutivesSheetConfigured(cfg)) {
+        if (cfg.isProductionRuntime) {
+          return res.status(503).json({
+            ok: false,
+            success: false,
+            error: 'Executives Google Sheet is not configured.'
+          });
+        }
+        return next();
+      }
+      const session = req.authSession!;
+      void fetchAuthoritativeExecutives({ force: false })
+        .then((execRes) => {
+          if (!execRes.ok) {
+            return res.status(503).json({
+              ok: false,
+              success: false,
+              error: execRes.error || 'Authoritative executive roster verification unavailable.'
+            });
+          }
+          const matched = execRes.executives.find(
+            (e: any) =>
+              String(e?.username || '').trim().toLowerCase() === session.username.toLowerCase()
+          );
+          if (!matched) {
+            clearSessionCookie(res, req);
+            return res.status(401).json({
+              ok: false,
+              success: false,
+              error: 'Executive account is no longer active in the Executives sheet.'
+            });
+          }
+          const liveRole = String(matched.role || '').trim().toLowerCase();
+          const sessionRole = String(session.role || '').trim().toLowerCase();
+          const liveRepNorm = normalizeRepIdToken(matched.repId);
+          const sessionRepNorm = normalizeRepIdToken(session.repId);
+          if (
+            liveRole !== sessionRole ||
+            isServerSupervisorRole(matched.role) !== isServerSupervisorRole(session.role) ||
+            liveRepNorm !== sessionRepNorm
+          ) {
+            clearSessionCookie(res, req);
+            return res.status(401).json({
+              ok: false,
+              success: false,
+              error: 'Executive role or Rep ID changed. Please sign in again.'
+            });
+          }
+          return next();
+        })
+        .catch(() =>
+          res.status(503).json({
+            ok: false,
+            success: false,
+            error: 'Authoritative executive roster verification unavailable.'
+          })
+        );
+    });
+  };
+
   app.use(
     '/api/upload-drive-photo',
     createRouteRateLimiter({ name: 'upload_photo', windowMs: 60_000, maxRequests: 40 })
@@ -652,10 +896,9 @@ export function createApiApp(): express.Express {
     return sanitized;
   };
 
-  const isProductionRuntime =
-    process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
-  const allowLocalVisionJobStore =
-    !isProductionRuntime || process.env.ALLOW_LOCAL_VISION_JOB_STORE === 'true';
+  const initialCfg = getServerConfig();
+  const isProductionRuntime = initialCfg.isProductionRuntime || isProdEnvRuntime();
+  const allowLocalVisionJobStore = initialCfg.allowLocalVisionJobStore;
 
   const VISION_ABANDONED_PRE_UPLOAD_TTL_MS = 45 * 1000;
   const VISION_ABANDONED_UPLOADING_TTL_MS = 90 * 1000;
@@ -864,13 +1107,16 @@ export function createApiApp(): express.Express {
     return timingSafeStringEqual(headerToken, adminSecret);
   };
 
-  let cachedPlanogramsPayload: { planograms: any[]; fetchedAt: number } | null = null;
-  try {
-    if (fs.existsSync(PLANOGRAMS_CACHE_FILE)) {
-      cachedPlanogramsPayload = JSON.parse(fs.readFileSync(PLANOGRAMS_CACHE_FILE, 'utf-8'));
+  // Non-authoritative in-memory warm cache only; Vercel /tmp is never used as durable persistence
+  let cachedPlanogramsPayload: { planograms: any[]; fetchedAt: number; status?: 'live' | 'empty' } | null = null;
+  if (!isVercel) {
+    try {
+      if (fs.existsSync(PLANOGRAMS_CACHE_FILE)) {
+        cachedPlanogramsPayload = JSON.parse(fs.readFileSync(PLANOGRAMS_CACHE_FILE, 'utf-8'));
+      }
+    } catch {
+      cachedPlanogramsPayload = null;
     }
-  } catch {
-    cachedPlanogramsPayload = null;
   }
 
   let cachedPjpPayload: {
@@ -883,17 +1129,21 @@ export function createApiApp(): express.Express {
     sheet2Visits?: any[];
     sheet2Audits?: any[];
     sheet2DigestVersion?: string;
+    sheetKey?: string;
+    status?: 'live' | 'empty';
     fetchedAt: number;
   } | null = null;
-  try {
-    if (fs.existsSync(PJP_CACHE_FILE)) {
-      cachedPjpPayload = JSON.parse(fs.readFileSync(PJP_CACHE_FILE, 'utf-8'));
-      if (cachedPjpPayload) {
-        cachedPjpPayload.executives = mergeExecutivesWithFallback(cachedPjpPayload.executives);
+  if (!isVercel) {
+    try {
+      if (fs.existsSync(PJP_CACHE_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(PJP_CACHE_FILE, 'utf-8'));
+        if (parsed && typeof parsed === 'object') {
+          cachedPjpPayload = parsed;
+        }
       }
+    } catch {
+      cachedPjpPayload = null;
     }
-  } catch {
-    cachedPjpPayload = null;
   }
 
   const osrmRouteCache = new Map<
@@ -929,10 +1179,11 @@ export function createApiApp(): express.Express {
         error: 'Unauthorized: admin configuration access requires valid credentials'
       });
     }
+    const cfg = getServerConfig();
     return res.json({
       success: true,
       hasAppsScriptUrl: Boolean(runtimeAppsScriptUrl),
-      spreadsheetId: TARGET_SPREADSHEET_ID,
+      spreadsheetId: cfg.auditSpreadsheetId || null,
       useSheetsV2,
       hasSheetsV2Url: Boolean(sheetsV2Url),
       hasSheetsV2ApiKey: Boolean(sheetsV2ApiKey)
@@ -1031,6 +1282,8 @@ export function createApiApp(): express.Express {
       const auditId = String(auditData.auditId || auditData.rowKey || '').trim();
       const logId = auditId || `audit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
 
+      const serverCfg = getServerConfig();
+
       if (auditId && !auditData.forceRetry) {
         const existingMatch = existingLogs.find((item) => item && (item.auditId === auditId || item.id === auditId));
         if (existingMatch) {
@@ -1039,10 +1292,10 @@ export function createApiApp(): express.Express {
             deduplicated: true,
             message: '✓ Audit row already recorded for this audit identifier',
             appsScriptStatus: 'deduplicated',
-            spreadsheetId: TARGET_SPREADSHEET_ID,
-            spreadsheetUrl: TARGET_SPREADSHEET_URL,
-            driveFolderId: TARGET_DRIVE_FOLDER_ID,
-            driveFolderUrl: TARGET_DRIVE_FOLDER_URL,
+            spreadsheetId: serverCfg.auditSpreadsheetId || null,
+            spreadsheetUrl: serverCfg.auditSpreadsheetUrl || null,
+            driveFolderId: serverCfg.auditDriveFolderId || null,
+            driveFolderUrl: serverCfg.auditDriveFolderUrl || null,
             logId: existingMatch.id,
             record: existingMatch
           });
@@ -1068,11 +1321,20 @@ export function createApiApp(): express.Express {
         500
       );
       const unmappedRemark = sanitizeExternalText(auditData.unmappedRemark || '', 500);
+      const rawLat = auditData.latitude;
+      const rawLng = auditData.longitude;
       const latitude =
-        typeof auditData.latitude === 'number' ? auditData.latitude : Number(auditData.latitude) || 25.2854;
+        rawLat !== undefined && rawLat !== null && String(rawLat).trim() !== '' && Number.isFinite(Number(rawLat))
+          ? Number(rawLat)
+          : null;
       const longitude =
-        typeof auditData.longitude === 'number' ? auditData.longitude : Number(auditData.longitude) || 51.531;
-      const locationSource = sanitizeExternalText(auditData.locationSource || 'device_gps', 40);
+        rawLng !== undefined && rawLng !== null && String(rawLng).trim() !== '' && Number.isFinite(Number(rawLng))
+          ? Number(rawLng)
+          : null;
+      const locationSource = sanitizeExternalText(
+        auditData.locationSource || (latitude !== null && longitude !== null ? 'device_gps' : 'unavailable'),
+        40
+      );
       const accountName = sanitizeExternalText(auditData.accountName || '', 120);
       const outletCode = sanitizeExternalText(auditData.outletCode || '', 60);
 
@@ -1112,8 +1374,8 @@ export function createApiApp(): express.Express {
         driveUrl,
         photoUrl,
         photoDataUrl: photoUrl,
-        driveFolderUrl: TARGET_DRIVE_FOLDER_URL,
-        spreadsheetUrl: TARGET_SPREADSHEET_URL,
+        driveFolderUrl: serverCfg.auditDriveFolderUrl || '',
+        spreadsheetUrl: serverCfg.auditSpreadsheetUrl || '',
         replyText: escapeSheetFormulaCell(auditData.replyText || 'QFI Visit Audit Record'),
         created_at: new Date().toISOString()
       };
@@ -1134,7 +1396,7 @@ export function createApiApp(): express.Express {
         // Non-fatal on ephemeral serverless runtime
       }
 
-      let appsScriptStatus = 'none';
+      let appsScriptStatus = useSheetsV2 && sheetsV2Url && sheetsV2ApiKey ? 'sheets_v2_primary' : 'none';
       const targetAppsScriptUrl = runtimeAppsScriptUrl || process.env.APPS_SCRIPT_URL;
       if (targetAppsScriptUrl && !auditData.skipAppsScriptForward) {
         try {
@@ -1148,6 +1410,46 @@ export function createApiApp(): express.Express {
           console.warn('Apps Script forward warning:', err?.message);
           appsScriptStatus = 'forward_error';
         }
+      } else if (serverCfg.n8nSheetWriteWebhookUrl && serverCfg.n8nSheetWriteWebhookUrl.startsWith('https://')) {
+        try {
+          const n8nRes = await fetch(serverCfg.n8nSheetWriteWebhookUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audit_id: logEntry.auditId,
+              timestamp: logEntry.timestamp,
+              rep_id: attributedRepId,
+              rep_name: attributedRepName,
+              account_name: accountName,
+              outlet_id: sanitizeExternalText(auditData.outletId, 80),
+              outlet_code: outletCode,
+              outlet_name: safeOutletName,
+              category: safeCategory,
+              total_facings: auditData.totalFacings ?? 0,
+              share_of_shelf_pct: auditData.shareOfShelfPct ?? 0,
+              share_of_shelf_label: auditData.shareOfShelfLabel || 'QFI SOS',
+              counts: auditData.counts || {},
+              original_ai_counts: auditData.originalAiCounts || auditData.counts || {},
+              discrepancy_log: discrepancyLog,
+              unmapped_remark: unmappedRemark,
+              latitude,
+              longitude,
+              location_source: locationSource,
+              price_tag_ok: Boolean(auditData.priceTagOk),
+              posm_shelf_sticker: Boolean(auditData.posmShelfSticker),
+              posm_wobblers: Boolean(auditData.posmWobblers),
+              needs_review: Boolean(auditData.needsReview),
+              drive_id: driveId,
+              drive_url: driveUrl,
+              photo_url: photoUrl,
+              reply_text: auditData.replyText || 'QFI Visit Audit Record'
+            })
+          });
+          appsScriptStatus = n8nRes.ok ? 'n8n_sheet_write_forwarded' : `n8n_http_${n8nRes.status}`;
+        } catch (err: any) {
+          console.warn('n8n sheet-write forward warning:', err?.message);
+          appsScriptStatus = 'n8n_forward_error';
+        }
       }
 
       invalidateServerAuditCaches();
@@ -1155,14 +1457,16 @@ export function createApiApp(): express.Express {
       return res.json({
         success: true,
         message:
-          appsScriptStatus === 'forwarded_successfully'
+          appsScriptStatus === 'forwarded_successfully' || appsScriptStatus === 'n8n_sheet_write_forwarded'
             ? '✓ Recorded directly to Google Sheet & uploaded to Google Drive Folder!'
-            : '✓ Audit row saved locally and queued for Google Sheet & Drive',
+            : appsScriptStatus === 'sheets_v2_primary'
+            ? '✓ Audit recorded via Sheets V2 backend'
+            : '✓ Audit row saved to authenticated backend log',
         appsScriptStatus,
-        spreadsheetId: TARGET_SPREADSHEET_ID,
-        spreadsheetUrl: TARGET_SPREADSHEET_URL,
-        driveFolderId: TARGET_DRIVE_FOLDER_ID,
-        driveFolderUrl: TARGET_DRIVE_FOLDER_URL,
+        spreadsheetId: serverCfg.auditSpreadsheetId || null,
+        spreadsheetUrl: serverCfg.auditSpreadsheetUrl || null,
+        driveFolderId: serverCfg.auditDriveFolderId || null,
+        driveFolderUrl: serverCfg.auditDriveFolderUrl || null,
         logId,
         record: logEntry
       });
@@ -1505,7 +1809,7 @@ export function createApiApp(): express.Express {
         success: true,
         backend: 'V1',
         driveUrl,
-        folderId: TARGET_DRIVE_FOLDER_ID
+        ...(getServerConfig().auditDriveFolderId ? { folderId: getServerConfig().auditDriveFolderId } : {})
       });
     } catch (error: any) {
       console.error('Error in /api/upload-drive-photo:', error);
@@ -1770,7 +2074,7 @@ export function createApiApp(): express.Express {
     if (!reqRep || reqRep.toLowerCase() === 'all') {
       return { scopeRole: 'supervisor' };
     }
-    const pool = mergeExecutivesWithFallback(cachedPjpPayload?.executives);
+    const pool = cachedPjpPayload?.executives || cachedExecutivesDirectory?.executives || [];
     const reqNorm = reqRep.replace(/^#/, '').replace(/^0+/, '').toLowerCase();
     const matched = pool.find(
       (e: any) =>
@@ -2802,7 +3106,7 @@ export function createApiApp(): express.Express {
     try {
       const repMap: Record<string, string> = {};
       const outletMap: Record<string, string> = {};
-      const pool = mergeExecutivesWithFallback(cachedPjpPayload?.executives);
+      const pool = cachedPjpPayload?.executives || cachedExecutivesDirectory?.executives || [];
       for (const e of pool) {
         if (e?.name && e?.repId) repMap[String(e.name).toLowerCase()] = String(e.repId);
       }
@@ -3825,18 +4129,46 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // Public Pre-Login Executive Selector Directory (strictly zero PINs, hashes, or commercial data)
-  app.get('/api/auth/executives', (_req, res) => {
-    const pool = mergeExecutivesWithFallback(cachedPjpPayload?.executives);
+  // Public Pre-Login Executive Selector Directory (strictly from authoritative Executives sheet; zero PINs/hashes)
+  app.get('/api/auth/executives', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const result = await fetchAuthoritativeExecutives({ force: true });
+    if (!result.ok) {
+      return res.status(503).json({
+        ok: false,
+        status: 'unavailable',
+        configured: result.configured,
+        source: result.source,
+        fetchedAt: result.fetchedAt,
+        demoEnabled: isDemoLoginEnabled(),
+        executives: [],
+        error: result.error || 'Executives directory is currently unavailable.'
+      });
+    }
     return res.json({
       ok: true,
+      status: result.status,
+      configured: true,
+      source: result.source,
+      fetchedAt: result.fetchedAt,
       demoEnabled: isDemoLoginEnabled(),
-      executives: stripExecutiveCredentials(pool)
+      executives: stripExecutiveCredentials(result.executives)
     });
   });
 
-  // Current Verified Session Inspection Route
-  app.get('/api/auth/session', (req, res) => {
+  // Current Verified Session Inspection Route (validates HMAC token + authoritative Executives roster)
+  app.get('/api/auth/session', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const cfg = getServerConfig();
+    if (cfg.isProductionRuntime && !hasValidProductionSessionSecret()) {
+      return res.status(503).json({
+        ok: false,
+        authenticated: false,
+        profile: null,
+        error: 'SESSION_SECRET is not configured for production authentication.'
+      });
+    }
+
     const { token } = extractTokenFromRequest(req);
     const session = verifySessionToken(token);
     if (!session) {
@@ -3846,6 +4178,48 @@ export function createApiApp(): express.Express {
         profile: null
       });
     }
+
+    if (isExecutivesSheetConfigured(cfg) || cfg.isProductionRuntime) {
+      const execRes = await fetchAuthoritativeExecutives({ force: true });
+      if (!execRes.ok) {
+        return res.status(503).json({
+          ok: false,
+          authenticated: false,
+          profile: null,
+          error: execRes.error || 'Authoritative executive roster verification unavailable.'
+        });
+      }
+      const matched = execRes.executives.find(
+        (e: any) => String(e?.username || '').trim().toLowerCase() === session.username.toLowerCase()
+      );
+      if (!matched) {
+        clearSessionCookie(res, req);
+        return res.status(401).json({
+          ok: false,
+          authenticated: false,
+          profile: null,
+          error: 'Executive account is no longer active in the Executives sheet.'
+        });
+      }
+      const liveRole = String(matched.role || '').trim().toLowerCase();
+      const sessionRole = String(session.role || '').trim().toLowerCase();
+      const liveRepNorm = normalizeRepIdToken(matched.repId);
+      const sessionRepNorm = normalizeRepIdToken(session.repId);
+      if (
+        liveRole !== sessionRole ||
+        isServerSupervisorRole(matched.role) !== isServerSupervisorRole(session.role) ||
+        liveRepNorm !== sessionRepNorm
+      ) {
+        clearSessionCookie(res, req);
+        return res.status(401).json({
+          ok: false,
+          authenticated: false,
+          profile: null,
+          error: 'Executive role or Rep ID changed. Please sign in again.'
+        });
+      }
+    }
+
     const profile: AuthSessionProfile = {
       name: session.name,
       username: session.username,
@@ -3874,6 +4248,15 @@ export function createApiApp(): express.Express {
 
   // Server-side Executive PIN Verification + Signed Session Issuance + Rate Limiting
   const handleAuthenticateExecutive = async (req: express.Request, res: express.Response) => {
+    const cfg = getServerConfig();
+    if (cfg.isProductionRuntime && !hasValidProductionSessionSecret()) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        error: 'SESSION_SECRET must be configured (>= 32 chars) in production.'
+      });
+    }
+
     const { username, pin, useDemo } = req.body || {};
     const cleanUser = String(username || '').trim().toLowerCase();
     const cleanPin = String(pin || '').trim();
@@ -3890,85 +4273,41 @@ export function createApiApp(): express.Express {
       });
     }
 
-    // Hydrate sheet executives once on cold start so sheet-defined executive PINs work before /api/pjp/live
-    if (!cachedPjpPayload?.executives || cachedPjpPayload.executives.length === 0) {
-      try {
-        const execUrl = `https://docs.google.com/spreadsheets/d/${PJP_MASTER_SHEET_ID}/export?format=csv&gid=${PJP_TAB_GIDS.executives}`;
-        const r = await fetch(execUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
-        if (r.ok) {
-          const text = await r.text();
-          if (text && !text.trim().startsWith('<')) {
-            const lines = text.replace(/^\uFEFF/, '').trim().split(/\r?\n/);
-            if (lines.length >= 2) {
-              const headers = parseCsvLineSafe(lines[0]).map((h) => h.toLowerCase().trim());
-              const colIdx = (cands: string[], fb: number) => {
-                const exact = headers.findIndex((h) => cands.some((c) => h === c));
-                if (exact >= 0) return exact;
-                const partial = headers.findIndex((h) => cands.some((c) => h.includes(c)));
-                return partial >= 0 ? partial : fb;
-              };
-              const exRosterIdx = colIdx(['rep_roster', 'roster'], 0);
-              const exRepIdIdx = colIdx(['rep_id', 'repid'], 1);
-              const exUserIdx = colIdx(['username', 'name', 'executive'], 2);
-              const exPinIdx = colIdx(['pin'], 3);
-              const exTerrIdx = colIdx(['territory', 'area', 'account'], 4);
-              const exRoleIdx = headers.findIndex((h) => ['role', 'designation', 'title'].some((c) => h.includes(c)));
-              const hydrated: any[] = [];
-              for (let i = 1; i < lines.length; i++) {
-                if (!lines[i]?.trim()) continue;
-                const cols = parseCsvLineSafe(lines[i]);
-                const displayName = sanitizeExternalText(cols[exUserIdx] || '', 120);
-                const rawRepId = cleanSapString(cols[exRepIdIdx] || '');
-                if (!displayName && !rawRepId) continue;
-                const safeName = displayName || `Executive ${rawRepId}`;
-                const slug = safeName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || `rep_${rawRepId}`;
-                const rawSheetPin = String(cols[exPinIdx] || '').trim();
-                const pinHash = rawSheetPin ? normalizeToScryptHash(rawSheetPin, slug) : '';
-                const csvRole = exRoleIdx >= 0 ? sanitizeExternalText(cols[exRoleIdx] || '', 80) : '';
-                hydrated.push({
-                  repRoster: sanitizeExternalText(cols[exRosterIdx] || '', 40),
-                  repId: rawRepId ? (rawRepId.startsWith('#') ? rawRepId : `#${rawRepId}`) : '#19',
-                  rawRepId: rawRepId.replace(/^#/, ''),
-                  name: safeName,
-                  username: slug,
-                  ...(pinHash ? { pinHash } : {}),
-                  territory: sanitizeExternalText(cols[exTerrIdx] || 'Qatar Modern Trade', 120) || 'Qatar Modern Trade',
-                  ...(csvRole ? { role: csvRole } : {})
-                });
-              }
-              if (hydrated.length > 0) {
-                cachedPjpPayload = {
-                  ...(cachedPjpPayload || { visits: [], masterOutlets: [], fetchedAt: 0 }),
-                  executives: mergeExecutivesWithFallback(hydrated)
-                };
-              }
-            }
-          }
-        }
-      } catch {
-        // Non-fatal fallback to SERVER_FALLBACK_EXECUTIVES
-      }
+    if (useDemo && !isDemoLoginEnabled()) {
+      return res.status(403).json({
+        ok: false,
+        success: false,
+        error: 'Demo sign-in is disabled in production. Enter your 4-digit PIN.'
+      });
     }
 
-    const pool = mergeExecutivesWithFallback(cachedPjpPayload?.executives);
+    if (!isExecutivesSheetConfigured(cfg)) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        error: 'Executives Google Sheet is not configured on the server.'
+      });
+    }
 
-    const matched =
-      pool.find((e: any) => String(e?.username || '').trim().toLowerCase() === cleanUser) ||
-      SERVER_FALLBACK_EXECUTIVES.find((e) => e.username.toLowerCase() === cleanUser);
+    const execRes = await fetchAuthoritativeExecutives({ force: true });
+    if (!execRes.ok) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        error: execRes.error || 'Authoritative Executives sheet is unavailable. Please retry.'
+      });
+    }
+
+    const matched = execRes.executives.find(
+      (e: any) => String(e?.username || '').trim().toLowerCase() === cleanUser
+    );
 
     if (!matched) {
       recordLoginFailure(clientIp, cleanUser || 'unknown');
-      return res.status(401).json({ ok: false, success: false, error: 'Executive profile not found' });
+      return res.status(401).json({ ok: false, success: false, error: 'Executive profile not found in Executives sheet' });
     }
 
     if (useDemo) {
-      if (!isDemoLoginEnabled()) {
-        return res.status(403).json({
-          ok: false,
-          success: false,
-          error: 'Demo sign-in is disabled in production. Enter your 4-digit PIN.'
-        });
-      }
       resetLoginFailures(clientIp, cleanUser);
       const profile: AuthSessionProfile = {
         name: matched.name,
@@ -3999,15 +4338,15 @@ export function createApiApp(): express.Express {
 
     // Resolve salted scrypt credential hash:
     // 1) Explicit EXEC_PIN_HASHES_JSON env override
-    // 2) Live Google Sheet executive scrypt hash (or normalized legacy pin)
-    // 3) PJP_DEFAULT_SECURITY_PIN env var normalized to scrypt
+    // 2) Live Executives Google Sheet PIN / scrypt hash
+    // 3) PJP_DEFAULT_SECURITY_PIN strictly in local non-production dev when configured
     const envHash = getEnvConfiguredPinHash(matched.username);
     const sheetHash = matched.pinHash
       ? String(matched.pinHash)
       : (matched as any).pin
       ? normalizeToScryptHash(String((matched as any).pin), matched.username)
       : '';
-    const envDefaultPin = (process.env.PJP_DEFAULT_SECURITY_PIN || '').trim();
+    const envDefaultPin = !cfg.isProductionRuntime ? cfg.pjpDefaultSecurityPin : '';
     const defaultPinHash = envDefaultPin ? normalizeToScryptHash(envDefaultPin, matched.username) : '';
 
     const resolvedHash = envHash || sheetHash || defaultPinHash;
@@ -4015,7 +4354,7 @@ export function createApiApp(): express.Express {
       return res.status(401).json({
         ok: false,
         success: false,
-        error: 'PIN credential is not configured on the server for this executive.'
+        error: 'PIN credential is not configured for this executive.'
       });
     }
 
@@ -4056,19 +4395,23 @@ export function createApiApp(): express.Express {
   let cachedProductMasterPayload: {
     products: any[];
     configured: boolean;
+    status: 'live' | 'empty';
     source: string;
+    sheetKey: string;
     fetchedAt: number;
   } | null = null;
   let cachedOutletAssortmentPayload: {
     assortment: any[];
     configured: boolean;
+    status: 'live' | 'empty';
     source: string;
+    sheetKey: string;
     fetchedAt: number;
   } | null = null;
 
   const parseCsvTableObjects = (csvText: string): Array<Record<string, string>> => {
     const cleanText = String(csvText || '').replace(/^\uFEFF/, '').trim();
-    if (!cleanText || cleanText.startsWith('<!DOCTYPE') || cleanText.startsWith('<html')) {
+    if (!cleanText || cleanText.startsWith('<!DOCTYPE') || cleanText.startsWith('<html') || cleanText.startsWith('<')) {
       return [];
     }
     const rawLines = cleanText.split(/\r?\n/).filter((l) => l.trim().length > 0);
@@ -4097,24 +4440,58 @@ export function createApiApp(): express.Express {
   const fetchPjpNamedSheetCsv = async (
     sheetName: string,
     explicitGid?: string
-  ): Promise<{ ok: boolean; configured: boolean; text: string; headerLine: string }> => {
-    const sheetId = (process.env.PJP_MASTER_SHEET_ID || PJP_MASTER_SHEET_ID).trim();
-    const url = explicitGid
-      ? `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${encodeURIComponent(
-          explicitGid
+  ): Promise<{
+    ok: boolean;
+    configured: boolean;
+    unconfiguredEnv?: boolean;
+    text: string;
+    headerLine: string;
+    error?: string;
+  }> => {
+    const cfg = getServerConfig();
+    const sheetId = cfg.pjpMasterSheetId;
+    if (!sheetId) {
+      return {
+        ok: false,
+        configured: false,
+        unconfiguredEnv: true,
+        text: '',
+        headerLine: '',
+        error: 'PJP_MASTER_SHEET_ID is not configured.'
+      };
+    }
+    const gidStr = explicitGid !== undefined && explicitGid !== null ? String(explicitGid).trim() : '';
+    const hasExplicitGid = gidStr !== '' && /^\d+$/.test(gidStr);
+    const url = hasExplicitGid
+      ? `https://docs.google.com/spreadsheets/d/${encodeURIComponent(sheetId)}/export?format=csv&gid=${encodeURIComponent(
+          gidStr
         )}`
-      : `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(
+      : `https://docs.google.com/spreadsheets/d/${encodeURIComponent(sheetId)}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(
           sheetName
         )}`;
     try {
-      const resp = await fetch(url, { signal: AbortSignal.timeout(12000) });
+      const resp = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(12000) });
       if (!resp.ok) {
-        return { ok: false, configured: false, text: '', headerLine: '' };
+        return {
+          ok: false,
+          configured: false,
+          text: '',
+          headerLine: '',
+          error: `${sheetName} returned HTTP ${resp.status}.`
+        };
       }
       const text = await resp.text();
-      const firstLine = String(text || '')
-        .replace(/^\uFEFF/, '')
-        .split(/\r?\n/)[0] || '';
+      const trimmed = String(text || '').replace(/^\uFEFF/, '').trim();
+      if (!trimmed || trimmed.startsWith('<')) {
+        return {
+          ok: false,
+          configured: false,
+          text: '',
+          headerLine: '',
+          error: `${sheetName} returned HTML/redirect instead of CSV.`
+        };
+      }
+      const firstLine = trimmed.split(/\r?\n/)[0] || '';
       const lowerHeader = firstLine.toLowerCase();
       // GViz falls back to Sheet1 (Customer_Master) if the requested sheet name does not exist yet
       const isExpectedProductTab =
@@ -4125,8 +4502,14 @@ export function createApiApp(): express.Express {
         return { ok: true, configured: false, text: '', headerLine: firstLine };
       }
       return { ok: true, configured: true, text, headerLine: firstLine };
-    } catch {
-      return { ok: false, configured: false, text: '', headerLine: '' };
+    } catch (err: any) {
+      return {
+        ok: false,
+        configured: false,
+        text: '',
+        headerLine: '',
+        error: err?.message || `Unable to reach ${sheetName} Google Sheet.`
+      };
     }
   };
 
@@ -4145,20 +4528,41 @@ export function createApiApp(): express.Express {
 
   app.get('/api/products', requireAuth, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const cfg = getServerConfig();
+    if (!cfg.pjpMasterSheetId) {
+      cachedProductMasterPayload = null;
+      return res.status(503).json({
+        ok: false,
+        status: 'unavailable',
+        configured: false,
+        source: 'unconfigured',
+        products: [],
+        error: 'PJP_MASTER_SHEET_ID is not configured.'
+      });
+    }
+
+    const sheetKey = `${cfg.pjpMasterSheetId}:${cfg.pjpTabGids.productMaster}`;
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
     const categoryFilter = String(req.query.category || '').trim().toLowerCase();
-    const cacheAgeMs = cachedProductMasterPayload
-      ? Date.now() - cachedProductMasterPayload.fetchedAt
-      : Infinity;
+    const cacheAgeMs =
+      cachedProductMasterPayload && cachedProductMasterPayload.sheetKey === sheetKey
+        ? Date.now() - cachedProductMasterPayload.fetchedAt
+        : Infinity;
 
     const filterByCat = (list: any[]) =>
       categoryFilter && categoryFilter !== 'all'
         ? list.filter((p) => String(p.category || '').toLowerCase() === categoryFilter)
         : list;
 
-    if (!forceRefresh && cachedProductMasterPayload && cacheAgeMs < 5 * 60 * 1000) {
+    if (
+      !forceRefresh &&
+      cachedProductMasterPayload &&
+      cachedProductMasterPayload.sheetKey === sheetKey &&
+      cacheAgeMs < 5 * 60 * 1000
+    ) {
       return res.json({
         ok: true,
+        status: cachedProductMasterPayload.status,
         configured: cachedProductMasterPayload.configured,
         source: 'server_cache',
         fetchedAt: cachedProductMasterPayload.fetchedAt,
@@ -4168,24 +4572,28 @@ export function createApiApp(): express.Express {
 
     const csvRes = await fetchPjpNamedSheetCsv(
       'Product_Master',
-      (process.env.PJP_GID_PRODUCT_MASTER || '').trim() || undefined
+      cfg.pjpTabGids.productMaster || undefined
     );
 
     if (!csvRes.ok) {
-      if (cachedProductMasterPayload) {
+      if (cachedProductMasterPayload && cachedProductMasterPayload.sheetKey === sheetKey) {
         return res.json({
           ok: true,
+          status: 'stale_cache',
           configured: cachedProductMasterPayload.configured,
           source: 'stale_cache',
+          warning: csvRes.error,
           fetchedAt: cachedProductMasterPayload.fetchedAt,
           products: filterByCat(cachedProductMasterPayload.products)
         });
       }
       return res.status(502).json({
         ok: false,
+        status: 'unavailable',
         configured: false,
+        source: 'unavailable',
         products: [],
-        error: 'Unable to reach PJP Master Data Google Sheet for Product_Master.'
+        error: csvRes.error || 'Unable to reach PJP Master Data Google Sheet for Product_Master.'
       });
     }
 
@@ -4193,11 +4601,14 @@ export function createApiApp(): express.Express {
       cachedProductMasterPayload = {
         products: [],
         configured: false,
+        status: 'empty',
         source: 'pjp_master_unconfigured',
+        sheetKey,
         fetchedAt: Date.now()
       };
       return res.json({
         ok: true,
+        status: 'empty',
         configured: false,
         source: 'pjp_master_unconfigured',
         fetchedAt: cachedProductMasterPayload.fetchedAt,
@@ -4247,15 +4658,19 @@ export function createApiApp(): express.Express {
         };
       });
 
+    const prodStatus: 'live' | 'empty' = products.length === 0 ? 'empty' : 'live';
     cachedProductMasterPayload = {
       products,
       configured: true,
+      status: prodStatus,
       source: 'pjp_master_sheet',
+      sheetKey,
       fetchedAt: Date.now()
     };
 
     return res.json({
       ok: true,
+      status: prodStatus,
       configured: true,
       source: 'pjp_master_sheet',
       fetchedAt: cachedProductMasterPayload.fetchedAt,
@@ -4265,26 +4680,41 @@ export function createApiApp(): express.Express {
 
   app.get('/api/products/assortment', requireAuth, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const cfg = getServerConfig();
+    if (!cfg.pjpMasterSheetId) {
+      cachedOutletAssortmentPayload = null;
+      return res.status(503).json({
+        ok: false,
+        status: 'unavailable',
+        configured: false,
+        source: 'unconfigured',
+        assortment: [],
+        error: 'PJP_MASTER_SHEET_ID is not configured.'
+      });
+    }
+
+    const sheetKey = `${cfg.pjpMasterSheetId}:${cfg.pjpTabGids.outletAssortment}`;
     const session = req.authSession!;
     const isSup = isServerSupervisorRole(session.role);
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
     const sapCodeParam = cleanSapString(String(req.query.sapCode || '')).toLowerCase();
-    const cacheAgeMs = cachedOutletAssortmentPayload
-      ? Date.now() - cachedOutletAssortmentPayload.fetchedAt
-      : Infinity;
+    const cacheAgeMs =
+      cachedOutletAssortmentPayload && cachedOutletAssortmentPayload.sheetKey === sheetKey
+        ? Date.now() - cachedOutletAssortmentPayload.fetchedAt
+        : Infinity;
 
     const scopeAssortment = (rows: any[]) => {
       let filtered = rows;
       if (sapCodeParam) {
         filtered = filtered.filter((r) => cleanSapString(r.sapCode).toLowerCase() === sapCodeParam);
       }
-      if (!isSup && cachedPjpPayload) {
+      if (!isSup && cachedPjpPayload && cachedPjpPayload.sheetKey?.startsWith(`${cfg.pjpMasterSheetId}:`)) {
         const myRep = String(session.repId || '').replace(/^#/, '').trim().toLowerCase();
         const myName = String(session.name || '').trim().toLowerCase();
         const allowedSaps = new Set<string>();
         for (const a of cachedPjpPayload.assignments || []) {
           const aRep = String(a?.repId || '').replace(/^#/, '').trim().toLowerCase();
-          const aName = String(a?.repName || '').trim().toLowerCase();
+          const aName = String(a?.executive || a?.repName || '').trim().toLowerCase();
           if ((myRep && aRep === myRep) || (myName && aName === myName)) {
             const s = cleanSapString(a?.sapCode || '').toLowerCase();
             if (s) allowedSaps.add(s);
@@ -4292,22 +4722,26 @@ export function createApiApp(): express.Express {
         }
         for (const sRow of cachedPjpPayload.scheduleRows || []) {
           const sRep = String(sRow?.repId || '').replace(/^#/, '').trim().toLowerCase();
-          const sName = String(sRow?.repName || '').trim().toLowerCase();
+          const sName = String(sRow?.executive || sRow?.repName || '').trim().toLowerCase();
           if ((myRep && sRep === myRep) || (myName && sName === myName)) {
             const s = cleanSapString(sRow?.sapCode || '').toLowerCase();
             if (s) allowedSaps.add(s);
           }
         }
-        if (allowedSaps.size > 0) {
-          filtered = filtered.filter((r) => allowedSaps.has(cleanSapString(r.sapCode).toLowerCase()));
-        }
+        filtered = filtered.filter((r) => allowedSaps.has(cleanSapString(r.sapCode).toLowerCase()));
       }
       return filtered;
     };
 
-    if (!forceRefresh && cachedOutletAssortmentPayload && cacheAgeMs < 5 * 60 * 1000) {
+    if (
+      !forceRefresh &&
+      cachedOutletAssortmentPayload &&
+      cachedOutletAssortmentPayload.sheetKey === sheetKey &&
+      cacheAgeMs < 5 * 60 * 1000
+    ) {
       return res.json({
         ok: true,
+        status: cachedOutletAssortmentPayload.status,
         configured: cachedOutletAssortmentPayload.configured,
         source: 'server_cache',
         fetchedAt: cachedOutletAssortmentPayload.fetchedAt,
@@ -4317,24 +4751,28 @@ export function createApiApp(): express.Express {
 
     const csvRes = await fetchPjpNamedSheetCsv(
       'Outlet_Assortment',
-      (process.env.PJP_GID_OUTLET_ASSORTMENT || '').trim() || undefined
+      cfg.pjpTabGids.outletAssortment || undefined
     );
 
     if (!csvRes.ok) {
-      if (cachedOutletAssortmentPayload) {
+      if (cachedOutletAssortmentPayload && cachedOutletAssortmentPayload.sheetKey === sheetKey) {
         return res.json({
           ok: true,
+          status: 'stale_cache',
           configured: cachedOutletAssortmentPayload.configured,
           source: 'stale_cache',
+          warning: csvRes.error,
           fetchedAt: cachedOutletAssortmentPayload.fetchedAt,
           assortment: scopeAssortment(cachedOutletAssortmentPayload.assortment)
         });
       }
       return res.status(502).json({
         ok: false,
+        status: 'unavailable',
         configured: false,
+        source: 'unavailable',
         assortment: [],
-        error: 'Unable to reach PJP Master Data Google Sheet for Outlet_Assortment.'
+        error: csvRes.error || 'Unable to reach PJP Master Data Google Sheet for Outlet_Assortment.'
       });
     }
 
@@ -4342,11 +4780,14 @@ export function createApiApp(): express.Express {
       cachedOutletAssortmentPayload = {
         assortment: [],
         configured: false,
+        status: 'empty',
         source: 'pjp_master_unconfigured',
+        sheetKey,
         fetchedAt: Date.now()
       };
       return res.json({
         ok: true,
+        status: 'empty',
         configured: false,
         source: 'pjp_master_unconfigured',
         fetchedAt: cachedOutletAssortmentPayload.fetchedAt,
@@ -4394,15 +4835,19 @@ export function createApiApp(): express.Express {
         };
       });
 
+    const assortStatus: 'live' | 'empty' = assortment.length === 0 ? 'empty' : 'live';
     cachedOutletAssortmentPayload = {
       assortment,
       configured: true,
+      status: assortStatus,
       source: 'pjp_master_sheet',
+      sheetKey,
       fetchedAt: Date.now()
     };
 
     return res.json({
       ok: true,
+      status: assortStatus,
       configured: true,
       source: 'pjp_master_sheet',
       fetchedAt: cachedOutletAssortmentPayload.fetchedAt,
@@ -4455,20 +4900,34 @@ export function createApiApp(): express.Express {
       };
     });
 
-  const getPlanogramGasEndpoint = () => (process.env.PLANOGRAMS_WEB_APP_URL || PLANOGRAMS_WEB_APP_URL).trim();
-  const getPlanogramApiKey = () => (process.env.PLANOGRAM_API_KEY || '').trim();
+  const getPlanogramGasEndpoint = () => getServerConfig().planogramsWebAppUrl;
+  const getPlanogramApiKey = () => getServerConfig().planogramApiKey;
 
   const invalidatePlanogramCache = () => {
     cachedPlanogramsPayload = null;
-    try {
-      if (fs.existsSync(PLANOGRAMS_CACHE_FILE)) fs.unlinkSync(PLANOGRAMS_CACHE_FILE);
-    } catch {
-      // non-fatal
+    if (!isVercel) {
+      try {
+        if (fs.existsSync(PLANOGRAMS_CACHE_FILE)) fs.unlinkSync(PLANOGRAMS_CACHE_FILE);
+      } catch {
+        // non-fatal
+      }
     }
   };
 
   app.get('/api/planograms', requireAuth, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const endpoint = getPlanogramGasEndpoint();
+    if (!endpoint) {
+      return res.status(503).json({
+        ok: false,
+        status: 'unavailable',
+        configured: false,
+        source: 'unconfigured',
+        error: 'PLANOGRAMS_WEB_APP_URL is not configured on the server.',
+        planograms: []
+      });
+    }
+
     const session = req.authSession!;
     const isSup = isServerSupervisorRole(session.role);
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
@@ -4505,16 +4964,21 @@ export function createApiApp(): express.Express {
 
     const cacheAgeMs = cachedPlanogramsPayload ? Date.now() - cachedPlanogramsPayload.fetchedAt : Infinity;
     if (!forceRefresh && cachedPlanogramsPayload && cacheAgeMs < 5 * 60 * 1000) {
+      const cachedStatus =
+        cachedPlanogramsPayload.status ||
+        (cachedPlanogramsPayload.planograms.length === 0 ? 'empty' : 'live');
       return res.json({
         ok: true,
+        status: cachedStatus,
         source: 'server_cache',
         fetchedAt: cachedPlanogramsPayload.fetchedAt,
         planograms: filterPlanogramsForCaller(cachedPlanogramsPayload.planograms)
       });
     }
 
+    let upstreamError = 'Unable to reach Planograms Apps Script endpoint.';
     try {
-      const gasRes = await fetch(getPlanogramGasEndpoint(), {
+      const gasRes = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -4525,42 +4989,75 @@ export function createApiApp(): express.Express {
         signal: AbortSignal.timeout(15000)
       });
 
-      if (gasRes.ok) {
-        const json = await gasRes.json();
-        if (json && json.ok === false) {
-          return res.status(502).json({
-            ok: false,
-            error: json.error || 'Upstream Planogram Apps Script rejected request.',
-            planograms: []
+      const rawText = await gasRes.text();
+      if (!gasRes.ok) {
+        upstreamError = `Planograms Apps Script returned HTTP ${gasRes.status}.`;
+      } else if (!rawText || rawText.trim().startsWith('<')) {
+        upstreamError = 'Planograms Apps Script returned HTML instead of JSON.';
+      } else {
+        let json: any = null;
+        try {
+          json = JSON.parse(rawText);
+        } catch {
+          json = null;
+        }
+        if (!json || typeof json !== 'object') {
+          upstreamError = 'Planograms Apps Script returned malformed JSON.';
+        } else if (json.ok === false) {
+          upstreamError =
+            typeof json.error === 'string' && json.error
+              ? json.error
+              : 'Upstream Planogram Apps Script rejected request.';
+        } else if (!Array.isArray(json.planograms) && !Array.isArray(json)) {
+          upstreamError = 'Planograms Apps Script response missing planograms array.';
+        } else {
+          const rawList = Array.isArray(json.planograms) ? json.planograms : json;
+          const sanitizedList = sanitizePlanogramList(rawList);
+          const nextStatus: 'live' | 'empty' = sanitizedList.length === 0 ? 'empty' : 'live';
+          cachedPlanogramsPayload = {
+            planograms: sanitizedList,
+            fetchedAt: Date.now(),
+            status: nextStatus
+          };
+          if (!isVercel) {
+            try {
+              fs.writeFileSync(PLANOGRAMS_CACHE_FILE, JSON.stringify(cachedPlanogramsPayload));
+            } catch {
+              // Non-fatal disk cache write failure
+            }
+          }
+          return res.json({
+            ok: true,
+            status: nextStatus,
+            source: 'live_gas',
+            fetchedAt: cachedPlanogramsPayload.fetchedAt,
+            planograms: filterPlanogramsForCaller(sanitizedList)
           });
         }
-        const rawList = Array.isArray(json?.planograms) ? json.planograms : Array.isArray(json) ? json : [];
-        const sanitizedList = sanitizePlanogramList(rawList);
-        cachedPlanogramsPayload = {
-          planograms: sanitizedList,
-          fetchedAt: Date.now()
-        };
-        try {
-          fs.writeFileSync(PLANOGRAMS_CACHE_FILE, JSON.stringify(cachedPlanogramsPayload));
-        } catch {
-          // Non-fatal disk cache write failure
-        }
-        return res.json({
-          ok: true,
-          source: 'live_gas',
-          fetchedAt: cachedPlanogramsPayload.fetchedAt,
-          planograms: filterPlanogramsForCaller(sanitizedList)
-        });
       }
     } catch (err: any) {
-      console.warn('[Planograms Proxy] Live fetch warning:', err?.message);
+      upstreamError = err?.message || upstreamError;
+      console.warn('[Planograms Proxy] Live fetch warning:', upstreamError);
     }
 
-    return res.json({
-      ok: Boolean(cachedPlanogramsPayload),
-      source: cachedPlanogramsPayload ? 'stale_cache' : 'empty_fallback',
-      fetchedAt: cachedPlanogramsPayload?.fetchedAt || Date.now(),
-      planograms: filterPlanogramsForCaller(cachedPlanogramsPayload?.planograms || [])
+    if (cachedPlanogramsPayload) {
+      return res.json({
+        ok: true,
+        status: 'stale_cache',
+        source: 'stale_cache',
+        warning: upstreamError,
+        fetchedAt: cachedPlanogramsPayload.fetchedAt,
+        planograms: filterPlanogramsForCaller(cachedPlanogramsPayload.planograms)
+      });
+    }
+
+    return res.status(502).json({
+      ok: false,
+      status: 'unavailable',
+      source: 'unavailable',
+      error: upstreamError,
+      fetchedAt: Date.now(),
+      planograms: []
     });
   });
 
@@ -4571,6 +5068,14 @@ export function createApiApp(): express.Express {
       return res.status(403).json({
         ok: false,
         error: 'Supervisor role is required to create or version planograms.'
+      });
+    }
+
+    const endpoint = getPlanogramGasEndpoint();
+    if (!endpoint) {
+      return res.status(503).json({
+        ok: false,
+        error: 'PLANOGRAMS_WEB_APP_URL is not configured on the server.'
       });
     }
 
@@ -4643,7 +5148,7 @@ export function createApiApp(): express.Express {
     };
 
     try {
-      const gasRes = await fetch(getPlanogramGasEndpoint(), {
+      const gasRes = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -4679,6 +5184,14 @@ export function createApiApp(): express.Express {
       return res.status(403).json({
         ok: false,
         error: 'Supervisor role is required to transition planogram lifecycle status.'
+      });
+    }
+
+    const endpoint = getPlanogramGasEndpoint();
+    if (!endpoint) {
+      return res.status(503).json({
+        ok: false,
+        error: 'PLANOGRAMS_WEB_APP_URL is not configured on the server.'
       });
     }
 
@@ -4720,7 +5233,7 @@ export function createApiApp(): express.Express {
     }
 
     try {
-      const gasRes = await fetch(getPlanogramGasEndpoint(), {
+      const gasRes = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -4764,10 +5277,42 @@ export function createApiApp(): express.Express {
   // Protected by requireAuth + role-based executive/supervisor scoping (never returns PINs or hashes)
   app.get('/api/pjp/live', requireAuth, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const cfg = getServerConfig();
+    const sheetKey = [
+      cfg.pjpMasterSheetId,
+      cfg.pjpTabGids.customerMaster,
+      cfg.pjpTabGids.executiveAssignments,
+      cfg.pjpTabGids.pjpSchedule,
+      cfg.pjpTabGids.executives
+    ].join(':');
+
+    if (!isPjpCoreConfigured(cfg)) {
+      cachedPjpPayload = null;
+      return res.status(503).json({
+        ok: false,
+        status: 'unavailable',
+        configured: false,
+        source: 'unconfigured',
+        error:
+          'PJP Master Google Sheet environment variables (PJP_MASTER_SHEET_ID and PJP_GID_CUSTOMER_MASTER, PJP_GID_ASSIGNMENTS, PJP_GID_SCHEDULE, PJP_GID_EXECUTIVES) are not configured.',
+        customerMaster: [],
+        assignments: [],
+        scheduleRows: [],
+        executives: [],
+        visits: [],
+        masterOutlets: [],
+        sheet2Visits: [],
+        sheet2Audits: []
+      });
+    }
+
     const session = req.authSession!;
     const canViewAllTeamData = isServerSupervisorRole(session.role);
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
-    const cacheAgeMs = cachedPjpPayload ? Date.now() - cachedPjpPayload.fetchedAt : Infinity;
+    const cacheAgeMs =
+      cachedPjpPayload && cachedPjpPayload.sheetKey === sheetKey
+        ? Date.now() - cachedPjpPayload.fetchedAt
+        : Infinity;
 
     const mapV2ToSheet2Reconciliation = (
       rawVisits: any[],
@@ -4908,8 +5453,7 @@ export function createApiApp(): express.Express {
     if (
       !forceRefresh &&
       cachedPjpPayload &&
-      Array.isArray(cachedPjpPayload.customerMaster) &&
-      cachedPjpPayload.customerMaster.length > 0 &&
+      cachedPjpPayload.sheetKey === sheetKey &&
       cacheAgeMs < 5 * 60 * 1000
     ) {
       if (useSheetsV2 && sheetsV2Url && sheetsV2ApiKey) {
@@ -4934,7 +5478,7 @@ export function createApiApp(): express.Express {
             const mapped = mapV2ToSheet2Reconciliation(
               Array.isArray(v2Refreshed.data?.visits) ? v2Refreshed.data.visits : [],
               Array.isArray(v2Refreshed.data?.category_audits) ? v2Refreshed.data.category_audits : [],
-              cachedPjpPayload.customerMaster,
+              cachedPjpPayload.customerMaster || [],
               cachedPjpPayload.executives || []
             );
             cachedPjpPayload = {
@@ -4948,40 +5492,45 @@ export function createApiApp(): express.Express {
           }
         }
       }
+      const cachedStatus =
+        cachedPjpPayload.status ||
+        ((cachedPjpPayload.customerMaster?.length || 0) === 0 &&
+        (cachedPjpPayload.scheduleRows?.length || 0) === 0 &&
+        (cachedPjpPayload.assignments?.length || 0) === 0
+          ? 'empty'
+          : 'live');
       return res.json({
         ok: true,
+        status: cachedStatus,
         source: 'server_cache',
         fetchedAt: cachedPjpPayload.fetchedAt,
         ...buildScopedPjpPayload(cachedPjpPayload)
       });
     }
 
-    const fetchSheetCsv = async (url: string): Promise<string | null> => {
+    const fetchSheetCsvResult = async (
+      url: string,
+      label: string
+    ): Promise<{ ok: true; text: string } | { ok: false; error: string }> => {
       try {
         const r = await fetch(url, {
           redirect: 'follow',
           signal: AbortSignal.timeout(12000)
         });
-        if (!r.ok) return null;
+        if (!r.ok) {
+          return { ok: false, error: `${label} returned HTTP ${r.status}.` };
+        }
         const text = await r.text();
-        if (!text || text.trim().startsWith('<')) return null;
-        return text;
-      } catch {
-        return null;
+        if (!text || !text.trim()) {
+          return { ok: false, error: `${label} returned an empty response.` };
+        }
+        if (text.trim().startsWith('<')) {
+          return { ok: false, error: `${label} returned HTML/redirect instead of CSV.` };
+        }
+        return { ok: true, text };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || `Failed to fetch ${label} tab.` };
       }
-    };
-
-    const parseCsvTable = (csvText: string | null): { headers: string[]; rows: string[][] } => {
-      if (!csvText) return { headers: [], rows: [] };
-      const lines = csvText.trim().split(/\r?\n/);
-      if (lines.length < 2) return { headers: [], rows: [] };
-      const headers = parseCsvLineSafe(lines[0]).map((h) => h.toLowerCase().trim());
-      const rows: string[][] = [];
-      for (let i = 1; i < lines.length; i++) {
-        if (!lines[i] || !lines[i].trim()) continue;
-        rows.push(parseCsvLineSafe(lines[i]));
-      }
-      return { headers, rows };
     };
 
     const colFinder = (headers: string[]) => (candidates: string[], fallbackIdx: number) => {
@@ -4998,20 +5547,17 @@ export function createApiApp(): express.Express {
       return 'Hypermarket';
     };
 
-    const normalizeRepDisplay = (raw: string): string => {
-      const cleaned = String(raw || '').trim();
-      if (!cleaned) return '';
-      return cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
-    };
-
+    let failureReason = '';
     try {
-      const s1Base = `https://docs.google.com/spreadsheets/d/${PJP_MASTER_SHEET_ID}/export?format=csv&gid=`;
+      const s1Base = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+        cfg.pjpMasterSheetId
+      )}/export?format=csv&gid=`;
 
-      const [cmCsv, assignCsv, schedCsv, execCsv, v2HistoryRes] = await Promise.all([
-        fetchSheetCsv(`${s1Base}${PJP_TAB_GIDS.customerMaster}`),
-        fetchSheetCsv(`${s1Base}${PJP_TAB_GIDS.executiveAssignments}`),
-        fetchSheetCsv(`${s1Base}${PJP_TAB_GIDS.pjpSchedule}`),
-        fetchSheetCsv(`${s1Base}${PJP_TAB_GIDS.executives}`),
+      const [cmRes, assignRes, schedRes, execRes, v2HistoryRes] = await Promise.all([
+        fetchSheetCsvResult(`${s1Base}${encodeURIComponent(cfg.pjpTabGids.customerMaster)}`, 'Customer_Master'),
+        fetchSheetCsvResult(`${s1Base}${encodeURIComponent(cfg.pjpTabGids.executiveAssignments)}`, 'Executive_Assignments'),
+        fetchSheetCsvResult(`${s1Base}${encodeURIComponent(cfg.pjpTabGids.pjpSchedule)}`, 'PJP_Schedule'),
+        fetchSheetCsvResult(`${s1Base}${encodeURIComponent(cfg.pjpTabGids.executives)}`, 'Executives'),
         querySheetsV2WithDigestCache(
           `pjp_s2|${getQatarDateDaysAgoIso(DEFAULT_AUDIT_HISTORY_DAYS)}|${getQatarTodayIso()}`,
           'query_audit_history',
@@ -5026,232 +5572,225 @@ export function createApiApp(): express.Express {
         )
       ]);
 
-      // 1. Parse Customer_Master
-      const cmTable = parseCsvTable(cmCsv);
-      const findCmCol = colFinder(cmTable.headers);
-      const cmSapIdx = findCmCol(['sap_code', 'sap code', 'sap'], 0);
-      const cmNameIdx = findCmCol(['cust_name', 'customer name', 'outlet name', 'name'], 1);
-      const cmAcctIdx = findCmCol(['account'], 2);
-      const cmBranchIdx = findCmCol(['branch'], 3);
-      const cmAreaIdx = findCmCol(['area', 'zone'], 4);
-      const cmChanIdx = findCmCol(['channel'], 5);
-      const cmLatIdx = findCmCol(['latitude', 'lat'], 6);
-      const cmLngIdx = findCmCol(['longitude', 'lng', 'lon'], 7);
-      const cmStatusIdx = findCmCol(['status'], 8);
+      const cmTable = cmRes.ok
+        ? parseCsvTableStrict(cmRes.text, 'customer_master')
+        : { ok: false as const, error: cmRes.error };
+      const assignTable = assignRes.ok
+        ? parseCsvTableStrict(assignRes.text, 'assignments')
+        : { ok: false as const, error: assignRes.error };
+      const schedTable = schedRes.ok
+        ? parseCsvTableStrict(schedRes.text, 'schedule')
+        : { ok: false as const, error: schedRes.error };
+      const exParsed = execRes.ok
+        ? parseExecutivesCsvStrict(execRes.text)
+        : { ok: false as const, error: execRes.error };
 
-      const customerMaster: any[] = [];
-      const masterBySap = new Map<string, any>();
+      if (!cmTable.ok || !assignTable.ok || !schedTable.ok || !exParsed.ok) {
+        failureReason =
+          (!cmTable.ok && cmTable.error) ||
+          (!exParsed.ok && exParsed.error) ||
+          (!assignTable.ok && assignTable.error) ||
+          (!schedTable.ok && schedTable.error) ||
+          'Upstream PJP Google Sheet validation failed.';
+      } else {
+        // 1. Parse Customer_Master
+        const findCmCol = colFinder(cmTable.headers);
+        const cmSapIdx = findCmCol(['sap_code', 'sap code', 'sap'], 0);
+        const cmNameIdx = findCmCol(['cust_name', 'customer name', 'outlet name', 'name'], 1);
+        const cmAcctIdx = findCmCol(['account'], 2);
+        const cmBranchIdx = findCmCol(['branch'], 3);
+        const cmAreaIdx = findCmCol(['area', 'zone'], 4);
+        const cmChanIdx = findCmCol(['channel'], 5);
+        const cmLatIdx = findCmCol(['latitude', 'lat'], 6);
+        const cmLngIdx = findCmCol(['longitude', 'lng', 'lon'], 7);
+        const cmStatusIdx = findCmCol(['status'], 8);
 
-      for (const cols of cmTable.rows) {
-        const sapCode = cleanSapString(cols[cmSapIdx] || '');
-        const custName = (cols[cmNameIdx] || '').trim();
-        if (!sapCode && !custName) continue;
-        const status = (cols[cmStatusIdx] || 'Active').trim() || 'Active';
-        if (status.toLowerCase() === 'inactive') continue;
+        const customerMaster: any[] = [];
+        const masterBySap = new Map<string, any>();
 
-        const lat = Number(cols[cmLatIdx]);
-        const lng = Number(cols[cmLngIdx]);
-        const record = {
-          sapCode,
-          custName: custName || `Outlet ${sapCode}`,
-          account: (cols[cmAcctIdx] || '').trim() || 'QFI MT',
-          branch: (cols[cmBranchIdx] || '').trim() || (cols[cmAreaIdx] || '').trim() || 'Doha',
-          area: (cols[cmAreaIdx] || '').trim() || (cols[cmBranchIdx] || '').trim() || 'Doha',
-          channel: normalizeChannel(cols[cmChanIdx] || 'Hypermarket'),
-          latitude: Number.isFinite(lat) ? lat : null,
-          longitude: Number.isFinite(lng) ? lng : null,
-          status
-        };
-        customerMaster.push(record);
-        if (sapCode) {
-          masterBySap.set(sapCode, record);
+        for (const cols of cmTable.rows) {
+          const sapCode = cleanSapString(cols[cmSapIdx] || '');
+          const custName = (cols[cmNameIdx] || '').trim();
+          if (!sapCode && !custName) continue;
+          const status = (cols[cmStatusIdx] || 'Active').trim() || 'Active';
+          if (status.toLowerCase() === 'inactive') continue;
+
+          const lat = Number(cols[cmLatIdx]);
+          const lng = Number(cols[cmLngIdx]);
+          const record = {
+            sapCode,
+            custName: custName || `Outlet ${sapCode}`,
+            account: (cols[cmAcctIdx] || '').trim(),
+            branch: (cols[cmBranchIdx] || '').trim() || (cols[cmAreaIdx] || '').trim() || 'Doha',
+            area: (cols[cmAreaIdx] || '').trim() || (cols[cmBranchIdx] || '').trim() || 'Doha',
+            channel: normalizeChannel(cols[cmChanIdx] || 'Hypermarket'),
+            latitude: Number.isFinite(lat) ? lat : null,
+            longitude: Number.isFinite(lng) ? lng : null,
+            status
+          };
+          customerMaster.push(record);
+          if (sapCode) {
+            masterBySap.set(sapCode, record);
+          }
         }
-      }
 
-      // 2. Parse Executives
-      const execTable = parseCsvTable(execCsv);
-      const findExCol = colFinder(execTable.headers);
-      const exRosterIdx = findExCol(['rep_roster', 'roster'], 0);
-      const exRepIdIdx = findExCol(['rep_id', 'repid'], 1);
-      const exUserIdx = findExCol(['username', 'name', 'executive'], 2);
-      const exPinIdx = findExCol(['pin'], 3);
-      const exTerrIdx = findExCol(['territory', 'area', 'account'], 4);
-      const exRoleIdx = execTable.headers.findIndex((h) =>
-        ['role', 'designation', 'title'].some((c) => h.includes(c))
-      );
+        // 2. Authoritative Executives
+        const executives = exParsed.executives;
+        cachedExecutivesDirectory = {
+          executives,
+          fetchedAt: Date.now(),
+          sheetKey: `${cfg.pjpMasterSheetId}:${cfg.pjpTabGids.executives}`
+        };
 
-      const rawSheetExecs: any[] = [];
-      for (const cols of execTable.rows) {
-        const displayName = sanitizeExternalText(cols[exUserIdx] || '', 120);
-        const rawRepId = cleanSapString(cols[exRepIdIdx] || '');
-        if (!displayName && !rawRepId) continue;
-        const safeName = displayName || `Executive ${rawRepId}`;
-        const slug = safeName
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '_')
-          .replace(/^_+|_+$/g, '');
-        const finalSlug = slug || `rep_${rawRepId}`;
-        const rawSheetPin = String(cols[exPinIdx] || '').trim();
-        const pinHash = rawSheetPin ? normalizeToScryptHash(rawSheetPin, finalSlug) : '';
-        const csvRole = exRoleIdx >= 0 ? sanitizeExternalText(cols[exRoleIdx] || '', 80) : '';
-        rawSheetExecs.push({
-          repRoster: sanitizeExternalText(cols[exRosterIdx] || '', 40),
-          repId: normalizeRepDisplay(rawRepId) || '#19',
-          rawRepId: rawRepId.replace(/^#/, ''),
-          name: safeName,
-          username: finalSlug,
-          ...(pinHash ? { pinHash } : {}),
-          territory: sanitizeExternalText(cols[exTerrIdx] || 'Qatar Modern Trade', 120) || 'Qatar Modern Trade',
-          ...(csvRole ? { role: csvRole } : {})
-        });
-      }
-      const executives = mergeExecutivesWithFallback(rawSheetExecs);
+        // 3. Parse Executive_Assignments
+        const findAsCol = colFinder(assignTable.headers);
+        const asMonthIdx = findAsCol(['month'], 0);
+        const asRepIdIdx = findAsCol(['rep_id', 'repid'], 1);
+        const asExecIdx = findAsCol(['executive', 'username'], 2);
+        const asSapIdx = findAsCol(['sap_code', 'sap'], 3);
+        const asActiveIdx = findAsCol(['is_active', 'active'], 4);
 
-      // 3. Parse Executive_Assignments
-      const assignTable = parseCsvTable(assignCsv);
-      const findAsCol = colFinder(assignTable.headers);
-      const asMonthIdx = findAsCol(['month'], 0);
-      const asRepIdIdx = findAsCol(['rep_id', 'repid'], 1);
-      const asExecIdx = findAsCol(['executive', 'username'], 2);
-      const asSapIdx = findAsCol(['sap_code', 'sap'], 3);
-      const asActiveIdx = findAsCol(['is_active', 'active'], 4);
+        const assignments: any[] = [];
+        for (const cols of assignTable.rows) {
+          const activeStr = String(cols[asActiveIdx] ?? 'TRUE').trim().toLowerCase();
+          if (activeStr === 'false' || activeStr === '0' || activeStr === 'no') continue;
+          const sapCode = cleanSapString(cols[asSapIdx] || '');
+          const executive = (cols[asExecIdx] || '').trim();
+          const rawRepId = cleanSapString(cols[asRepIdIdx] || '').replace(/^#/, '');
+          if (!sapCode) continue;
+          assignments.push({
+            month: (cols[asMonthIdx] || '').trim(),
+            repId: rawRepId,
+            executive,
+            sapCode,
+            isActive: true
+          });
+        }
 
-      const assignments: any[] = [];
-      for (const cols of assignTable.rows) {
-        const activeStr = String(cols[asActiveIdx] ?? 'TRUE').trim().toLowerCase();
-        if (activeStr === 'false' || activeStr === '0' || activeStr === 'no') continue;
-        const sapCode = cleanSapString(cols[asSapIdx] || '');
-        const executive = (cols[asExecIdx] || '').trim();
-        const rawRepId = cleanSapString(cols[asRepIdIdx] || '').replace(/^#/, '');
-        if (!sapCode) continue;
-        assignments.push({
-          month: (cols[asMonthIdx] || '').trim(),
-          repId: rawRepId,
-          executive,
-          sapCode,
-          isActive: true
-        });
-      }
+        // 4. Parse PJP_Schedule
+        const findScCol = colFinder(schedTable.headers);
+        const scDateIdx = findScCol(['date'], 0);
+        const scDayIdx = findScCol(['day'], 1);
+        const scRepIdIdx = findScCol(['rep_id', 'repid'], 2);
+        const scExecIdx = findScCol(['executive'], 3);
+        const scSapIdx = findScCol(['sap_code', 'sap'], 4);
+        const scOrderIdx = findScCol(['visit_order', 'order'], 5);
+        const scCatsIdx = findScCol(['planned_categories', 'categories'], 6);
 
-      // 4. Parse PJP_Schedule
-      const schedTable = parseCsvTable(schedCsv);
-      const findScCol = colFinder(schedTable.headers);
-      const scDateIdx = findScCol(['date'], 0);
-      const scDayIdx = findScCol(['day'], 1);
-      const scRepIdIdx = findScCol(['rep_id', 'repid'], 2);
-      const scExecIdx = findScCol(['executive'], 3);
-      const scSapIdx = findScCol(['sap_code', 'sap'], 4);
-      const scOrderIdx = findScCol(['visit_order', 'order'], 5);
-      const scCatsIdx = findScCol(['planned_categories', 'categories'], 6);
+        const scheduleRows: any[] = [];
+        const visits: any[] = [];
+        for (const cols of schedTable.rows) {
+          const date = (cols[scDateIdx] || '').trim();
+          const day = (cols[scDayIdx] || '').trim();
+          const rawRepId = cleanSapString(cols[scRepIdIdx] || '').replace(/^#/, '');
+          const executive = (cols[scExecIdx] || '').trim();
+          const sapCode = cleanSapString(cols[scSapIdx] || '');
+          const visitOrder = Number(cols[scOrderIdx]) || scheduleRows.length + 1;
+          const rawCats = (cols[scCatsIdx] || '').trim();
+          const plannedCategories = rawCats
+            ? rawCats.split(',').map((c) => c.trim()).filter(Boolean)
+            : ['Flour', 'Edible Oil', 'Pasta'];
 
-      const scheduleRows: any[] = [];
-      const visits: any[] = [];
-      for (const cols of schedTable.rows) {
-        const date = (cols[scDateIdx] || '').trim();
-        const day = (cols[scDayIdx] || '').trim();
-        const rawRepId = cleanSapString(cols[scRepIdIdx] || '').replace(/^#/, '');
-        const executive = (cols[scExecIdx] || '').trim();
-        const sapCode = cleanSapString(cols[scSapIdx] || '');
-        const visitOrder = Number(cols[scOrderIdx]) || scheduleRows.length + 1;
-        const rawCats = (cols[scCatsIdx] || '').trim();
-        const plannedCategories = rawCats
-          ? rawCats.split(',').map((c) => c.trim()).filter(Boolean)
-          : ['Flour', 'Edible Oil', 'Pasta'];
+          if (!sapCode && !executive) continue;
 
-        if (!sapCode && !executive) continue;
+          const cm = masterBySap.get(sapCode);
+          const outletLabel = cm?.custName || `Outlet ${sapCode}`;
+          const accountLabel = cm?.account || '';
+          const areaLabel = cm?.area || cm?.branch || 'Doha';
 
-        const cm = masterBySap.get(sapCode);
-        const outletLabel = cm?.custName || `Outlet ${sapCode}`;
-        const accountLabel = cm?.account || '';
-        const areaLabel = cm?.area || cm?.branch || 'Doha';
+          scheduleRows.push({
+            date,
+            day,
+            repId: rawRepId,
+            executive,
+            sapCode,
+            visitOrder,
+            plannedCategories
+          });
 
-        scheduleRows.push({
-          date,
-          day,
-          repId: rawRepId,
-          executive,
-          sapCode,
-          visitOrder,
-          plannedCategories
-        });
+          visits.push({
+            date,
+            day,
+            repId: rawRepId,
+            executive,
+            account: accountLabel,
+            outlet: outletLabel,
+            code: sapCode,
+            sapCode,
+            area: areaLabel,
+            visitOrder,
+            plannedCategories,
+            latitude: cm?.latitude ?? undefined,
+            longitude: cm?.longitude ?? undefined
+          });
+        }
 
-        visits.push({
-          date,
-          day,
-          repId: rawRepId,
-          executive,
-          account: accountLabel,
-          outlet: outletLabel,
-          code: sapCode,
-          sapCode,
-          area: areaLabel,
-          visitOrder,
-          plannedCategories,
-          latitude: cm?.latitude ?? undefined,
-          longitude: cm?.longitude ?? undefined
-        });
-      }
+        // 5. Build masterOutlets (assigned tagged + full Customer_Master for AddOutletModal)
+        const masterOutlets: any[] = [];
+        const seenAssignKeys = new Set<string>();
+        for (const a of assignments) {
+          const cm = masterBySap.get(a.sapCode);
+          if (!cm) continue;
+          const key = `${a.executive.toLowerCase()}|${a.sapCode}`;
+          if (seenAssignKeys.has(key)) continue;
+          seenAssignKeys.add(key);
+          masterOutlets.push({
+            id: `sap-${a.sapCode}`,
+            name: cm.custName,
+            rawName: cm.custName,
+            branch: cm.branch || cm.area,
+            address: `${cm.area}, ${cm.account}, Qatar`,
+            executive: a.executive,
+            repId: a.repId,
+            code: a.sapCode,
+            account: cm.account,
+            channel: cm.channel,
+            latitude: cm.latitude ?? undefined,
+            longitude: cm.longitude ?? undefined
+          });
+        }
 
-      // 5. Build masterOutlets (assigned tagged + full Customer_Master for AddOutletModal)
-      const masterOutlets: any[] = [];
-      const seenAssignKeys = new Set<string>();
-      for (const a of assignments) {
-        const cm = masterBySap.get(a.sapCode);
-        if (!cm) continue;
-        const key = `${a.executive.toLowerCase()}|${a.sapCode}`;
-        if (seenAssignKeys.has(key)) continue;
-        seenAssignKeys.add(key);
-        masterOutlets.push({
-          id: `sap-${a.sapCode}`,
-          name: cm.custName,
-          rawName: cm.custName,
-          branch: cm.branch || cm.area,
-          address: `${cm.area}, ${cm.account}, Qatar`,
-          executive: a.executive,
-          repId: a.repId,
-          code: a.sapCode,
-          account: cm.account,
-          channel: cm.channel,
-          latitude: cm.latitude ?? undefined,
-          longitude: cm.longitude ?? undefined
-        });
-      }
+        const assignedSaps = new Set(assignments.map((a) => a.sapCode));
+        for (const cm of customerMaster) {
+          if (!cm.sapCode || assignedSaps.has(cm.sapCode)) continue;
+          masterOutlets.push({
+            id: `sap-${cm.sapCode}`,
+            name: cm.custName,
+            rawName: cm.custName,
+            branch: cm.branch || cm.area,
+            address: `${cm.area}, ${cm.account}, Qatar`,
+            executive: '',
+            code: cm.sapCode,
+            account: cm.account,
+            channel: cm.channel,
+            latitude: cm.latitude ?? undefined,
+            longitude: cm.longitude ?? undefined
+          });
+        }
 
-      const assignedSaps = new Set(assignments.map((a) => a.sapCode));
-      for (const cm of customerMaster) {
-        if (!cm.sapCode || assignedSaps.has(cm.sapCode)) continue;
-        masterOutlets.push({
-          id: `sap-${cm.sapCode}`,
-          name: cm.custName,
-          rawName: cm.custName,
-          branch: cm.branch || cm.area,
-          address: `${cm.area}, ${cm.account}, Qatar`,
-          executive: '',
-          code: cm.sapCode,
-          account: cm.account,
-          channel: cm.channel,
-          latitude: cm.latitude ?? undefined,
-          longitude: cm.longitude ?? undefined
-        });
-      }
+        // 6. Populate Sheet 2 reconciliation arrays strictly from authoritative Google Sheets V2
+        let sheet2Visits: any[] = [];
+        let sheet2Audits: any[] = [];
+        let sheet2DigestVersion = '';
+        if (v2HistoryRes && v2HistoryRes.ok) {
+          const mapped = mapV2ToSheet2Reconciliation(
+            Array.isArray(v2HistoryRes.data?.visits) ? v2HistoryRes.data.visits : [],
+            Array.isArray(v2HistoryRes.data?.category_audits) ? v2HistoryRes.data.category_audits : [],
+            customerMaster,
+            executives
+          );
+          sheet2Visits = mapped.sheet2Visits;
+          sheet2Audits = mapped.sheet2Audits;
+          sheet2DigestVersion = String(v2HistoryRes.data?.sync_digest?.version || latestDigestCache?.version || '');
+        }
 
-      // 6. Populate Sheet 2 reconciliation arrays strictly from authoritative Google Sheets V2
-      let sheet2Visits: any[] = [];
-      let sheet2Audits: any[] = [];
-      let sheet2DigestVersion = '';
-      if (v2HistoryRes && v2HistoryRes.ok) {
-        const mapped = mapV2ToSheet2Reconciliation(
-          Array.isArray(v2HistoryRes.data?.visits) ? v2HistoryRes.data.visits : [],
-          Array.isArray(v2HistoryRes.data?.category_audits) ? v2HistoryRes.data.category_audits : [],
-          customerMaster,
-          executives
-        );
-        sheet2Visits = mapped.sheet2Visits;
-        sheet2Audits = mapped.sheet2Audits;
-        sheet2DigestVersion = String(v2HistoryRes.data?.sync_digest?.version || latestDigestCache?.version || '');
-      }
+        const isEmptyDataset =
+          customerMaster.length === 0 &&
+          assignments.length === 0 &&
+          scheduleRows.length === 0;
+        const pjpStatus: 'live' | 'empty' = isEmptyDataset ? 'empty' : 'live';
 
-      if (customerMaster.length > 0 || scheduleRows.length > 0 || executives.length > 0) {
+        // Always overwrite cache cleanly — a valid empty sheet clears stale cached rows
         cachedPjpPayload = {
           customerMaster,
           assignments,
@@ -5262,39 +5801,76 @@ export function createApiApp(): express.Express {
           sheet2Visits,
           sheet2Audits,
           sheet2DigestVersion,
+          sheetKey,
+          status: pjpStatus,
           fetchedAt: Date.now()
         };
-        try {
-          fs.writeFileSync(PJP_CACHE_FILE, JSON.stringify(cachedPjpPayload));
-        } catch {
-          // Non-fatal disk cache write failure
+        if (!isVercel) {
+          try {
+            fs.writeFileSync(PJP_CACHE_FILE, JSON.stringify(cachedPjpPayload));
+          } catch {
+            // Non-fatal disk cache write failure
+          }
         }
 
         return res.json({
           ok: true,
+          status: pjpStatus,
           source: 'live_sheet',
           fetchedAt: cachedPjpPayload.fetchedAt,
           ...buildScopedPjpPayload(cachedPjpPayload)
         });
       }
     } catch (err: any) {
-      console.warn('[PJP Live Proxy] Live 4-tab CSV fetch warning:', err?.message);
+      failureReason = err?.message || 'Live 4-tab CSV fetch failed.';
+      console.warn('[PJP Live Proxy] Live 4-tab CSV fetch warning:', failureReason);
     }
 
-    return res.json({
-      ok: Boolean(cachedPjpPayload),
-      source: cachedPjpPayload ? 'stale_cache' : 'empty_fallback',
-      fetchedAt: cachedPjpPayload?.fetchedAt || Date.now(),
-      ...buildScopedPjpPayload(cachedPjpPayload || {})
+    if (cachedPjpPayload && cachedPjpPayload.sheetKey === sheetKey) {
+      return res.json({
+        ok: true,
+        status: 'stale_cache',
+        source: 'stale_cache',
+        warning: failureReason,
+        fetchedAt: cachedPjpPayload.fetchedAt,
+        ...buildScopedPjpPayload(cachedPjpPayload)
+      });
+    }
+
+    return res.status(503).json({
+      ok: false,
+      status: 'unavailable',
+      source: 'unavailable',
+      error: failureReason || 'Unable to reach PJP Master Data Google Sheet.',
+      fetchedAt: Date.now(),
+      customerMaster: [],
+      assignments: [],
+      scheduleRows: [],
+      executives: [],
+      visits: [],
+      masterOutlets: [],
+      sheet2Visits: [],
+      sheet2Audits: []
     });
   });
 
   // Master PJP Info Schema Route (Authenticated)
   app.get('/api/pjp/info', requireAuth, (_req, res) => {
+    const cfg = getServerConfig();
+    if (!cfg.pjpMasterSheetId) {
+      return res.status(503).json({
+        success: false,
+        error: 'PJP_MASTER_SHEET_ID is not configured.'
+      });
+    }
+    const execCount =
+      cachedPjpPayload?.executives?.length ?? cachedExecutivesDirectory?.executives?.length ?? 0;
     return res.json({
       success: true,
-      pjpSpreadsheetId: PJP_MASTER_SHEET_ID,
-      pjpSpreadsheetUrl: `https://docs.google.com/spreadsheets/d/${PJP_MASTER_SHEET_ID}/edit?usp=sharing`,
+      pjpSpreadsheetId: cfg.pjpMasterSheetId,
+      pjpSpreadsheetUrl: cfg.pjpMasterSheetUrl,
+      auditSpreadsheetUrl: cfg.auditSpreadsheetUrl || '',
+      driveFolderUrl: cfg.auditDriveFolderUrl || '',
       columns: [
         'Date',
         'Day',
@@ -5305,7 +5881,7 @@ export function createApiApp(): express.Express {
         'Visit Order (Optional)',
         'Area / Zone (Optional)'
       ],
-      executivesCount: 10
+      executivesCount: execCount
     });
   });
 
@@ -6646,6 +7222,8 @@ export function createApiApp(): express.Express {
 
   app.get('/api/diagnostics/integrations', requireAuth, requireSupervisor, async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const cfg = getServerConfig();
+    const envValidation = getEnvValidationReport(cfg);
 
     const withDeadline = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
       Promise.race([
@@ -6671,11 +7249,9 @@ export function createApiApp(): express.Express {
       ).trim()
     );
 
-    const n8nWebhookConfigured = Boolean(DEFAULT_N8N_WEBHOOK_URL);
-    const n8nCallbackSecretConfigured = Boolean((process.env.N8N_CALLBACK_SECRET || '').trim());
-    const n8nApiReconciliationConfigured = Boolean(
-      (process.env.N8N_API_URL || '').trim() && (process.env.N8N_API_KEY || '').trim()
-    );
+    const n8nWebhookConfigured = Boolean(cfg.n8nWebhookUrl);
+    const n8nCallbackSecretConfigured = Boolean(cfg.n8nCallbackSecret);
+    const n8nApiReconciliationConfigured = Boolean(cfg.n8nApiUrl && cfg.n8nApiKey);
 
     const checkSheetsV2 = async () => {
       if (!sheetsConfigured) {
@@ -6766,10 +7342,10 @@ export function createApiApp(): express.Express {
     };
 
     const checkPjpMaster = async () => {
-      const sheetConfigured = Boolean(PJP_MASTER_SHEET_ID);
-      if (!sheetConfigured) {
+      const sheetConfigured = isPjpCoreConfigured(cfg);
+      if (!isExecutivesSheetConfigured(cfg)) {
         return {
-          sheetConfigured: false,
+          sheetConfigured,
           reachable: false,
           executivesCount: 0,
           scheduleCount: 0,
@@ -6778,18 +7354,20 @@ export function createApiApp(): express.Express {
         };
       }
       try {
-        const execCsvUrl = `https://docs.google.com/spreadsheets/d/${PJP_MASTER_SHEET_ID}/export?format=csv&gid=${PJP_TAB_GIDS.executives}`;
-        const csvResp = await fetch(execCsvUrl, { signal: AbortSignal.timeout(4500) });
-        const reachable = csvResp.ok;
-        let executivesCount = Array.isArray(cachedPjpPayload?.executives)
+        const execCsvUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+          cfg.pjpMasterSheetId
+        )}/export?format=csv&gid=${encodeURIComponent(cfg.pjpTabGids.executives)}`;
+        const csvResp = await fetch(execCsvUrl, { redirect: 'follow', signal: AbortSignal.timeout(4500) });
+        const text = csvResp.ok ? await csvResp.text().catch(() => '') : '';
+        const parsedExecs = csvResp.ok ? parseExecutivesCsvStrict(text) : { ok: false as const, error: 'HTTP error' };
+        const reachable = Boolean(csvResp.ok && parsedExecs.ok);
+        const executivesCount = parsedExecs.ok
+          ? parsedExecs.executives.length
+          : Array.isArray(cachedPjpPayload?.executives)
           ? cachedPjpPayload!.executives.length
           : 0;
-        if (reachable && executivesCount === 0) {
-          const text = await csvResp.text().catch(() => '');
-          executivesCount = parseCsvTableObjects(text).length;
-        }
         return {
-          sheetConfigured: true,
+          sheetConfigured,
           reachable,
           executivesCount,
           scheduleCount: Array.isArray(cachedPjpPayload?.scheduleRows)
@@ -6804,7 +7382,7 @@ export function createApiApp(): express.Express {
         };
       } catch {
         return {
-          sheetConfigured: true,
+          sheetConfigured,
           reachable: false,
           executivesCount: Array.isArray(cachedPjpPayload?.executives)
             ? cachedPjpPayload!.executives.length
@@ -6823,6 +7401,13 @@ export function createApiApp(): express.Express {
     };
 
     const checkProductMaster = async () => {
+      if (!cfg.pjpMasterSheetId) {
+        return {
+          productMasterConfigured: false,
+          outletAssortmentConfigured: false,
+          productsCount: 0
+        };
+      }
       const prodCacheFresh =
         cachedProductMasterPayload && Date.now() - cachedProductMasterPayload.fetchedAt < 5 * 60 * 1000;
       const assortCacheFresh =
@@ -6838,7 +7423,7 @@ export function createApiApp(): express.Express {
         : await withDeadline(
             fetchPjpNamedSheetCsv(
               'Product_Master',
-              (process.env.PJP_GID_PRODUCT_MASTER || '').trim() || undefined
+              cfg.pjpTabGids.productMaster || undefined
             ).then((r) => ({
               ok: r.ok,
               configured: r.configured,
@@ -6857,7 +7442,7 @@ export function createApiApp(): express.Express {
         : await withDeadline(
             fetchPjpNamedSheetCsv(
               'Outlet_Assortment',
-              (process.env.PJP_GID_OUTLET_ASSORTMENT || '').trim() || undefined
+              cfg.pjpTabGids.outletAssortment || undefined
             ).then((r) => ({ ok: r.ok, configured: r.configured })),
             4500,
             {
@@ -6883,6 +7468,7 @@ export function createApiApp(): express.Express {
     return res.status(200).json({
       ok: true,
       checkedAt: new Date().toISOString(),
+      envValidation,
       integrations: {
         sheetsV2:
           sheetsSettled.status === 'fulfilled'
@@ -6901,7 +7487,7 @@ export function createApiApp(): express.Express {
           pjpSettled.status === 'fulfilled'
             ? pjpSettled.value
             : {
-                sheetConfigured: Boolean(PJP_MASTER_SHEET_ID),
+                sheetConfigured: isPjpCoreConfigured(cfg),
                 reachable: false,
                 executivesCount: 0,
                 scheduleCount: 0,

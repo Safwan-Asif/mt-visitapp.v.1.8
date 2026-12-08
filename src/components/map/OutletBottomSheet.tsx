@@ -34,18 +34,18 @@ function getVisitStatusBadge(outlet: MapOutlet): {
   if (outlet.visitStatus === 'completed') {
     return {
       label: 'COMPLETED VISIT',
-      classes: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+      classes: 'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 dark:border-emerald-400/40'
     };
   }
   if (outlet.visitStatus === 'planned') {
     return {
       label: 'PLANNED VISIT',
-      classes: 'bg-[#1D8EFF]/25 text-sky-300 border-sky-400/45'
+      classes: 'bg-[#1D8EFF]/15 dark:bg-[#1D8EFF]/25 text-[#0066FF] dark:text-sky-300 border-[#008DFF]/40 dark:border-sky-400/45'
     };
   }
   return {
     label: 'ASSIGNED · UNSCHEDULED',
-    classes: 'bg-slate-700/60 text-slate-300 border-slate-500/45'
+    classes: 'bg-slate-200 dark:bg-slate-700/60 text-slate-700 dark:text-slate-300 border-slate-400/45 dark:border-slate-500/45'
   };
 }
 
@@ -59,13 +59,13 @@ function getHealthBadge(outlet: MapOutlet): {
   if (outlet.healthStatus === 'critical') {
     return {
       label: 'CRITICAL',
-      classes: 'bg-red-500/20 text-red-300 border-red-400/40'
+      classes: 'bg-red-500/15 dark:bg-red-500/20 text-red-700 dark:text-red-300 border-red-500/35 dark:border-red-400/40'
     };
   }
   if (outlet.healthStatus === 'attention') {
     return {
       label: 'ATTENTION',
-      classes: 'bg-amber-500/20 text-amber-300 border-amber-400/40'
+      classes: 'bg-amber-500/15 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40 dark:border-amber-400/40'
     };
   }
   return null;
@@ -140,7 +140,7 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
           className="md:hidden fixed inset-x-0 bottom-[calc(12px+env(safe-area-inset-bottom,0px))] z-[460] px-2.5 sm:px-4 pointer-events-none"
         >
           <div
-            className="max-w-md mx-auto ov-panel-elevated rounded-t-3xl rounded-b-2xl pointer-events-auto overflow-hidden text-white"
+            className="max-w-md mx-auto ov-panel-elevated rounded-t-3xl rounded-b-2xl pointer-events-auto overflow-hidden text-[var(--text-primary)]"
           >
         {/* Touch-Draggable Header & Handle */}
         <div
@@ -152,7 +152,7 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
         >
           {/* Drag Handle */}
           <div className="flex justify-center pb-2">
-            <span className="w-10 h-1 rounded-full bg-slate-500/70" />
+            <span className="w-10 h-1 rounded-full bg-slate-400/60 dark:bg-slate-500/70" />
           </div>
 
           <div className="flex items-start justify-between gap-2">
@@ -170,17 +170,17 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
                     {healthBadge.label}
                   </span>
                 )}
-                <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                <span className="text-[10px] font-mono text-[var(--text-muted)] tabular-nums">
                   {outlet.id}
                 </span>
               </div>
 
-              <h3 className="font-heading text-[20px] font-bold tracking-wide text-white leading-tight mt-1 truncate">
+              <h3 className="font-heading text-[20px] font-bold tracking-wide text-[var(--text-primary)] leading-tight mt-1 truncate">
                 {outlet.name}
               </h3>
 
-              <div className="flex items-center gap-1 text-[11px] text-slate-300 mt-0.5 truncate">
-                <MapPin size={12} className="text-sky-400 shrink-0" />
+              <div className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)] mt-0.5 truncate">
+                <MapPin size={12} className="text-[#0066FF] dark:text-sky-400 shrink-0" />
                 <span className="truncate">{outlet.area}</span>
               </div>
             </div>
@@ -190,7 +190,7 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
               type="button"
               onClick={handleTogglePeekExpand}
               aria-label={isExpanded ? 'Collapse outlet sheet to peek' : 'Expand outlet details'}
-              className="w-11 h-11 -mr-1.5 -mt-0.5 rounded-xl flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+              className="w-11 h-11 -mr-1.5 -mt-0.5 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer shrink-0"
             >
               {isExpanded ? <ChevronDown size={20} /> : <ChevronUp size={20} />}
             </button>
@@ -205,11 +205,11 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
               <div className="rounded-xl ov-chart-well px-3 py-2 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <div className="w-7 h-7 rounded-lg ov-glass-recessed flex items-center justify-center shrink-0">
-                    <Calendar size={14} className="text-sky-400" />
+                    <Calendar size={14} className="text-[#0066FF] dark:text-sky-400" />
                   </div>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
                         Last Visit
                       </span>
                       <span
@@ -218,17 +218,17 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
                         {lastVisitRecency.relativeText}
                       </span>
                     </div>
-                    <div className="text-[11px] font-medium text-slate-200 mt-0.5 ov-tabular truncate">
+                    <div className="text-[11px] font-medium text-[var(--text-primary)] mt-0.5 ov-tabular truncate">
                       {lastVisitRecency.formattedDate}
                     </div>
                   </div>
                 </div>
 
-                <div className="text-right shrink-0 pl-2 border-l border-white/10">
-                  <div className="text-[9px] font-semibold text-slate-400 uppercase tracking-tight">
+                <div className="text-right shrink-0 pl-2 border-l border-black/10 dark:border-white/10">
+                  <div className="text-[9px] font-semibold text-[var(--text-muted)] uppercase tracking-tight">
                     Baseline
                   </div>
-                  <div className="text-[10.5px] font-mono text-slate-300 ov-tabular">
+                  <div className="text-[10.5px] font-mono text-[var(--text-secondary)] ov-tabular">
                     SOS {outlet.previousSosScore !== null ? outlet.previousSosScore.toFixed(1) : 'N/A'} · PG {formatKpiNumber(outlet.previousPlanogramPercentage, '%')}
                   </div>
                 </div>
@@ -236,13 +236,13 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
             ) : (
               <div className="rounded-xl ov-chart-well px-3 py-2 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <Calendar size={14} className="text-slate-400 shrink-0" />
-                  <span className="text-[11px] font-medium text-slate-300 truncate">
+                  <Calendar size={14} className="text-[var(--text-muted)] shrink-0" />
+                  <span className="text-[11px] font-medium text-[var(--text-secondary)] truncate">
                     No prior audit synced yet
                   </span>
                 </div>
                 {outlet.sapCode && (
-                  <span className="text-[10px] font-mono text-sky-300 ov-tabular shrink-0">
+                  <span className="text-[10px] font-mono text-[#0066FF] dark:text-sky-300 ov-tabular shrink-0">
                     SAP {outlet.sapCode}
                   </span>
                 )}
@@ -257,15 +257,15 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
                 size={14}
                 className={
                   outlet.hasAuditHistory === false
-                    ? 'text-sky-400 shrink-0'
+                    ? 'text-[#0066FF] dark:text-sky-400 shrink-0'
                     : outlet.healthStatus === 'critical'
-                    ? 'text-red-400 shrink-0'
+                    ? 'text-red-600 dark:text-red-400 shrink-0'
                     : outlet.healthStatus === 'attention'
-                    ? 'text-amber-400 shrink-0'
-                    : 'text-sky-400 shrink-0'
+                    ? 'text-amber-600 dark:text-amber-400 shrink-0'
+                    : 'text-[#0066FF] dark:text-sky-400 shrink-0'
                 }
               />
-              <p className="text-[11.5px] font-medium text-slate-200 leading-snug truncate">
+              <p className="text-[11.5px] font-medium text-[var(--text-primary)] leading-snug truncate">
                 {insightLine}
               </p>
             </div>
@@ -294,7 +294,7 @@ export const OutletBottomSheet: React.FC<OutletBottomSheetProps> = ({
                   type="button"
                   onClick={() => onMoreDetails(outlet)}
                   aria-label={`View analytics for ${outlet.name}`}
-                  className="min-h-[46px] px-3 rounded-xl ov-glass-recessed hover:border-[#00C8FF]/55 text-xs font-bold text-sky-300 hover:text-white flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                  className="min-h-[46px] px-3 rounded-xl ov-glass-recessed hover:border-[#008DFF]/55 text-xs font-bold text-[#0066FF] dark:text-sky-300 hover:text-[var(--text-primary)] flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
                 >
                   <BarChart3 size={15} />
                   <span>Analytics</span>

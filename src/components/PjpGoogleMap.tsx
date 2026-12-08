@@ -388,7 +388,7 @@ const MarvizOutletPinVisual: React.FC<{
     ? 'bg-[#16A34A] border-[#86EFAC] text-white shadow-[0_6px_16px_rgba(22,163,74,0.45)]'
     : isInProgress
     ? 'bg-[#D97706] border-[#FDE68A] text-white shadow-[0_6px_16px_rgba(217,119,6,0.45)]'
-    : 'bg-[#0B2542] border-[#3B82F6]/65 text-[#F1F5FF] shadow-[0_6px_14px_rgba(2,13,31,0.5)]';
+    : 'bg-white dark:bg-[#0B2542] border-[#0066FF]/75 dark:border-[#3B82F6]/65 text-[#0B1D36] dark:text-[#F1F5FF] shadow-[0_6px_14px_rgba(11,29,54,0.2)] dark:shadow-[0_6px_14px_rgba(2,13,31,0.5)]';
 
   const pointerTone = isSelected
     ? 'border-t-[#00C8FF]'
@@ -396,7 +396,7 @@ const MarvizOutletPinVisual: React.FC<{
     ? 'border-t-[#86EFAC]'
     : isInProgress
     ? 'border-t-[#FDE68A]'
-    : 'border-t-[#3B82F6]/70';
+    : 'border-t-[#0066FF]/75 dark:border-t-[#3B82F6]/70';
 
   const labelText = typeof stopNumber === 'number' ? String(stopNumber).padStart(2, '0') : '•';
 

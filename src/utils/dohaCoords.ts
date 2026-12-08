@@ -132,7 +132,7 @@ export function isSyntheticOrOffshoreCoord(lat?: number, lng?: number): boolean 
     return true;
   }
 
-  // Legacy northeast synthetic step grid from getInitialOutletsForExecutive
+  // Legacy northeast synthetic step grid coordinates
   for (let i = 0; i < 40; i++) {
     const legacyLat = 25.2854 + i * 0.012;
     const legacyLng = 51.531 + i * 0.008;

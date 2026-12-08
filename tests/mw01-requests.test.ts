@@ -9,9 +9,12 @@ import crypto from 'node:crypto';
 // Configure Sheets V2 env vars BEFORE importing serverApp
 const TEST_GAS_URL = 'https://script.google.com/macros/s/mw01-test-harness/exec';
 const TEST_GAS_API_KEY = 'mw01_test_sheets_v2_api_key_999';
+const TEST_PJP_SHEET_ID = 'mw01-test-pjp-sheet-id';
 process.env.USE_SHEETS_V2 = 'true';
 process.env.SHEETS_V2_URL = TEST_GAS_URL;
 process.env.SHEETS_V2_API_KEY = TEST_GAS_API_KEY;
+process.env.PJP_MASTER_SHEET_ID = TEST_PJP_SHEET_ID;
+process.env.PJP_GID_EXECUTIVES = '999888777';
 process.env.SESSION_SECRET = 'mw01_test_session_secret_0123456789abcdef';
 
 // Minimal valid 1x1 PNG binary (valid PNG magic bytes)
@@ -151,12 +154,12 @@ function createGasV2Sandbox() {
   const rootFolder = { id: 'root', name: 'My Drive', parentId: null };
   driveFoldersById.set('root', rootFolder);
   // Seed the spreadsheet file itself in DriveApp so createPreMigrationBackup can copy it
-  driveFilesById.set('1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8', {
-    id: '1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8',
+  driveFilesById.set('mw01_test_audit_spreadsheet_id', {
+    id: 'mw01_test_audit_spreadsheet_id',
     name: 'MARVIZ_AUDIT_V2_TEST',
     mimeType: 'application/vnd.google-apps.spreadsheet',
     bytes: Buffer.alloc(0),
-    url: 'https://docs.google.com/spreadsheets/d/1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8/edit',
+    url: 'https://docs.google.com/spreadsheets/d/mw01_test_audit_spreadsheet_id/edit',
     folderId: 'root',
     trashed: false,
     lastUpdated: new Date()
@@ -270,7 +273,7 @@ function createGasV2Sandbox() {
   }
 
   const ssApi = {
-    getId: () => '1ZNy_T7Di2sIgtJ_v90ECtwM2c1qD-_poZFjOMQsmaQ8',
+    getId: () => 'mw01_test_audit_spreadsheet_id',
     getName: () => 'MARVIZ_AUDIT_V2_TEST',
     getSheetByName: (name: string) => {
       const s = sheets.get(name);
@@ -494,6 +497,23 @@ test('MW-01 Field Requests End-to-End Acceptance Suite (12 Criteria)', async (t)
         status: 200,
         headers: { 'Content-Type': 'application/json' }
       });
+    }
+
+    // Intercept authoritative Executives CSV for session verification
+    if (urlStr.includes(TEST_PJP_SHEET_ID) && urlStr.includes('gid=999888777')) {
+      return new Response(
+        [
+          'rep_id,executive,username,role,territory,pin',
+          'REP-ALBIN,Albin,albin,Modern Trade Executive,North Doha,2026',
+          'REP-IRFAN,Irfan,irfan,Modern Trade Executive,West Doha,2026',
+          'REP-SUP1,Suhail Manager,suhail,Senior Modern Trade Supervisor,All Qatar,2026',
+          'REP-SUP2,Nadia Lead,nadia,Modern Trade Manager,All Qatar,2026'
+        ].join('\n'),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'text/csv' }
+        }
+      );
     }
 
     // Intercept Google Drive image proxy download -> serve real uploaded bytes from DriveApp sandbox

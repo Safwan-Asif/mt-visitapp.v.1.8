@@ -1,9 +1,6 @@
 import { CategoryType } from '../types';
 
-// Live Planograms Apps Script Web App Endpoint (Tab: Planograms, gid=847697659)
-export const PLANOGRAMS_WEB_APP_URL =
-  'https://script.google.com/macros/s/AKfycbxK37aAtr99B6ulD2FxRklFYfO587iHceiJtE00OcDhxdfbdJqx3-b0UifjRcMf8RHQAQ/exec';
-
+// Planograms are fetched exclusively via the authenticated backend proxy (/api/planograms).
 export type ComplianceStatus = 'COMPLIANT' | 'PARTIAL' | 'NON-COMPLIANT';
 
 export interface PlanogramScoringConfig {

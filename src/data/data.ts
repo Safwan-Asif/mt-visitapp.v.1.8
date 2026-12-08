@@ -42,8 +42,8 @@ export const MAP_BASE_STYLES: MapBaseStyleConfig[] = [
     id: 'tactical_terrain',
     label: 'Tactical Terrain',
     shortLabel: 'Terrain',
-    description: 'Dark topographic road & contour grading',
-    tileUrl: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+    description: 'Topographic road & contour grading',
+    tileUrl: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
     attribution: '&copy; OpenStreetMap contributors &copy; CARTO'
   },
   {
@@ -310,28 +310,34 @@ export function formatLastVisitRecency(
 
   let relativeText = 'Today';
   let tone: 'recent' | 'attention' | 'overdue' = 'recent';
-  let badgeClass = 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+  let badgeClass =
+    'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 dark:border-emerald-400/40';
 
   if (days === 0) {
     relativeText = 'Today';
     tone = 'recent';
-    badgeClass = 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+    badgeClass =
+      'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 dark:border-emerald-400/40';
   } else if (days === 1) {
     relativeText = '1 day ago';
     tone = 'recent';
-    badgeClass = 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+    badgeClass =
+      'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 dark:border-emerald-400/40';
   } else if (days < 4) {
     relativeText = `${days} days ago`;
     tone = 'recent';
-    badgeClass = 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+    badgeClass =
+      'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 dark:border-emerald-400/40';
   } else if (days < 8) {
     relativeText = `${days} days ago`;
     tone = 'attention';
-    badgeClass = 'bg-amber-500/20 text-amber-300 border-amber-400/40';
+    badgeClass =
+      'bg-amber-500/15 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40 dark:border-amber-400/40';
   } else {
     relativeText = `${days} days ago · Overdue`;
     tone = 'overdue';
-    badgeClass = 'bg-red-500/20 text-red-300 border-red-400/40';
+    badgeClass =
+      'bg-red-500/15 dark:bg-red-500/20 text-red-700 dark:text-red-300 border-red-500/35 dark:border-red-400/40';
   }
 
   return {

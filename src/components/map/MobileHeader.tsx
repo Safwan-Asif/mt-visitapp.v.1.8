@@ -84,14 +84,14 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
     <div ref={containerRef} className="relative">
       <header
         aria-label="GeoIntel Header"
-        className="ov-panel-elevated rounded-xl px-3 py-1.5 flex items-center justify-between gap-2 text-white"
+        className="ov-panel-elevated rounded-xl px-3 py-1.5 flex items-center justify-between gap-2 text-[var(--text-primary)]"
       >
         {/* Wordmark matching Desktop HUD */}
         <div className="leading-none select-none pl-0.5">
-          <div className="font-heading text-[18px] sm:text-[19px] font-extrabold italic tracking-tight text-white leading-none">
+          <div className="font-heading text-[18px] sm:text-[19px] font-extrabold italic tracking-tight text-[var(--text-primary)] leading-none">
             GEOINTEL
           </div>
-          <div className="text-[7.5px] font-bold tracking-[0.16em] text-slate-300 uppercase mt-0.5">
+          <div className="text-[7.5px] font-bold tracking-[0.16em] text-[var(--text-secondary)] uppercase mt-0.5">
             HEADS UP DISPLAY
           </div>
         </div>
@@ -106,7 +106,7 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
             className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer active:scale-95 shrink-0 ${
               isSearchOpen
                 ? 'bg-[#0066FF] text-white'
-                : 'text-[#A5B8D5] hover:text-[#F1F5FF] hover:bg-white/10'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/10'
             }`}
           >
             {isSearchOpen ? <X size={14} /> : <Search size={14} />}
@@ -120,7 +120,7 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
                 onOpenSettings();
               }}
               aria-label="Open GeoIntel settings and theme"
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-[#A5B8D5] hover:text-[#F1F5FF] hover:bg-white/10 transition-colors cursor-pointer active:scale-95 shrink-0"
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer active:scale-95 shrink-0"
             >
               <SlidersHorizontal size={14} />
             </button>
@@ -133,10 +133,10 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
         <div
           role="dialog"
           aria-label="Search Doha outlets"
-          className="mt-1.5 ov-glass-strong rounded-2xl p-2 text-[#F1F5FF] animate-fade-in"
+          className="mt-1.5 ov-glass-strong rounded-2xl p-2 text-[var(--text-primary)] animate-fade-in"
         >
-          <div className="flex items-center gap-2 px-2.5 h-10 rounded-xl ov-glass-recessed focus-within:border-[#00C8FF]/65">
-            <Search size={15} className="text-sky-400 shrink-0" />
+          <div className="flex items-center gap-2 px-2.5 h-10 rounded-xl ov-glass-recessed focus-within:border-[#008DFF]/65">
+            <Search size={15} className="text-[#0066FF] dark:text-sky-400 shrink-0" />
             <input
               ref={inputRef}
               type="search"
@@ -149,23 +149,23 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
               }}
               placeholder="Search outlet, area or ID..."
               aria-label="Search outlet name, area, or ID"
-              className="w-full bg-transparent text-xs text-white placeholder:text-slate-400 focus:outline-none"
+              className="w-full bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
             {query && (
               <button
                 type="button"
                 onClick={() => setQuery('')}
                 aria-label="Clear search query"
-                className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <X size={14} />
               </button>
             )}
           </div>
 
-          <ul className="mt-1.5 max-h-56 overflow-y-auto divide-y divide-slate-800/70 no-scrollbar">
+          <ul className="mt-1.5 max-h-56 overflow-y-auto divide-y divide-black/[0.06] dark:divide-slate-800/70 no-scrollbar">
             {matchingOutlets.length === 0 ? (
-              <li className="py-3 px-2 text-center text-xs text-slate-400">
+              <li className="py-3 px-2 text-center text-xs text-[var(--text-muted)]">
                 No matching Doha outlets
               </li>
             ) : (
@@ -176,7 +176,7 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
                     <button
                       type="button"
                       onClick={() => handleSelect(outlet)}
-                      className="w-full min-h-[44px] px-2.5 py-2 rounded-xl hover:bg-white/10 active:bg-white/15 flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
+                      className="w-full min-h-[44px] px-2.5 py-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 active:bg-black/10 dark:active:bg-white/15 flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
@@ -184,20 +184,20 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
                             className={`w-2 h-2 rounded-full shrink-0 ${status.dotClass}`}
                             aria-hidden="true"
                           />
-                          <span className="text-xs font-semibold text-white truncate">
+                          <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
                             {outlet.name}
                           </span>
                         </div>
-                        <div className="flex items-center gap-1 text-[10.5px] text-slate-400 mt-0.5 truncate pl-3.5">
-                          <MapPin size={10} className="text-sky-400 shrink-0" />
+                        <div className="flex items-center gap-1 text-[10.5px] text-[var(--text-secondary)] mt-0.5 truncate pl-3.5">
+                          <MapPin size={10} className="text-[#0066FF] dark:text-sky-400 shrink-0" />
                           <span className="truncate">{outlet.area}</span>
                         </div>
                       </div>
                       <div className="text-right shrink-0">
-                        <span className="text-[10px] font-mono text-slate-300 tabular-nums block">
+                        <span className="text-[10px] font-mono text-[var(--text-secondary)] tabular-nums block">
                           {outlet.id}
                         </span>
-                        <span className="text-[9.5px] font-medium text-slate-400">
+                        <span className="text-[9.5px] font-medium text-[var(--text-muted)]">
                           {status.label}
                         </span>
                       </div>

@@ -298,21 +298,26 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
 
   const handleChangeViewMode = useCallback(
     (mode: PjpViewMode) => {
-      setViewMode(mode);
+      setViewMode((prev) => (prev === mode ? prev : mode));
       try {
         localStorage.setItem(VIEW_MODE_KEY, mode);
       } catch {}
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev);
-          if (mode === 'list') next.delete('view');
-          else next.set('view', mode);
-          return next;
-        },
-        { replace: true }
-      );
+      const currentView = searchParams.get('view');
+      const needsParamUpdate =
+        mode === 'list' ? currentView !== null : currentView !== mode;
+      if (needsParamUpdate) {
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            if (mode === 'list') next.delete('view');
+            else next.set('view', mode);
+            return next;
+          },
+          { replace: true }
+        );
+      }
     },
-    [setSearchParams]
+    [searchParams, setSearchParams]
   );
 
   useEffect(() => {
@@ -321,12 +326,21 @@ export const PJPScreen: React.FC<PJPScreenProps> = ({
     }
   }, [urlViewParam]);
 
+  const lastAppliedFilterKeyRef = useRef<string | null>(null);
+  const requestedFilterValue = requestedFilter?.value || null;
+  const requestedFilterNonce = requestedFilter?.nonce ?? 0;
+
   useEffect(() => {
-    if (requestedFilter?.value === 'PENDING') {
-      setStage('route');
-      handleChangeViewMode('list');
+    if (requestedFilterValue !== 'PENDING') {
+      lastAppliedFilterKeyRef.current = null;
+      return;
     }
-  }, [requestedFilter, handleChangeViewMode]);
+    const key = `${requestedFilterValue}:${requestedFilterNonce}`;
+    if (lastAppliedFilterKeyRef.current === key) return;
+    lastAppliedFilterKeyRef.current = key;
+    setStage((prev) => (prev === 'route' ? prev : 'route'));
+    handleChangeViewMode('list');
+  }, [requestedFilterValue, requestedFilterNonce, handleChangeViewMode]);
 
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [isOptimizing, setIsOptimizing] = useState<boolean>(false);

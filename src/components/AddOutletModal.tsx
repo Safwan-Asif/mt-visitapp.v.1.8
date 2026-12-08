@@ -2,7 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { X, Store, MapPin, Plus, AlertCircle, FileText, ChevronDown } from 'lucide-react';
 import { Outlet, PlanogramRecord } from '../types';
 import { useTheme } from '../ThemeContext';
-import { UNMAPPED_MASTER_OUTLETS, MasterOutletOption } from '../constants';
+import { MasterOutletOption } from '../constants';
 import { normalizeSapCode } from '../services/planogramService';
 import { isSupervisorRole } from '../types';
 
@@ -47,8 +47,7 @@ export const AddOutletModal: React.FC<AddOutletModalProps> = ({
 
   const cleanExec = (executiveName || '').trim().toLowerCase();
   const isSupervisor = isSupervisorRole(executiveRole);
-  const sourceOutlets =
-    liveMasterOutlets && liveMasterOutlets.length > 0 ? liveMasterOutlets : UNMAPPED_MASTER_OUTLETS;
+  const sourceOutlets = Array.isArray(liveMasterOutlets) ? liveMasterOutlets : [];
 
   const availableOutlets: MasterOutletOption[] = useMemo(() => {
     const seenKeys = new Set<string>();
@@ -134,8 +133,8 @@ export const AddOutletModal: React.FC<AddOutletModalProps> = ({
         'Flour': 'Not Started',
         'Pasta': 'Not Started'
       },
-      latitude: selectedMasterStore.latitude ?? 25.2854,
-      longitude: selectedMasterStore.longitude ?? 51.531
+      latitude: selectedMasterStore.latitude,
+      longitude: selectedMasterStore.longitude
     };
 
     onAdd(newOutlet);

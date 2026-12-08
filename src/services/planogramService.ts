@@ -24,10 +24,36 @@ import {
   sanitizeExternalText
 } from '../utils/authSession';
 
+export type PlanogramSyncState = 'live' | 'empty' | 'stale_cache' | 'unavailable';
+
 const PLANOGRAM_CACHE_STORAGE_KEY = 'mta_planograms_active_cache_v1';
 
 let memoryPlanogramsCache: PlanogramRecord[] = [];
 let memoryCacheFetchedAt = 0;
+let memoryPlanogramsStatus: PlanogramSyncState = 'empty';
+let memoryPlanogramsOwner = '';
+
+export function clearPlanogramCache(): void {
+  memoryPlanogramsCache = [];
+  memoryCacheFetchedAt = 0;
+  memoryPlanogramsStatus = 'empty';
+  memoryPlanogramsOwner = '';
+  try {
+    localStorage.removeItem(PLANOGRAM_CACHE_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
+export function getPlanogramSyncStatus(): {
+  status: PlanogramSyncState;
+  fetchedAt: number;
+} {
+  return {
+    status: memoryPlanogramsStatus,
+    fetchedAt: memoryCacheFetchedAt
+  };
+}
 
 function safeParseJson<T>(val: any, fallback: T): T {
   if (val === null || val === undefined) return fallback;
@@ -102,6 +128,9 @@ function hydratePlanogramsFromLocalStorage(): PlanogramRecord[] {
     if (Array.isArray(parsed?.planograms)) {
       memoryPlanogramsCache = parsed.planograms;
       memoryCacheFetchedAt = Number(parsed.fetchedAt) || 0;
+      memoryPlanogramsStatus =
+        parsed.status || (memoryPlanogramsCache.length === 0 ? 'empty' : 'live');
+      memoryPlanogramsOwner = String(parsed.ownerUsername || '');
       return memoryPlanogramsCache;
     }
   } catch {
@@ -114,10 +143,16 @@ let inFlightPlanogramsPromise: Promise<PlanogramRecord[]> | null = null;
 
 /**
  * Fetches active planograms via /api/planograms proxy and retains the highest active version
- * per sap_code + category. Uses 5-minute TTL cache and coalesces concurrent in-flight requests.
+ * per sap_code + category. Valid empty sheets overwrite cached entries cleanly.
  */
 export async function fetchActivePlanograms(forceRefresh: boolean = false): Promise<PlanogramRecord[]> {
-  if (!forceRefresh && memoryPlanogramsCache.length > 0 && Date.now() - memoryCacheFetchedAt < 5 * 60 * 1000) {
+  if (
+    !forceRefresh &&
+    memoryCacheFetchedAt > 0 &&
+    memoryPlanogramsStatus !== 'stale_cache' &&
+    memoryPlanogramsStatus !== 'unavailable' &&
+    Date.now() - memoryCacheFetchedAt < 5 * 60 * 1000
+  ) {
     return memoryPlanogramsCache;
   }
 
@@ -129,9 +164,9 @@ export async function fetchActivePlanograms(forceRefresh: boolean = false): Prom
     try {
       const url = forceRefresh ? '/api/planograms?force=1' : '/api/planograms';
       const res = await apiFetch(url);
-      if (res.ok) {
-        const json = await res.json();
-        const rawList: any[] = Array.isArray(json?.planograms) ? json.planograms : [];
+      const json = await res.json().catch(() => null);
+      if (res.ok && json && json.ok !== false && Array.isArray(json.planograms)) {
+        const rawList: any[] = json.planograms;
         const activeOnly: PlanogramRecord[] = rawList
           .map((item: any) => normalizePlanogramRecord(item))
           .filter((p: PlanogramRecord | null): p is PlanogramRecord => Boolean(p && p.status === 'active'));
@@ -147,13 +182,26 @@ export async function fetchActivePlanograms(forceRefresh: boolean = false): Prom
         });
 
         const normalizedList = Array.from(dedupMap.values());
-        if (normalizedList.length > 0 || rawList.length === 0) {
-          memoryPlanogramsCache = normalizedList;
-          memoryCacheFetchedAt = Date.now();
+        const resolvedStatus: PlanogramSyncState =
+          json.status === 'stale_cache'
+            ? 'stale_cache'
+            : normalizedList.length === 0 || json.status === 'empty'
+            ? 'empty'
+            : 'live';
+
+        memoryPlanogramsCache = normalizedList;
+        memoryCacheFetchedAt = Number(json.fetchedAt) || Date.now();
+        memoryPlanogramsStatus = resolvedStatus;
+        if (resolvedStatus !== 'stale_cache') {
           try {
             localStorage.setItem(
               PLANOGRAM_CACHE_STORAGE_KEY,
-              JSON.stringify({ planograms: normalizedList, fetchedAt: memoryCacheFetchedAt })
+              JSON.stringify({
+                planograms: normalizedList,
+                fetchedAt: memoryCacheFetchedAt,
+                status: resolvedStatus,
+                ownerUsername: memoryPlanogramsOwner
+              })
             );
           } catch {
             // Ignore storage quota warnings
@@ -165,9 +213,12 @@ export async function fetchActivePlanograms(forceRefresh: boolean = false): Prom
       console.warn('[PlanogramService] Live planogram refresh failed, using cache:', err);
     }
 
-    return memoryPlanogramsCache.length > 0
-      ? memoryPlanogramsCache
-      : hydratePlanogramsFromLocalStorage();
+    const fallback =
+      memoryCacheFetchedAt > 0
+        ? memoryPlanogramsCache
+        : hydratePlanogramsFromLocalStorage();
+    memoryPlanogramsStatus = memoryCacheFetchedAt > 0 ? 'stale_cache' : 'unavailable';
+    return fallback;
   })();
 
   inFlightPlanogramsPromise = run;
@@ -311,7 +362,7 @@ export async function transitionPlanogramStatus(
 }
 
 export function getCachedActivePlanograms(): PlanogramRecord[] {
-  return memoryPlanogramsCache.length > 0
+  return memoryCacheFetchedAt > 0
     ? memoryPlanogramsCache
     : hydratePlanogramsFromLocalStorage();
 }
@@ -356,7 +407,7 @@ export function getPlanogramsForOutlet(
   outlet: Outlet,
   planograms?: PlanogramRecord[]
 ): PlanogramRecord[] {
-  const list = planograms && planograms.length > 0 ? planograms : getCachedActivePlanograms();
+  const list = planograms !== undefined ? planograms : getCachedActivePlanograms();
   if (!list || list.length === 0) return [];
 
   const active = list.filter((p) => p.status === 'active');
@@ -416,7 +467,7 @@ export function findActivePlanogramForOutlet(
   category: CategoryType,
   planograms?: PlanogramRecord[]
 ): PlanogramRecord | null {
-  const list = planograms && planograms.length > 0 ? planograms : getCachedActivePlanograms();
+  const list = planograms !== undefined ? planograms : getCachedActivePlanograms();
   if (!list || list.length === 0) return null;
 
   const targetCat = normalizePlanogramCategory(category);

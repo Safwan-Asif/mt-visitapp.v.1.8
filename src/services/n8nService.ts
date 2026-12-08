@@ -2,16 +2,20 @@ import { CategoryType, BoundingBox, VisionJobStatus, VisionProcessingStage } fro
 import { resolveCategoryKey } from '../constants';
 import { normalizeBrandAlias } from '../config/planogramConfig';
 import {
+  getN8nAuditWebhookUrl,
+  getPublicAppUrl
+} from '../config/env';
+import {
   apiFetch,
   sanitizeExternalImageUrl,
   sanitizeExternalText
 } from '../utils/authSession';
 
-export const N8N_DEFAULT_WEBHOOK_URL = 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-visit-audit';
-export const N8N_PRODUCTION_WEBHOOK_URL = 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-visit-audit';
-export const N8N_VISIT_AUDIT_PROD_WEBHOOK_URL = 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-visit-audit';
-export const N8N_SHEET_WRITE_TEST_WEBHOOK_URL = 'https://qfirestaurantchannel.n8n-wsk.com/webhook-test/mt-sheet-write';
-export const N8N_SHEET_WRITE_PROD_WEBHOOK_URL = 'https://qfirestaurantchannel.n8n-wsk.com/webhook/mt-sheet-write';
+export const N8N_DEFAULT_WEBHOOK_URL = getN8nAuditWebhookUrl();
+export const N8N_PRODUCTION_WEBHOOK_URL = getN8nAuditWebhookUrl();
+export const N8N_VISIT_AUDIT_PROD_WEBHOOK_URL = getN8nAuditWebhookUrl();
+export const N8N_SHEET_WRITE_TEST_WEBHOOK_URL = '';
+export const N8N_SHEET_WRITE_PROD_WEBHOOK_URL = '';
 export const DEFAULT_N8N_WEBHOOK_URL = N8N_DEFAULT_WEBHOOK_URL;
 
 export const STORAGE_KEY_N8N_URL = 'qfi_n8n_webhook_url';
@@ -20,23 +24,20 @@ export function isAllowedN8nWebhookUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'https:') return false;
-    const configuredDefault = (import.meta as any).env?.VITE_N8N_WEBHOOK_URL;
-    const allowedHosts = new Set<string>(['qfirestaurantchannel.n8n-wsk.com']);
-    if (configuredDefault) {
-      try {
-        allowedHosts.add(new URL(String(configuredDefault)).hostname.toLowerCase());
-      } catch {
-        // ignore invalid env URL
-      }
+    const candidate = getN8nAuditWebhookUrl();
+    if (!candidate) return false;
+    try {
+      return new URL(candidate).hostname.toLowerCase() === parsed.hostname.toLowerCase();
+    } catch {
+      return false;
     }
-    return allowedHosts.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
 }
 
 export function getN8nWebhookUrl(): string {
-  const defaultUrl = (import.meta.env?.VITE_N8N_WEBHOOK_URL as string) || N8N_DEFAULT_WEBHOOK_URL;
+  const defaultUrl = getN8nAuditWebhookUrl();
   if (typeof window !== 'undefined') {
     const saved = localStorage.getItem(STORAGE_KEY_N8N_URL);
     if (saved && saved.trim()) {
@@ -435,8 +436,8 @@ export interface N8nPayloadMetadata {
   originalAiCounts?: Record<string, number>;
   discrepancyLog?: string;
   unmappedRemark?: string;
-  latitude?: number;
-  longitude?: number;
+  latitude?: number | null;
+  longitude?: number | null;
   locationSource?: string;
   priceTagOk: boolean;
   posmShelfSticker: boolean;
@@ -475,7 +476,7 @@ export interface N8nTransmissionResult {
   persistentStoreUnavailable?: boolean;
   driveId?: string;
   driveUrl?: string;
-  source: 'n8n_remote' | 'simulated_fallback';
+  source: 'n8n_remote' | 'error';
   statusCode?: number;
   message: string;
   isMissingRespondNode?: boolean;
@@ -1376,6 +1377,9 @@ export async function prepareN8nImagePayload(
   if (!base64DataUrl || !base64DataUrl.startsWith('data:')) {
     try {
       const res = await fetch(photoSource as string);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
       const blob = await res.blob();
       originalBytes = blob.size || originalBytes;
       base64DataUrl = await new Promise<string>((resolve, reject) => {
@@ -1385,8 +1389,7 @@ export async function prepareN8nImagePayload(
         reader.readAsDataURL(blob);
       });
     } catch {
-      base64DataUrl =
-        'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+      throw new Error('Unable to read captured shelf photo into JPEG binary.');
     }
   }
 
@@ -1447,7 +1450,10 @@ export async function prepareN8nImagePayload(
     }
   }
 
-  const rawBase64 = optimizedDataUrl.split(',')[1] || optimizedDataUrl;
+  const rawBase64 = optimizedDataUrl.split(',')[1] || '';
+  if (!rawBase64) {
+    throw new Error('Captured shelf photo does not contain valid image data.');
+  }
   if (!jpegBlob) {
     try {
       const res = await fetch(optimizedDataUrl);
@@ -1461,12 +1467,15 @@ export async function prepareN8nImagePayload(
         }
         jpegBlob = new Blob([new Uint8Array(byteNumbers)], { type: 'image/jpeg' });
       } catch {
-        jpegBlob = new Blob(['simulated-binary-jpeg-data'], { type: 'image/jpeg' });
+        throw new Error('Unable to encode captured shelf photo into JPEG binary.');
       }
     }
   }
 
-  const finalBlob = jpegBlob || new Blob(['simulated-binary-jpeg-data'], { type: 'image/jpeg' });
+  if (!jpegBlob || jpegBlob.size === 0) {
+    throw new Error('Captured shelf photo binary is empty.');
+  }
+  const finalBlob = jpegBlob;
   return {
     jpegBlob: finalBlob,
     base64DataUrl: optimizedDataUrl,
@@ -1531,18 +1540,23 @@ export function buildAuditMultipartFormData(params: {
   formData.append('original_ai_counts_json', JSON.stringify(metadata.originalAiCounts || metadata.counts || {}));
   formData.append('discrepancy_log', metadata.discrepancyLog || 'No manual overrides (AI counts accepted)');
   formData.append('unmapped_remark', metadata.unmappedRemark || '');
-  formData.append('latitude', String(metadata.latitude ?? 25.2854));
-  formData.append('longitude', String(metadata.longitude ?? 51.5310));
-  formData.append('lat', String(metadata.latitude ?? 25.2854));
-  formData.append('lng', String(metadata.longitude ?? 51.5310));
-  formData.append('location_source', metadata.locationSource || 'device_gps');
+  const hasCoords =
+    typeof metadata.latitude === 'number' &&
+    Number.isFinite(metadata.latitude) &&
+    typeof metadata.longitude === 'number' &&
+    Number.isFinite(metadata.longitude);
+  formData.append('latitude', hasCoords ? String(metadata.latitude) : '');
+  formData.append('longitude', hasCoords ? String(metadata.longitude) : '');
+  formData.append('lat', hasCoords ? String(metadata.latitude) : '');
+  formData.append('lng', hasCoords ? String(metadata.longitude) : '');
+  formData.append('location_source', metadata.locationSource || (hasCoords ? 'device_gps' : 'unavailable'));
   formData.append('price_tag_ok', String(metadata.priceTagOk));
   formData.append('posm_shelf_sticker', String(metadata.posmShelfSticker));
   formData.append('posm_wobblers', String(metadata.posmWobblers));
   formData.append('needs_review', String(Boolean(metadata.needsReview)));
   formData.append('timestamp', metadata.timestamp);
   formData.append('device_platform', 'mobile_web');
-  formData.append('app_url', 'https://mt-visitapp-v-1-8.vercel.app/');
+  formData.append('app_url', getPublicAppUrl());
   formData.append('bay_key', metadata.aisle || '');
   formData.append('bay_label', metadata.aisleLabel || '');
   if (metadata.seam && metadata.seam.cutFrac > 0) {
@@ -1821,6 +1835,31 @@ export async function sendAuditToN8n(
       bayKey: options?.bayKey || metadata.aisle || 'bay_1'
     });
 
+  if (!targetEndpoint) {
+    const errMsg = 'n8n Vision AI webhook URL is not configured (VITE_N8N_WEBHOOK_URL).';
+    options?.onStageChange?.('failed');
+    return {
+      success: false,
+      auditId,
+      jobStatus: 'failed',
+      processingStage: 'failed',
+      source: 'error',
+      errorDetail: errMsg,
+      message: errMsg,
+      counts: {},
+      boxes: [],
+      latencyMs: Math.round(performance.now() - startTime),
+      timestamp: new Date().toLocaleTimeString(),
+      payloadSummary: {
+        endpoint: '',
+        fields: { audit_id: auditId, category: String(metadata.category || '') },
+        fileSizeKb: 0,
+        fileName: '',
+        mimeType: 'image/jpeg'
+      }
+    };
+  }
+
   const normalizedCategoryKey = normalizeAuditCategoryKey(metadata.category);
   if (!normalizedCategoryKey) {
     const errMsg = `Unsupported audit category "${metadata.category}". Expected edible_oil, flour, or pasta.`;
@@ -1830,7 +1869,7 @@ export async function sendAuditToN8n(
       auditId,
       jobStatus: 'failed',
       processingStage: 'failed',
-      source: 'simulated_fallback',
+      source: 'error',
       errorDetail: errMsg,
       message: errMsg,
       counts: {},
@@ -1891,13 +1930,13 @@ export async function sendAuditToN8n(
         rep_id: metadata.repId,
         total_facings: metadata.totalFacings ?? 0,
         counts: metadata.counts ? Object.keys(metadata.counts).length : 0,
-        latitude: metadata.latitude ?? 25.2854,
-        longitude: metadata.longitude ?? 51.5310,
+        latitude: metadata.latitude ?? '',
+        longitude: metadata.longitude ?? '',
         price_tag_ok: metadata.priceTagOk,
         posm_shelf_sticker: metadata.posmShelfSticker,
         posm_wobblers: metadata.posmWobblers,
         timestamp: metadata.timestamp,
-        app_url: 'https://mt-visitapp-v-1-8.vercel.app/'
+        app_url: getPublicAppUrl()
       },
       fileSizeKb: Math.max(1, Math.round(jpegBlob.size / 1024)),
       fileName,
@@ -1928,7 +1967,7 @@ export async function sendAuditToN8n(
         jobStatus: 'failed',
         processingStage: 'failed',
         persistentStoreUnavailable: true,
-        source: 'simulated_fallback',
+        source: 'error',
         errorDetail: claim.error_message || 'Persistent audit lock store unavailable in production.',
         message: 'Audit lock service is temporarily unavailable. Please verify backend connectivity and tap Retry.',
         counts: {},
@@ -2009,7 +2048,7 @@ export async function sendAuditToN8n(
         jobStatus: 'failed',
         processingStage: 'failed',
         deduplicated: true,
-        source: 'simulated_fallback',
+        source: 'error',
         errorDetail: claim.error_message || 'Previous Vision AI attempt failed.',
         message: claim.error_message || 'Previous Vision AI attempt failed.',
         counts: {},
@@ -2087,7 +2126,7 @@ export async function sendAuditToN8n(
           processingStage: 'upload_interrupted',
           recoverableAbandonedClaim: true,
           isNetworkInterrupted: false,
-          source: 'simulated_fallback',
+          source: 'error',
           statusCode: outcome.status || undefined,
           message:
             outcome.networkErrorMessage ||
@@ -2153,7 +2192,7 @@ export async function sendAuditToN8n(
         auditId,
         jobStatus: 'failed',
         processingStage: 'failed',
-        source: 'simulated_fallback',
+        source: 'error',
         statusCode: outcome.status,
         errorDetail: errMsg,
         message: "Couldn't analyze this photo. Retry or enter facings manually.",
@@ -2282,7 +2321,7 @@ export async function sendAuditToN8n(
             auditId,
             jobStatus: 'failed',
             processingStage: 'failed',
-            source: 'simulated_fallback',
+            source: 'error',
             statusCode: outcome.status,
             errorDetail: failErr,
             message: failErr,
@@ -2303,7 +2342,7 @@ export async function sendAuditToN8n(
             processingStage: 'upload_interrupted',
             recoverableAbandonedClaim: true,
             isNetworkInterrupted: false,
-            source: 'simulated_fallback',
+            source: 'error',
             message: 'Upload claim expired before reaching n8n. Tap Retry Vision AI to submit cleanly.',
             counts: {},
             boxes: [],
@@ -2375,7 +2414,7 @@ export async function sendAuditToN8n(
         auditId,
         jobStatus: 'failed',
         processingStage: 'failed',
-        source: 'simulated_fallback',
+        source: 'error',
         statusCode: outcome.status,
         isMissingRespondNode: /No Respond to Webhook node/i.test(errText),
         errorDetail: errText,
@@ -2454,59 +2493,10 @@ export async function sendAuditToN8n(
 }
 
 /**
- * Complete 14-bottle detection output from the user's n8n workflow.
- * Can be copied into n8n or simulated in the app with 100% fidelity.
- */
-export const SAMPLE_N8N_OUTPUT_JSON = JSON.stringify(
-  [
-    {
-      success: true,
-      total_facings: 12,
-      counts: {
-        YARA: 3,
-        ZAIN: 0,
-        "AL RAI": 0,
-        ADEERA: 3,
-        DAWI: 0,
-        OTHER: 6
-      },
-      boxes: [
-        {
-          id: "box-1",
-          brand: "OTHER",
-          confidence: 0.95,
-          x: 50,
-          y: 150,
-          width: 101,
-          height: 299,
-          color: "#DC2626",
-          thickness: 5,
-          fontSize: 18,
-          labelBackground: "#DC2626",
-          labelColor: "#FFFFFF",
-          label: "OTHER",
-          labelContent: "brand only",
-          labelBackgroundStyle: "solid"
-        }
-      ],
-      annotated_image: "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=",
-      replyText: "QFI Shelf Audit\nTotal facings: 12\nYARA: 3\nZAIN: 0\nAL RAI: 0\nADEERA: 3\nDAWI: 0\nOTHER: 6\nNeeds review: No",
-      needs_review: false
-    }
-  ],
-  null,
-  2
-);
-
-const completedSheetWriteAuditIds = new Set<string>();
-const inFlightSheetWriteAuditIds = new Map<string, Promise<{ success: boolean; message: string }>>();
-
-/**
- * Sends a clean, deduplicated single audit row to the production mt-sheet-write webhook
- * with HTTPS-only photo_url + preserved drive_id / drive_url (never Base64 or blob: URIs).
+ * Direct browser sheet-write webhooks are disabled; authenticated writes route through /api/sheets/log.
  */
 export async function sendAuditToSheetWriteN8n(
-  metadata: N8nPayloadMetadata & {
+  _metadata: N8nPayloadMetadata & {
     photoUrl?: string;
     driveId?: string;
     driveUrl?: string;
@@ -2515,86 +2505,8 @@ export async function sendAuditToSheetWriteN8n(
     forceRetry?: boolean;
   }
 ): Promise<{ success: boolean; message: string; deduplicated?: boolean }> {
-  const endpoint = N8N_SHEET_WRITE_PROD_WEBHOOK_URL;
-  const auditKey = metadata.auditId || `${metadata.outletId}|${metadata.category}|${metadata.timestamp || ''}`;
-
-  if (!metadata.forceRetry && completedSheetWriteAuditIds.has(auditKey)) {
-    return { success: true, deduplicated: true, message: '✓ Audit already synced to Sheets' };
-  }
-
-  const existingFlight = inFlightSheetWriteAuditIds.get(auditKey);
-  if (existingFlight) {
-    return existingFlight;
-  }
-
-  const run = async (): Promise<{ success: boolean; message: string }> => {
-    const safeHttpsPhotoUrl = validateHttpsDriveUrl(metadata.driveUrl || metadata.photoUrl || '');
-    const cleanDriveId = sanitizeExternalText(metadata.driveId || '', 120);
-
-    const brandBreakdownStr = metadata.counts
-      ? Object.entries(metadata.counts)
-          .map(([b, c]) => `${b}: ${c}`)
-          .join(' | ')
-      : '';
-
-    const payload = {
-      ...(metadata.auditId ? { audit_id: metadata.auditId } : {}),
-      outlet_id: metadata.outletId,
-      outlet_name: metadata.outletName,
-      account_name: metadata.accountName || metadata.outletName,
-      outlet_code: metadata.outletCode || metadata.outletId,
-      category: metadata.category,
-      rep_name: metadata.repName,
-      rep_id: metadata.repId,
-      total_facings: metadata.totalFacings ?? 0,
-      primary_share_pct: metadata.primarySharePct ?? 0,
-      share_of_shelf_pct: metadata.shareOfShelfPct ?? metadata.primarySharePct ?? 0,
-      shareOfShelfPct: metadata.shareOfShelfPct ?? metadata.primarySharePct ?? 0,
-      share_of_shelf_label: metadata.shareOfShelfLabel || 'QFI SOS',
-      counts: metadata.counts || {},
-      counts_json: JSON.stringify(metadata.counts || {}),
-      brand_breakdown: brandBreakdownStr,
-      original_ai_counts_json: JSON.stringify(metadata.originalAiCounts || metadata.counts || {}),
-      discrepancy_log: metadata.discrepancyLog || 'No manual overrides (AI counts accepted)',
-      unmapped_remark: metadata.unmappedRemark || '',
-      latitude: metadata.latitude ?? 25.2854,
-      longitude: metadata.longitude ?? 51.5310,
-      location_source: metadata.locationSource || 'device_gps',
-      price_tag_ok: metadata.priceTagOk,
-      posm_shelf_sticker: metadata.posmShelfSticker,
-      posm_wobblers: metadata.posmWobblers,
-      needs_review: Boolean(metadata.needsReview),
-      timestamp: metadata.timestamp || new Date().toISOString(),
-      drive_id: cleanDriveId,
-      drive_url: safeHttpsPhotoUrl,
-      photo_url: safeHttpsPhotoUrl,
-      replyText: metadata.replyText || 'QFI Visit Audit Record'
-    };
-
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload)
-      });
-
-      if (response.ok) {
-        completedSheetWriteAuditIds.add(auditKey);
-        return { success: true, message: '✓ Audit saved' };
-      }
-      return { success: false, message: `Could not save audit record (HTTP ${response.status})` };
-    } catch {
-      return { success: false, message: 'Could not save audit record. Please try again' };
-    }
+  return {
+    success: false,
+    message: 'Direct browser sheet writes are disabled; route authenticated audit writes through /api/sheets/log.'
   };
-
-  const promise = run().finally(() => {
-    inFlightSheetWriteAuditIds.delete(auditKey);
-  });
-  inFlightSheetWriteAuditIds.set(auditKey, promise);
-  return promise;
 }
-
-

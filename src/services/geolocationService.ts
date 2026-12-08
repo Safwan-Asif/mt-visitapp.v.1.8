@@ -4,10 +4,10 @@
  */
 
 export interface GeoLocationResult {
-  latitude: number;
-  longitude: number;
+  latitude: number | null;
+  longitude: number | null;
   accuracyMeters?: number;
-  source: 'device_gps' | 'outlet_fallback';
+  source: 'device_gps' | 'outlet_fallback' | 'unavailable';
   timestamp: string;
   distanceFromOutletMeters?: number;
 }
@@ -43,16 +43,24 @@ export async function getAuditCoordinates(fallbackOutlet?: {
   latitude?: number;
   longitude?: number;
 }): Promise<GeoLocationResult> {
-  const fallbackLat = fallbackOutlet?.latitude || 25.2854;
-  const fallbackLng = fallbackOutlet?.longitude || 51.5310;
+  const hasOutletCoords =
+    typeof fallbackOutlet?.latitude === 'number' &&
+    Number.isFinite(fallbackOutlet.latitude) &&
+    typeof fallbackOutlet?.longitude === 'number' &&
+    Number.isFinite(fallbackOutlet.longitude);
+  const fallbackLat = hasOutletCoords ? (fallbackOutlet!.latitude as number) : null;
+  const fallbackLng = hasOutletCoords ? (fallbackOutlet!.longitude as number) : null;
+  const fallbackSource: 'outlet_fallback' | 'unavailable' = hasOutletCoords
+    ? 'outlet_fallback'
+    : 'unavailable';
 
   if (typeof window === 'undefined' || !navigator?.geolocation) {
     return {
       latitude: fallbackLat,
       longitude: fallbackLng,
-      source: 'outlet_fallback',
+      source: fallbackSource,
       timestamp: new Date().toISOString(),
-      distanceFromOutletMeters: 0
+      distanceFromOutletMeters: hasOutletCoords ? 0 : undefined
     };
   }
 
@@ -93,9 +101,9 @@ export async function getAuditCoordinates(fallbackOutlet?: {
         resolve({
           latitude: fallbackLat,
           longitude: fallbackLng,
-          source: 'outlet_fallback',
+          source: fallbackSource,
           timestamp: new Date().toISOString(),
-          distanceFromOutletMeters: 0
+          distanceFromOutletMeters: hasOutletCoords ? 0 : undefined
         });
       }
     };
@@ -159,16 +167,24 @@ export function watchAuditCoordinates(
   onUpdate: (location: GeoLocationResult) => void,
   fallbackOutlet?: { latitude?: number; longitude?: number }
 ): () => void {
-  const fallbackLat = fallbackOutlet?.latitude || 25.2854;
-  const fallbackLng = fallbackOutlet?.longitude || 51.5310;
+  const hasOutletCoords =
+    typeof fallbackOutlet?.latitude === 'number' &&
+    Number.isFinite(fallbackOutlet.latitude) &&
+    typeof fallbackOutlet?.longitude === 'number' &&
+    Number.isFinite(fallbackOutlet.longitude);
+  const fallbackLat = hasOutletCoords ? (fallbackOutlet!.latitude as number) : null;
+  const fallbackLng = hasOutletCoords ? (fallbackOutlet!.longitude as number) : null;
+  const fallbackSource: 'outlet_fallback' | 'unavailable' = hasOutletCoords
+    ? 'outlet_fallback'
+    : 'unavailable';
 
   if (typeof window === 'undefined' || !navigator?.geolocation) {
     onUpdate({
       latitude: fallbackLat,
       longitude: fallbackLng,
-      source: 'outlet_fallback',
+      source: fallbackSource,
       timestamp: new Date().toISOString(),
-      distanceFromOutletMeters: 0
+      distanceFromOutletMeters: hasOutletCoords ? 0 : undefined
     });
     return () => {};
   }

@@ -357,25 +357,25 @@ export const PreVisitOutletDetailsView: React.FC<PreVisitOutletDetailsViewProps>
 
         {/* Storefront Hero Identity Card */}
         <div className="glass-panel rounded-3xl overflow-hidden">
-          <div className="relative h-24 px-4 py-3 flex flex-col justify-between bg-gradient-to-br from-[#062042] via-[#0B2D59] to-[#04152B] border-b border-[#104878]/60">
+          <div className="relative h-24 px-4 py-3 flex flex-col justify-between bg-gradient-to-br from-[#DCE9FB] via-[#ECF3FD] to-[#D2E3FA] dark:from-[#062042] dark:via-[#0B2D59] dark:to-[#04152B] border-b border-[var(--border-glass)] dark:border-[#104878]/60">
             <div className="flex items-center justify-between">
-              <span className="px-2.5 py-0.5 rounded-full bg-[#008DFF]/25 border border-[#00C8FF]/45 text-[10px] font-extrabold uppercase tracking-wider text-[#00C8FF]">
+              <span className="px-2.5 py-0.5 rounded-full bg-[#0066FF]/12 dark:bg-[#008DFF]/25 border border-[#0066FF]/30 dark:border-[#00C8FF]/45 text-[10px] font-extrabold uppercase tracking-wider text-[#0066FF] dark:text-[#00C8FF]">
                 {customerMeta?.channel || 'Modern Trade'}
               </span>
-              <span className="text-[10px] font-mono text-[#A5B8D5] tabular-nums">
+              <span className="text-[10px] font-mono text-[var(--text-secondary)] dark:text-[#A5B8D5] tabular-nums">
                 {coords.lat.toFixed(4)}, {coords.lng.toFixed(4)}
               </span>
             </div>
 
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-white/10 border border-white/15 flex items-center justify-center text-[#00C8FF] shrink-0">
+              <div className="w-9 h-9 rounded-xl bg-white/75 dark:bg-white/10 border border-[#0066FF]/20 dark:border-white/15 flex items-center justify-center text-[#0066FF] dark:text-[#00C8FF] shrink-0">
                 <Store size={17} />
               </div>
               <div className="min-w-0">
-                <p className="text-xs font-bold text-white truncate">
+                <p className="text-xs font-bold text-[var(--text-primary)] dark:text-white truncate">
                   {outlet.account || customerMeta?.account || outlet.branch}
                 </p>
-                <p className="text-[10.5px] text-[#A5B8D5] truncate">
+                <p className="text-[10.5px] text-[var(--text-secondary)] dark:text-[#A5B8D5] truncate">
                   {outlet.address || `${outlet.branch}, Qatar`}
                 </p>
               </div>

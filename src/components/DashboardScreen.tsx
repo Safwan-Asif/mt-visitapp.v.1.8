@@ -29,12 +29,8 @@ import {
 } from '../services/auditPersistenceService';
 import { normalizeSapCode } from '../services/planogramService';
 import { getDohaDateKey } from '../utils/dohaTime';
-import {
-  autoSaveAuditToGoogleSheet,
-  TARGET_SPREADSHEET_URL,
-  TARGET_DRIVE_FOLDER_URL,
-  PJP_SPREADSHEET_URL
-} from '../services/googleSheetsService';
+import { autoSaveAuditToGoogleSheet } from '../services/googleSheetsService';
+import { apiFetch } from '../utils/authSession';
 
 interface DashboardScreenProps {
   outlets: Outlet[];
@@ -112,7 +108,25 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
   const [isExportingAll, setIsExportingAll] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
-  const [sheetUrl] = useState<string>(TARGET_SPREADSHEET_URL);
+  const [sheetUrl, setSheetUrl] = useState<string>('');
+  const [driveFolderUrl, setDriveFolderUrl] = useState<string>('');
+  const [pjpSheetUrl, setPjpSheetUrl] = useState<string>('');
+
+  useEffect(() => {
+    let active = true;
+    apiFetch('/api/pjp/info')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (!active || !json) return;
+        if (json.auditSpreadsheetUrl) setSheetUrl(String(json.auditSpreadsheetUrl));
+        if (json.driveFolderUrl) setDriveFolderUrl(String(json.driveFolderUrl));
+        if (json.pjpSpreadsheetUrl) setPjpSheetUrl(String(json.pjpSpreadsheetUrl));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleExportAllToGoogleSheets = async () => {
     setIsExportingAll(true);
@@ -1391,7 +1405,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                   <div
                     className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
                       isProcessing
-                        ? 'bg-[#FFB800]/16 text-[#FFB800]'
+                        ? isDark
+                          ? 'bg-[#FFB800]/16 text-[#FFB800]'
+                          : 'bg-amber-500/15 text-amber-700'
                         : isDark
                         ? 'bg-[#22C55E]/18 text-[#22C55E]'
                         : 'bg-[#22C55E]/12 text-[#16A34A]'
@@ -1480,44 +1496,62 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-xs">
-                <a
-                  href={sheetUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="p-2.5 rounded-xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 flex items-center justify-between gap-2 text-[var(--text-primary)]"
-                >
-                  <span className="flex items-center gap-2 truncate font-semibold">
-                    <FileSpreadsheet size={14} className="text-[#0066FF] dark:text-[#00C8FF] shrink-0" />
-                    <span className="truncate">Audit Log Sheet</span>
-                  </span>
-                  <ExternalLink size={12} className="text-[var(--text-muted)] shrink-0" />
-                </a>
+                {sheetUrl ? (
+                  <a
+                    href={sheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-2.5 rounded-xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 flex items-center justify-between gap-2 text-[var(--text-primary)]"
+                  >
+                    <span className="flex items-center gap-2 truncate font-semibold">
+                      <FileSpreadsheet size={14} className="text-[#0066FF] dark:text-[#00C8FF] shrink-0" />
+                      <span className="truncate">Audit Log Sheet</span>
+                    </span>
+                    <ExternalLink size={12} className="text-[var(--text-muted)] shrink-0" />
+                  </a>
+                ) : (
+                  <div className="p-2.5 rounded-xl ov-glass-recessed opacity-70 flex items-center justify-between gap-2 text-[var(--text-muted)]">
+                    <span className="truncate font-semibold">Audit Log Sheet (Env Unset)</span>
+                  </div>
+                )}
 
-                <a
-                  href={TARGET_DRIVE_FOLDER_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="p-2.5 rounded-xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 flex items-center justify-between gap-2 text-[var(--text-primary)]"
-                >
-                  <span className="flex items-center gap-2 truncate font-semibold">
-                    <Folder size={14} className="text-[#0066FF] dark:text-[#00C8FF] shrink-0" />
-                    <span className="truncate">Drive Photos Folder</span>
-                  </span>
-                  <ExternalLink size={12} className="text-[var(--text-muted)] shrink-0" />
-                </a>
+                {driveFolderUrl ? (
+                  <a
+                    href={driveFolderUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-2.5 rounded-xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 flex items-center justify-between gap-2 text-[var(--text-primary)]"
+                  >
+                    <span className="flex items-center gap-2 truncate font-semibold">
+                      <Folder size={14} className="text-[#0066FF] dark:text-[#00C8FF] shrink-0" />
+                      <span className="truncate">Drive Photos Folder</span>
+                    </span>
+                    <ExternalLink size={12} className="text-[var(--text-muted)] shrink-0" />
+                  </a>
+                ) : (
+                  <div className="p-2.5 rounded-xl ov-glass-recessed opacity-70 flex items-center justify-between gap-2 text-[var(--text-muted)]">
+                    <span className="truncate font-semibold">Drive Photos Folder (Env Unset)</span>
+                  </div>
+                )}
 
-                <a
-                  href={PJP_SPREADSHEET_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="p-2.5 rounded-xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 flex items-center justify-between gap-2 text-[var(--text-primary)]"
-                >
-                  <span className="flex items-center gap-2 truncate font-semibold">
-                    <FileSpreadsheet size={14} className="text-[#0066FF] dark:text-[#00C8FF] shrink-0" />
-                    <span className="truncate">Master PJP Schedule</span>
-                  </span>
-                  <ExternalLink size={12} className="text-[var(--text-muted)] shrink-0" />
-                </a>
+                {pjpSheetUrl ? (
+                  <a
+                    href={pjpSheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-2.5 rounded-xl ov-glass-recessed hover:border-[#0066FF]/40 dark:hover:border-[#00C8FF]/45 flex items-center justify-between gap-2 text-[var(--text-primary)]"
+                  >
+                    <span className="flex items-center gap-2 truncate font-semibold">
+                      <FileSpreadsheet size={14} className="text-[#0066FF] dark:text-[#00C8FF] shrink-0" />
+                      <span className="truncate">Master PJP Schedule</span>
+                    </span>
+                    <ExternalLink size={12} className="text-[var(--text-muted)] shrink-0" />
+                  </a>
+                ) : (
+                  <div className="p-2.5 rounded-xl ov-glass-recessed opacity-70 flex items-center justify-between gap-2 text-[var(--text-muted)]">
+                    <span className="truncate font-semibold">Master PJP Sheet (Env Unset)</span>
+                  </div>
+                )}
               </div>
 
               {exportStatus && (

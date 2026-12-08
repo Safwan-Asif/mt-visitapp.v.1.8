@@ -25,7 +25,7 @@ import {
   FieldRequestPrefill,
   isSupervisorRole
 } from './types';
-import { CATEGORIES, getInitialOutletsForExecutive, MasterOutletOption } from './constants';
+import { CATEGORIES, MasterOutletOption } from './constants';
 import { useTheme } from './ThemeContext';
 import { LoginScreen } from './components/LoginScreen';
 import { AddOutletModal } from './components/AddOutletModal';
@@ -46,10 +46,13 @@ import {
   verifyServerSession
 } from './utils/authSession';
 import {
+  clearPlanogramCache,
   fetchActivePlanograms,
   getCachedActivePlanograms,
+  getPlanogramSyncStatus,
   normalizeSapCode
 } from './services/planogramService';
+import { clearProductMasterCache } from './services/productMasterService';
 import {
   RequestUserScope,
   fetchFieldRequests,
@@ -234,7 +237,7 @@ function restoreWorkspaceForVerifiedUser(verifiedUser: UserProfile): {
       parsedAudits = {};
     }
 
-    const cachedPjp = getCachedLivePjpData();
+    const cachedPjp = getCachedLivePjpData(verifiedUser.username);
     const savedUserOutlets = localStorage.getItem(userOutletsKey);
     let parsedOutlets: Outlet[] = [];
     try {
@@ -248,7 +251,9 @@ function restoreWorkspaceForVerifiedUser(verifiedUser: UserProfile): {
       (cachedPjp.scheduleRows?.length || 0) > 0 || (cachedPjp.visits?.length || 0) > 0;
 
     let restoredOutlets: Outlet[];
-    if (savedTodayRoute && hasLiveCache) {
+    if (cachedPjp.status === 'empty') {
+      restoredOutlets = [];
+    } else if (savedTodayRoute && hasLiveCache) {
       const reconciled = reconcileOutletsWithLivePjp(
         Array.isArray(parsedOutlets) ? parsedOutlets : [],
         verifiedUser.name,
@@ -270,7 +275,7 @@ function restoreWorkspaceForVerifiedUser(verifiedUser: UserProfile): {
     } else if (Array.isArray(parsedOutlets) && parsedOutlets.length > 0) {
       restoredOutlets = parsedOutlets;
     } else {
-      restoredOutlets = getInitialOutletsForExecutive(verifiedUser.name);
+      restoredOutlets = [];
     }
 
     return {
@@ -281,7 +286,7 @@ function restoreWorkspaceForVerifiedUser(verifiedUser: UserProfile): {
     };
   } catch {
     return {
-      outlets: getInitialOutletsForExecutive(verifiedUser.name),
+      outlets: [],
       audits: {},
       isCustomPjpRoute: false,
       customRouteDate: null
@@ -346,6 +351,12 @@ const PjpRouteAdapter: React.FC<PjpRouteAdapterProps> = ({
   const navigate = useNavigate();
   const location = useLocation();
 
+  const pjpFilterParam = (searchParams.get('filter') || '').toUpperCase();
+  const requestedFilter = useMemo(
+    () => (pjpFilterParam === 'PENDING' ? { value: 'PENDING' as const, nonce: 1 } : null),
+    [pjpFilterParam]
+  );
+
   if (routeStage === 'route' && !isValidPjpRouteId(routeId)) {
     return (
       <RouteNotFoundScreen
@@ -356,9 +367,6 @@ const PjpRouteAdapter: React.FC<PjpRouteAdapterProps> = ({
       />
     );
   }
-  const pjpFilterParam = (searchParams.get('filter') || '').toUpperCase();
-  const requestedFilter =
-    pjpFilterParam === 'PENDING' ? { value: 'PENDING' as const, nonce: 1 } : null;
 
   return (
     <PJPScreen
@@ -387,7 +395,9 @@ const PjpRouteAdapter: React.FC<PjpRouteAdapterProps> = ({
         });
         fetchActivePlanograms(false)
           .then((list) => {
-            if (list.length > 0) onPlanogramsLoaded(list);
+            if (getPlanogramSyncStatus().status !== 'unavailable') {
+              onPlanogramsLoaded(list);
+            }
           })
           .catch(() => {});
       }}
@@ -715,7 +725,9 @@ export default function App() {
 
   const resetAppForLogoutOrSwitch = useCallback((prevUsername?: string | null) => {
     persistenceRef.current.clearForAccountSwitch(prevUsername || undefined);
-    clearLivePjpCache();
+    clearLivePjpCache(prevUsername || undefined);
+    clearPlanogramCache();
+    clearProductMasterCache();
     clearFieldRequestsReadCache(prevUsername);
     clearExecutiveClientCaches({
       previousUsername: prevUsername || undefined,
@@ -725,6 +737,7 @@ export default function App() {
     setUser(null);
     setOutlets([]);
     setAudits({});
+    setPlanograms([]);
     setLivePjpDataset(fallbackPjp);
     setLiveMasterOutlets(fallbackPjp.masterOutlets);
     setLivePjpVisits(fallbackPjp.visits);
@@ -799,30 +812,38 @@ export default function App() {
     execName?: string,
     execRepId?: string,
     auditsSnapshot?: Record<string, CategoryAuditRecord>,
-    forceReconcileCustom: boolean = false
+    forceReconcileCustom: boolean = false,
+    ownerUsername?: string
   ) => {
     setIsSyncingMatch(true);
     try {
       const [livePlans, livePjp] = await Promise.all([
         fetchActivePlanograms(true),
-        fetchLivePjpData(true)
+        fetchLivePjpData(true, ownerUsername || user?.username)
       ]);
-      if (livePlans.length > 0) setPlanograms(livePlans);
-      setLivePjpDataset(livePjp);
-      if (livePjp.masterOutlets.length > 0) setLiveMasterOutlets(livePjp.masterOutlets);
-      if (livePjp.visits.length > 0) setLivePjpVisits(livePjp.visits);
+      const planSyncStatus = getPlanogramSyncStatus().status;
+      if (planSyncStatus !== 'unavailable') {
+        setPlanograms(livePlans);
+      }
 
-      if (execName) {
+      setLivePjpDataset(livePjp);
+      if (livePjp.status !== 'unavailable') {
+        setLiveMasterOutlets(livePjp.masterOutlets);
+        setLivePjpVisits(livePjp.visits);
+      }
+
+      if (execName && livePjp.status !== 'unavailable') {
         const activeAudits = auditsSnapshot || audits;
+        const activeUsername = ownerUsername || user?.username;
         const savedToday = !forceReconcileCustom
-          ? loadTodayCustomPjpRoute(user?.username)
+          ? loadTodayCustomPjpRoute(activeUsername)
           : null;
 
         if (forceReconcileCustom || !savedToday) {
           setIsCustomPjpRoute(false);
           setCustomRouteDate(null);
           if (forceReconcileCustom) {
-            clearTodayCustomPjpRoute(user?.username);
+            clearTodayCustomPjpRoute(activeUsername);
           }
           setOutlets((prev) =>
             reconcileOutletsWithLivePjp(prev, execName, livePjp, execRepId, activeAudits)
@@ -875,7 +896,13 @@ export default function App() {
           setRequests(cachedReqs);
           setRequestsCount(cachedReqs.filter((r) => r.status === 'Pending').length);
 
-          void syncPjpAndPlanograms(res.profile.name, res.profile.repId, restored.audits, false);
+          void syncPjpAndPlanograms(
+            res.profile.name,
+            res.profile.repId,
+            restored.audits,
+            false,
+            res.profile.username
+          );
           void persistenceRef.current.bootstrapForUser(res.profile, {
             knownOutlets: restored.outlets,
             reason: 'session_restore'
@@ -1167,7 +1194,9 @@ export default function App() {
     if (isAccountSwitch) {
       resetAppForLogoutOrSwitch(prevUsername);
     } else {
-      clearLivePjpCache();
+      clearLivePjpCache(userProfile.username);
+      clearPlanogramCache();
+      clearProductMasterCache();
       clearFieldRequestsReadCache(prevUsername);
       clearExecutiveClientCaches();
     }
@@ -1190,14 +1219,11 @@ export default function App() {
     }
     setAudits(parsedAudits);
 
-    let initialRestoredOutlets: Outlet[] = getInitialOutletsForExecutive(userProfile.name);
+    let initialRestoredOutlets: Outlet[] = [];
     try {
-      const cachedPjp = getFallbackPjpDataset();
       const savedUserOutlets = localStorage.getItem(userOutletsKey);
       const parsedSaved: Outlet[] = savedUserOutlets ? JSON.parse(savedUserOutlets) : [];
       const savedTodayRoute = loadTodayCustomPjpRoute(userProfile.username);
-      const hasLiveCache =
-        (cachedPjp.scheduleRows?.length || 0) > 0 || (cachedPjp.visits?.length || 0) > 0;
 
       if (savedTodayRoute && Array.isArray(parsedSaved) && parsedSaved.length > 0) {
         setIsCustomPjpRoute(true);
@@ -1210,31 +1236,27 @@ export default function App() {
         setIsCustomPjpRoute(false);
         setCustomRouteDate(null);
         initialRestoredOutlets = parsedSaved;
-      } else if (hasLiveCache) {
-        setIsCustomPjpRoute(false);
-        setCustomRouteDate(null);
-        initialRestoredOutlets = reconcileOutletsWithLivePjp(
-          Array.isArray(parsedSaved) ? parsedSaved : [],
-          userProfile.name,
-          cachedPjp,
-          userProfile.repId,
-          parsedAudits
-        );
       } else {
         setIsCustomPjpRoute(false);
         setCustomRouteDate(null);
-        initialRestoredOutlets = getInitialOutletsForExecutive(userProfile.name);
+        initialRestoredOutlets = [];
       }
     } catch {
       setIsCustomPjpRoute(false);
       setCustomRouteDate(null);
-      initialRestoredOutlets = getInitialOutletsForExecutive(userProfile.name);
+      initialRestoredOutlets = [];
     }
 
     setOutlets(initialRestoredOutlets);
     setIsFinishingOutlet(false);
 
-    void syncPjpAndPlanograms(userProfile.name, userProfile.repId, parsedAudits, false);
+    void syncPjpAndPlanograms(
+      userProfile.name,
+      userProfile.repId,
+      parsedAudits,
+      false,
+      userProfile.username
+    );
     void persistence.bootstrapForUser(userProfile, {
       force: true,
       knownOutlets: initialRestoredOutlets,
@@ -1487,7 +1509,7 @@ export default function App() {
             visit: {
               visit_id: visitId,
               date: dohaToday,
-              start_time: '09:00',
+              start_time: getDohaClockShort(),
               end_time: getDohaClockShort(),
               rep: user?.name || '',
               rep_id: user?.repId || '',

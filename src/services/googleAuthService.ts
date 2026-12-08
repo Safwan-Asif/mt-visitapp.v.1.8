@@ -89,9 +89,12 @@ export async function uploadImageToGoogleDrive(
   accessToken: string,
   photoDataUrl: string,
   fileName: string,
-  folderId: string = '19gOKo7bgAMoB4zu_DBSbodeEr_wMGJCL'
+  folderId: string
 ): Promise<{ fileId: string; webViewLink: string; directUrl: string }> {
   try {
+    if (!folderId || !folderId.trim()) {
+      throw new Error('Google Drive target folder ID is not configured.');
+    }
     if (!photoDataUrl || !photoDataUrl.startsWith('data:')) {
       throw new Error('Invalid base64 photo data');
     }
